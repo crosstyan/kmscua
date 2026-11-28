@@ -1312,7 +1312,75 @@ pub async fn serve_stdio(backend: Arc<dyn Backend>, opts: ServeOptions) -> anyho
     if let Some(v) = opts.version {
         server = server.with_version(v);
     }
-    let running = server.serve(rmcp::transport::stdio()).await?;
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {
+        return Ok(());
+    };
+    let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(first_line.into_bytes()), stdin);
+    let running = server.serve((reader, stdout)).await?;
     running.waiting().await?;
     Ok(())
+}
+
+/// Answer pre-`initialize` JSON-RPC requests (such as `server/discover` sent by
+/// some MCP clients) with `-32601 Method not found` until `initialize` arrives,
+/// returning that line so `rmcp` can run the standard handshake.
+async fn preflight_initialize<R, W>(reader: &mut R, writer: &mut W) -> anyhow::Result<Option<String>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Ok(Some(line));
+        };
+        if val.get("method").and_then(|m| m.as_str()) == Some("initialize") {
+            return Ok(Some(line));
+        }
+        if let Some(id) = val.get("id").filter(|id| !id.is_null()) {
+            let resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            });
+            let mut bytes = serde_json::to_vec(&resp)?;
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await?;
+            writer.flush().await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::preflight_initialize;
+
+    #[tokio::test]
+    async fn answers_server_discover_before_initialize() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n",
+        );
+        let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input.as_bytes()));
+        let mut writer = Vec::new();
+        let init = preflight_initialize(&mut reader, &mut writer).await.unwrap();
+        assert_eq!(init.as_deref(), Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n"));
+        let out = String::from_utf8(writer).unwrap();
+        let resp: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["error"]["code"], -32601);
+    }
 }
