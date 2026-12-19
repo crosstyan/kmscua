@@ -608,6 +608,7 @@ dependencies = [
  "image",
  "kmscua-buildinfo",
  "kmscua-proto",
+ "kmscua-stream",
  "log",
  "rmcp",
  "rustix",

@@ -154,6 +154,20 @@ impl Ui {
         Ok(None)
     }
 
+    /// Local identity for comparing keyboard targets before and after planning.
+    /// Never include window titles, field names or values in the token.
+    pub async fn focus_token(&self) -> Result<Option<(String, String, String)>> {
+        for (_, windows) in self.apps().await? {
+            for win in windows.into_iter().filter(|w| w.states.contains(State::Active)) {
+                if let Some(node) = self.find_focused(&win).await? {
+                    anyhow::ensure!(node.role != Role::PasswordText, "password field focused");
+                    return Ok(Some((win.bus, win.path, node.path)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The active window and its focused element, rendered as text.
     pub async fn get_focused(&self) -> Result<String> {
         let apps = self.apps().await?;

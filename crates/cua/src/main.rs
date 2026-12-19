@@ -5,6 +5,8 @@
 //! session (keyboard layout, clipboard paste, AT-SPI) finds the
 //! session environment itself, so it also works from an SSH shell.
 
+mod live;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,6 +29,8 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Ask a vision planner about one monitor or image. Guide only unless --execute.
+    Live(live::Options),
     /// Check the daemon, the session, and helper tools.
     Doctor,
     /// Daemon status JSON.
@@ -266,6 +270,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let c = client(&args);
     match &args.cmd {
+        Cmd::Live(options) => live::run(&c, options),
         Cmd::Doctor => {
             let mut report = doctor(&c);
             report.buttons = Some(tokio::runtime::Runtime::new()?.block_on(handedness::detect()));
