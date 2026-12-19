@@ -31,6 +31,8 @@ struct Args {
 enum Cmd {
     /// Ask a vision planner about one monitor or image. Guide only unless --execute.
     Live(live::Options),
+    /// Preview a direct Skydive WebRTC session. Loopback unless --connect.
+    Skydive(live::skydive::Options),
     /// Check the daemon, the session, and helper tools.
     Doctor,
     /// Daemon status JSON.
@@ -271,6 +273,7 @@ fn main() -> Result<()> {
     let c = client(&args);
     match &args.cmd {
         Cmd::Live(options) => live::run(&c, options),
+        Cmd::Skydive(options) => live::skydive::run(&c, options),
         Cmd::Doctor => {
             let mut report = doctor(&c);
             report.buttons = Some(tokio::runtime::Runtime::new()?.block_on(handedness::detect()));

@@ -5,6 +5,7 @@ mod action;
 mod feed;
 mod frame;
 mod seat;
+pub(crate) mod skydive;
 mod worker;
 
 use std::{
