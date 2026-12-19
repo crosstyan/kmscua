@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Relay bounded NDJSON to an owner-pinned GNOME Shell overlay on the session bus."""
+import os
+import sys
+
+from gi.repository import Gio, GLib, GLibUnix
+
+PATH = "/io/github/kmscua/Overlay"
+IFACE = "io.github.kmscua.Overlay"
+MAX_LINE = 16_384
+
+
+def run(ack):
+    loop = GLib.MainLoop()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    owner, = bus.call_sync(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "GetNameOwner", GLib.Variant("(s)", ("org.gnome.Shell",)),
+        GLib.VariantType.new("(s)"), Gio.DBusCallFlags.NONE, 2000, None,
+    ).unpack()
+    ready = False
+    failed = False
+    pending = bytearray()
+
+    def finish(error=False):
+        nonlocal failed
+        failed = error
+        loop.quit()
+        return GLib.SOURCE_REMOVE
+
+    def control(_bus, _sender, _path, _interface, _signal, message):
+        if message.get_type_string() != "(s)":
+            return
+        action, = message.unpack()
+        if action in ("pause", "resume", "stop"):
+            try:
+                print(action, flush=True)
+            except BrokenPipeError:
+                return finish(True)
+            if action == "stop":
+                finish()
+
+    def forward(fd, _condition):
+        nonlocal ready
+        try:
+            data = os.read(fd, 4096)
+            if not data:
+                return finish(bool(pending) or not ready)
+            pending.extend(data)
+            while b"\n" in pending:
+                index = pending.index(10)
+                if index > MAX_LINE:
+                    raise ValueError
+                line = pending[:index].decode("utf-8")
+                del pending[:index + 1]
+                if "\x00" in line:
+                    raise ValueError
+                result, = bus.call_sync(
+                    owner, PATH, IFACE, "Update", GLib.Variant("(s)", (line,)),
+                    GLib.VariantType.new("(s)"), Gio.DBusCallFlags.NO_AUTO_START, 1500, None,
+                ).unpack()
+                if result != ("ok" if ready else "ready"):
+                    raise ValueError
+                if not ready or ack:
+                    print(result, flush=True)
+                ready = True
+            if len(pending) > MAX_LINE:
+                raise ValueError
+            return GLib.SOURCE_CONTINUE
+        except (GLib.Error, OSError, ValueError):
+            print("kmscua-overlay: invalid data or Shell rejected update", file=sys.stderr)
+            return finish(True)
+
+    bus.signal_subscribe(owner, IFACE, "Control", PATH, None, Gio.DBusSignalFlags.NONE, control)
+    Gio.bus_watch_name_on_connection(bus, owner, Gio.BusNameWatcherFlags.NONE,
+                                     None, lambda *_: finish(True))
+    GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, 0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, forward)
+    loop.run()
+    # Process exit drops the unique bus name, including on abrupt stdin closure.
+    return int(failed)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--ack"]):
+        sys.exit("usage: kmscua-overlay [--ack]")
+    try:
+        sys.exit(run("--ack" in sys.argv))
+    except GLib.Error:
+        sys.exit("kmscua-overlay: no GNOME Shell on the session bus")
