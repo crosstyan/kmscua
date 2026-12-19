@@ -18,18 +18,25 @@ def frame():
     assert len(src.read(960 * 720 * 4)) == 960 * 720 * 4
 
 
-def action(success, generation=1, **command):
+def action(success, generation=1, tag=b"A", **command):
     body = json.dumps(command).encode()
-    dst.write(b"A" + struct.pack("<QI", generation, len(body)) + body)
+    dst.write(tag + struct.pack("<QI", generation, len(body)) + body)
     dst.flush()
     assert src.read(1) == bytes([success]), command
 
 
 frame()
+action(False, generation=2, tag=b"D", type="label", text="stale")
+action(True, tag=b"D", type="label", text="Test label")
+action(False, tag=b"D", type="arrow", x=1, y=2, end_x=10, end_y=20)
 action(False, generation=2, type="computer.text", text="stale")
 action(True, type="computer.text", text="Desktop")
 action(False, type="computer.text", text="same frame")
 frame()
-action(True, type="computer.press", key="enter")
+action(True, type="computer.move", x=480, y=410)
+action(True, type="computer.click")
+action(False, type="computer.click")
+frame()
+action(True, type="computer.move", x=10, y=10)
 frame()
 action(False, type="computer.text", text="over budget")

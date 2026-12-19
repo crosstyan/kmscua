@@ -91,7 +91,7 @@ def test(directory):
                     "--interactive",
                     "--execute",
                     "--max-actions",
-                    "2",
+                    "4",
                     "offline test",
                 ],
                 stdin=subprocess.PIPE,
@@ -103,8 +103,9 @@ def test(directory):
                     if controller.poll() is None:
                         controller.kill()
             title("Saved: Desktop")
+            control(*guard, "click", "480", "355")  # Return focus to the entry.
             control(*guard, "key", "ctrl+a")
-            print("Passed: local controller, stale generation, new frame and action budget")
+            print("Passed: labels, stale generation, fresh frame, move + click and action budget")
         control(*guard, "type", "hello")
         control(*guard, "key", "enter")
         title("Saved: hello")

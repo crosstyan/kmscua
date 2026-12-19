@@ -490,15 +490,20 @@ fn serve(
                         false
                     } else if credit[0] == b'D' {
                         overlay::present(overlay.as_mut(), value, &mut std::io::stderr())?
-                    } else if opts.execute
-                        && instructed
-                        && remaining > 0
-                        && frame
-                            .take()
-                            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-                    {
+                    } else if opts.execute && instructed && remaining > 0 {
+                        let gesture = Gesture::parse(&value, size, region);
+                        let fresh = match (frame.take(), &mut source, &gesture) {
+                            (Some(t), _, _) => t.elapsed() < Duration::from_secs(1),
+                            (None, Source::Private(d), Ok(g)) => d.refresh_click(g, size)?,
+                            _ => false,
+                        };
+                        if !fresh {
+                            eprintln!("Gesture refused. Waiting for a fresh frame.");
+                            input.write_all(&[0])?;
+                            continue;
+                        }
                         remaining -= 1;
-                        let result = Gesture::parse(&value, size, region).and_then(|gesture| {
+                        let result = gesture.and_then(|gesture| {
                             ensure!(
                                 opts.overlay.is_none() || avoids_bar(&gesture, region),
                                 "reserved overlay area"

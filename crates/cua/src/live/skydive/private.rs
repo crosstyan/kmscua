@@ -8,7 +8,7 @@ use std::{
     net::Shutdown,
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) struct Desktop {
@@ -17,6 +17,7 @@ pub(super) struct Desktop {
     pub region: Rect,
     focus: Option<u64>,
     cursor: Option<(i32, i32)>,
+    moved: Option<(u64, Instant)>,
 }
 impl Desktop {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -38,6 +39,7 @@ impl Desktop {
             },
             focus: None,
             cursor: None,
+            moved: None,
         };
         #[derive(serde::Deserialize)]
         struct Info {
@@ -86,9 +88,11 @@ impl Desktop {
     pub fn clear(&mut self) {
         self.focus = None;
         self.cursor = None;
+        self.moved = None;
     }
 
     pub fn next(&mut self, size: (u32, u32), execute: bool) -> Result<RgbaImage> {
+        self.moved = None;
         let before = if execute { self.focused()? } else { None };
         let png = self.request(&["frame"], 80 << 20)?;
         self.focus = if execute && before == self.focused()? {
@@ -117,12 +121,32 @@ impl Desktop {
         ))
     }
 
+    /// Skydive can send a move and its positionless click before the
+    /// next video tick. Take an extra local frame and require the same
+    /// focused Sway window across the pair. Never reuse a consumed frame.
+    pub fn refresh_click(&mut self, gesture: &Gesture, size: (u32, u32)) -> Result<bool> {
+        let Some((target, moved_at)) = self.moved.take() else {
+            return Ok(false);
+        };
+        if !matches!(gesture, Gesture::Click { at: None, .. })
+            || moved_at.elapsed() >= Duration::from_secs(1)
+        {
+            return Ok(false);
+        }
+        self.next(size, true)?;
+        if self.focus != Some(target) || moved_at.elapsed() >= Duration::from_secs(1) {
+            self.clear();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub fn execute(&mut self, gesture: &Gesture) -> Result<()> {
-        let id = self
+        let target = self
             .focus
             .take()
-            .context("no stable focused private window")?
-            .to_string();
+            .context("no stable focused private window")?;
+        let id = target.to_string();
         let button = |b: &Button| match b {
             Button::Left => "left",
             Button::Right => "right",
@@ -195,6 +219,7 @@ impl Desktop {
                 self.cursor
             }
         };
+        self.moved = matches!(gesture, Gesture::Move { .. }).then(|| (target, Instant::now()));
         Ok(())
     }
 }
@@ -202,6 +227,32 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable private-desktop/demo session at KMSCUA_TEST_PRIVATE"]
+    fn click_after_move_requires_the_original_focus_and_deadline() -> Result<()> {
+        let mut d = Desktop::open(Path::new(&std::env::var("KMSCUA_TEST_PRIVATE")?))?;
+        let size = (640, 360);
+        let click = Gesture::Click {
+            at: None,
+            button: Button::Left,
+            count: 1,
+        };
+        for changed_focus in [true, false] {
+            d.next(size, true)?;
+            d.execute(&Gesture::Move { x: 40, y: 40 })?;
+            let (target, time) = d.moved.as_mut().unwrap();
+            if changed_focus {
+                *target += 1;
+            } else {
+                *time -= Duration::from_secs(2);
+            }
+            assert!(!d.refresh_click(&click, size)?);
+            assert!(d.execute(&click).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a disposable private-desktop/demo session at KMSCUA_TEST_PRIVATE"]
     fn type_in_demo() -> Result<()> {
