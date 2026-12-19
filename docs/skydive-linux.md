@@ -144,7 +144,9 @@ The browser used a signed-out profile and started on YouTube.
 The integrated version has separate checks for relayed exit STUN, local
 Rust and Pion WebRTC, interactive corrections, private GTK actions,
 headless GNOME Shell drawing and controls, and arming the real activity
-watch. The combined hosted desktop path still needs a live validation.
+watch. Real primary-output capture was also exercised with both local
+simulators, including a rejected click and an interactive pause and resume.
+The combined hosted desktop path still needs a live validation.
 
 ## Linux demos worth trying
 

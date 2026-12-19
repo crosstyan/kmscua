@@ -90,12 +90,38 @@ impl Panel {
     }
 }
 
+// Frame timestamps are relative to daemon startup. Anchor their deltas
+// to the local request that preceded the first capture. This deliberately
+// overestimates the age of a frame by the initial setup latency.
+#[cfg(any(feature = "live-stream", test))]
+struct CaptureClock {
+    opened: Instant,
+    first_us: Option<u64>,
+}
+
+#[cfg(any(feature = "live-stream", test))]
+impl CaptureClock {
+    fn captured(&mut self, us: u64) -> Result<Instant> {
+        let first = *self.first_us.get_or_insert(us);
+        let elapsed = us.checked_sub(first).context("capture clock reset")?;
+        let at = self
+            .opened
+            .checked_add(Duration::from_micros(elapsed))
+            .context("invalid capture timestamp")?;
+        ensure!(
+            at <= Instant::now(),
+            "capture timestamp ahead of local clock"
+        );
+        Ok(at)
+    }
+}
+
 #[cfg(feature = "live-stream")]
 struct Display {
     session: String,
     revision: u64,
     region: kmscua_proto::Rect,
-    stream: Option<(Instant, kmscua_stream::Stream)>,
+    stream: Option<(CaptureClock, kmscua_stream::Stream)>,
     // next_frame returns credit before it returns to us. The daemon may
     // already have queued the next frame when a gesture is submitted.
     discard_pending: bool,
@@ -109,28 +135,22 @@ impl Display {
             "active session changed"
         );
         if self.stream.is_none() {
-            // The daemon timestamps captures relative to a clock started
-            // after the open request. This gives a lower bound on freshness.
-            let start = Instant::now();
             self.stream = Some((
-                start,
+                CaptureClock {
+                    opened: Instant::now(),
+                    first_us: None,
+                },
                 kmscua_stream::Stream::open(client.socket_path(), fps)?,
             ));
             self.discard_pending = false;
         }
-        let (start, stream) = self.stream.as_mut().unwrap();
+        let (clock, stream) = self.stream.as_mut().unwrap();
         if std::mem::take(&mut self.discard_pending) {
             // Only one frame can be outstanding before a click or correction.
             stream.next_frame()?;
         }
         let (header, rgba) = stream.next_frame()?;
-        let earliest = start
-            .checked_add(Duration::from_micros(header.captured_us))
-            .context("invalid capture timestamp")?;
-        ensure!(
-            earliest <= Instant::now(),
-            "capture timestamp ahead of local clock"
-        );
+        let earliest = clock.captured(header.captured_us)?;
         ensure!(
             header.layout_rev == self.revision
                 && header.region == self.region
@@ -594,6 +614,24 @@ mod tests {
         assert!(!opts.connect && !opts.macos_compat && !opts.pion);
         assert!(parse(&["--synthetic", "--macos-compat"]).is_err());
         assert!(parse(&["--synthetic", "--pion", "--macos-compat", "--connect"]).is_ok());
+    }
+
+    #[test]
+    fn capture_clock_uses_deltas_from_a_running_daemon() -> Result<()> {
+        let opened = Instant::now() - Duration::from_secs(1);
+        let mut clock = CaptureClock {
+            opened,
+            first_us: None,
+        };
+        let uptime = 7 * 86_400_000_000;
+        assert_eq!(clock.captured(uptime)?, opened);
+        assert_eq!(
+            clock.captured(uptime + 80_000)?,
+            opened + Duration::from_millis(80)
+        );
+        assert!(clock.captured(0).is_err());
+        assert!(clock.captured(u64::MAX).is_err());
+        Ok(())
     }
 
     #[test]
