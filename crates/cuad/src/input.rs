@@ -8,12 +8,14 @@
 //! logical desktop, which is why desktop space has to be a uniform scaling of
 //! the compositor's layout (see `capture.rs`) and why the range must track it.
 //!
-//! Every public method is atomic: whatever it presses, it releases before it
-//! returns, including on error. Another virtual device (a RustDesk session,
-//! the real mouse) can interleave between calls, never inside one.
+//! Composite gestures release their own presses on error or client disconnect.
+//! Explicit key/button down requests can span calls. Other physical and
+//! virtual devices can send events at any time.
 
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::{
@@ -21,6 +23,7 @@ use evdev::{
     KeyCode, PropType, RelativeAxisCode, UinputAbsSetup,
 };
 use kmscua_proto::{Button, Rect};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 use crate::keymap;
 
@@ -36,16 +39,107 @@ pub fn device_names(seat: Option<&str>) -> (String, String) {
     }
 }
 
-const SYN: u16 = 0;
 const KEY_MAX_CODE: u16 = 0x2ff;
 /// KEY_MICMUTE, the last plain keyboard code before the BTN_* ranges.
 const KEYBOARD_MAX_CODE: u16 = 248;
 
-pub struct Input {
-    pointer: VirtualDevice,
-    keyboard: VirtualDevice,
+/// One successful absolute motion. Keep only the latest, so a drag cannot
+/// leave a queue of old positions for the capture thread to measure against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Motion {
+    pub position: (i32, i32),
+    pub at: Instant,
+}
+
+#[derive(Default)]
+struct MotionState {
+    /// The ABS range expected by capture, or None without a reliable mapping.
+    desktop: Option<Rect>,
+    last: Option<Motion>,
+}
+
+#[derive(Clone, Default)]
+pub struct MotionTracker(Arc<Mutex<MotionState>>);
+
+impl MotionTracker {
+    /// Serialize emission with layout invalidation. A failed or still
+    /// incorrectly ranged pointer must never provide a calibration sample.
+    fn emit(&self, desktop: Rect, position: (i32, i32), send: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.last = None;
+        send()?;
+        if state.desktop == Some(desktop) {
+            state.last = Some(Motion { position, at: Instant::now() });
+        }
+        Ok(())
+    }
+
+    pub fn reset(&self, desktop: Option<Rect>) {
+        *self.0.lock().unwrap() = MotionState { desktop, last: None };
+    }
+
+    pub fn latest(&self) -> Option<Motion> {
+        self.0.lock().unwrap().last
+    }
+
+    /// An injection may have arrived while the capture thread read the plane.
+    pub fn consume(&self, motion: Motion) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.last != Some(motion) {
+            return false;
+        }
+        state.last = None;
+        true
+    }
+}
+
+/// An empty interest mask still wakes on POLLHUP, POLLERR or POLLNVAL.
+/// Don't request POLLRDHUP: a caller may close its write half while
+/// continuing to wait for the response.
+fn wait(socket: Option<&UnixStream>, duration: Duration) -> Result<()> {
+    let Some(socket) = socket else {
+        if !duration.is_zero() {
+            sleep(duration);
+        }
+        return Ok(());
+    };
+    let mut peer = [PollFd::new(socket, PollFlags::empty())];
+    let deadline = Instant::now() + duration;
+    loop {
+        let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
+        match poll(&mut peer, Some(&timeout)) {
+            Ok(0) => return Ok(()),
+            Ok(_) => bail!("input cancelled: client disconnected"),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e).context("monitor input client"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Key(u16),
+    Button(Button),
+}
+
+pub(crate) trait Device {
+    fn emit(&mut self, events: &[InputEvent]) -> std::io::Result<()>;
+}
+
+impl Device for VirtualDevice {
+    fn emit(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+        VirtualDevice::emit(self, events)
+    }
+}
+
+pub struct Input<D = VirtualDevice> {
+    pointer: D,
+    keyboard: D,
     names: (String, String),
     desktop: Rect,
+    motion: MotionTracker,
+    client: Option<UnixStream>,
+    held: Vec<Control>,
     /// Pause between press and release, and between clicks.
     tap_ms: u64,
 }
@@ -84,12 +178,19 @@ impl Input {
             keyboard,
             names: (pointer_name.clone(), keyboard_name.clone()),
             desktop,
+            motion: MotionTracker::default(),
+            client: None,
+            held: Vec::new(),
             tap_ms: 30,
         })
     }
 
     pub fn desktop(&self) -> Rect {
         self.desktop
+    }
+
+    pub fn motion(&self) -> MotionTracker {
+        self.motion.clone()
     }
 
     /// Rebuild the pointer for a new desktop rect. The ABS range is fixed at
@@ -105,6 +206,7 @@ impl Input {
         }
         let pointer = build_pointer(&self.names.0, desktop)?;
         self.pointer = pointer;
+        self.held.retain(|c| matches!(c, Control::Key(_)));
         self.desktop = desktop;
         sleep(Duration::from_millis(600));
         log::info!(
@@ -116,6 +218,22 @@ impl Input {
         );
         Ok(())
     }
+}
+
+impl<D: Device> Input<D> {
+    pub fn has_held_controls(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The requesting connection, for this request only. Poll it directly
+    /// during pauses so even a long hold is interrupted without a timer loop.
+    pub fn watch(&mut self, socket: Option<UnixStream>) {
+        self.client = socket;
+    }
+
+    fn pause(&self, duration: Duration) -> Result<()> {
+        wait(self.client.as_ref(), duration)
+    }
 
     fn clamp(&self, x: i32, y: i32) -> (i32, i32) {
         let d = self.desktop;
@@ -126,24 +244,93 @@ impl Input {
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        self.pause(Duration::ZERO)?;
         let (x, y) = self.clamp(x, y);
-        self.pointer
-            .emit(&[
-                InputEvent::new_now(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, x),
-                InputEvent::new_now(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, y),
-            ])
-            .context("emit pointer motion")
+        self.motion.emit(self.desktop, (x, y), || {
+            self.pointer
+                .emit(&[
+                    InputEvent::new_now(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, x),
+                    InputEvent::new_now(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_Y.0, y),
+                ])
+                .context("emit pointer motion")
+        })
     }
 
     pub fn button(&mut self, button: Button, down: bool) -> Result<()> {
-        let code = button_code(button);
-        self.pointer
-            .emit(&[InputEvent::new_now(EventType::KEY.0, code, down as i32)])
-            .context("emit pointer button")
+        self.set(Control::Button(button), down)
     }
 
-    /// Press the named modifier keys, run `f`, release them in reverse. The
-    /// release happens even when `f` fails.
+    pub fn key(&mut self, code: u16, down: bool) -> Result<()> {
+        if code == 0 || code > KEY_MAX_CODE {
+            bail!("keycode {code} out of range");
+        }
+        self.set(Control::Key(code), down)
+    }
+
+    fn set(&mut self, control: Control, down: bool) -> Result<()> {
+        if down {
+            self.pause(Duration::ZERO)?;
+            if self.held.contains(&control) {
+                return Ok(());
+            }
+            // emit writes the event and SYN separately. Track a possible
+            // press before either write and forget it only on a successful up.
+            self.held.push(control);
+        }
+        let (device, code) = match control {
+            Control::Key(code) => (&mut self.keyboard, code),
+            Control::Button(b) => (&mut self.pointer, button_code(b)),
+        };
+        let event = InputEvent::new_now(EventType::KEY.0, code, down as i32);
+        if let Err(e) = device.emit(&[event]) {
+            if down {
+                self.set(control, false)?;
+                return Err(e).context("emit key or button press");
+            }
+            // Up is idempotent, including if only the final SYN failed.
+            device.emit(&[event]).context("retry key or button release")?;
+        }
+        if !down {
+            self.held.retain(|c| *c != control);
+        }
+        Ok(())
+    }
+
+    /// Nested scopes (e.g. a modified drag) release only the controls
+    /// they acquired. Never check cancellation before sending releases.
+    fn with_pressed<T>(
+        &mut self,
+        controls: impl IntoIterator<Item = Control>,
+        spacing: Duration,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let before = self.held.len();
+        let result = (|| {
+            for control in controls {
+                self.set(control, true)?;
+                if !spacing.is_zero() {
+                    self.pause(spacing)?;
+                }
+            }
+            f(self)
+        })();
+        self.release_since(before, spacing)?;
+        result
+    }
+
+    fn release_since(&mut self, before: usize, spacing: Duration) -> Result<()> {
+        let mut result = Ok(());
+        for index in (before..self.held.len()).rev() {
+            if let Err(e) = self.set(self.held[index], false) {
+                result = Err(e.context("release key or button"));
+            }
+            if !spacing.is_zero() && result.is_ok() {
+                result = self.pause(spacing);
+            }
+        }
+        result
+    }
+
     pub fn with_modifiers<T>(
         &mut self,
         names: &[String],
@@ -154,51 +341,24 @@ impl Input {
         }
         let codes = keymap::parse_combo(names)
             .ok_or_else(|| anyhow!("unknown modifier in {names:?}"))?;
-        let mut held = Vec::new();
-        let mut result = Ok(());
-        for &c in &codes {
-            if let Err(e) = self.key(c, true) {
-                result = Err(e);
-                break;
-            }
-            held.push(c);
-            sleep(Duration::from_millis(12));
-        }
-        let out = match result {
-            Ok(()) => f(self),
-            Err(e) => Err(e),
-        };
-        for &c in held.iter().rev() {
-            let _ = self.key(c, false);
-            sleep(Duration::from_millis(12));
-        }
-        out
+        self.with_pressed(codes.into_iter().map(Control::Key), Duration::from_millis(12), f)
     }
 
     /// Hold a chord for `seconds`, then release. Bounded to 100 s.
     pub fn hold(&mut self, keys: &[String], seconds: f32) -> Result<()> {
         let secs = seconds.clamp(0.0, 100.0);
-        self.with_modifiers(keys, |_| {
-            sleep(Duration::from_secs_f32(secs));
-            Ok(())
-        })
+        self.with_modifiers(keys, |input| input.pause(Duration::from_secs_f32(secs)))
     }
 
     pub fn click(&mut self, x: i32, y: i32, button: Button, count: u32) -> Result<()> {
         self.move_to(x, y)?;
-        sleep(Duration::from_millis(self.tap_ms));
-        let code = button_code(button);
+        let tap = Duration::from_millis(self.tap_ms);
+        self.pause(tap)?;
         for i in 0..count.max(1) {
             if i > 0 {
-                sleep(Duration::from_millis(60));
+                self.pause(Duration::from_millis(60))?;
             }
-            self.pointer
-                .emit(&[InputEvent::new_now(EventType::KEY.0, code, 1)])
-                .context("emit button press")?;
-            sleep(Duration::from_millis(self.tap_ms));
-            self.pointer
-                .emit(&[InputEvent::new_now(EventType::KEY.0, code, 0)])
-                .context("emit button release")?;
+            self.with_pressed([Control::Button(button)], Duration::ZERO, |input| input.pause(tap))?;
         }
         Ok(())
     }
@@ -210,36 +370,26 @@ impl Input {
         button: Button,
         steps: u32,
     ) -> Result<()> {
-        let code = button_code(button);
         self.move_to(from.0, from.1)?;
-        sleep(Duration::from_millis(self.tap_ms));
-        self.pointer
-            .emit(&[InputEvent::new_now(EventType::KEY.0, code, 1)])
-            .context("emit drag press")?;
-        sleep(Duration::from_millis(60));
-        let steps = steps.clamp(1, 200) as i32;
-        let mut result = Ok(());
-        for i in 1..=steps {
-            let x = from.0 + (to.0 - from.0) * i / steps;
-            let y = from.1 + (to.1 - from.1) * i / steps;
-            if let Err(e) = self.move_to(x, y) {
-                result = Err(e);
-                break;
+        self.pause(Duration::from_millis(self.tap_ms))?;
+        self.with_pressed([Control::Button(button)], Duration::ZERO, |input| {
+            input.pause(Duration::from_millis(60))?;
+            let steps = i64::from(steps.clamp(1, 200));
+            for i in 1..=steps {
+                let lerp = |a: i32, b: i32| {
+                    (i64::from(a) + (i64::from(b) - i64::from(a)) * i / steps) as i32
+                };
+                input.move_to(lerp(from.0, to.0), lerp(from.1, to.1))?;
+                input.pause(Duration::from_millis(8))?;
             }
-            sleep(Duration::from_millis(8));
-        }
-        sleep(Duration::from_millis(60));
-        let release = self
-            .pointer
-            .emit(&[InputEvent::new_now(EventType::KEY.0, code, 0)])
-            .context("emit drag release");
-        result.and(release)
+            input.pause(Duration::from_millis(60))
+        })
     }
 
     /// Wheel detents; `dy > 0` scrolls down (content moves up).
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
         self.move_to(x, y)?;
-        sleep(Duration::from_millis(self.tap_ms));
+        self.pause(Duration::from_millis(self.tap_ms))?;
         let (sx, sy) = (dx.signum(), dy.signum());
         for _ in 0..dx.unsigned_abs().min(50) {
             self.pointer
@@ -249,7 +399,7 @@ impl Input {
                     sx,
                 )])
                 .context("emit hwheel")?;
-            sleep(Duration::from_millis(15));
+            self.pause(Duration::from_millis(15))?;
         }
         for _ in 0..dy.unsigned_abs().min(50) {
             // REL_WHEEL positive is "up" in evdev.
@@ -260,44 +410,17 @@ impl Input {
                     -sy,
                 )])
                 .context("emit wheel")?;
-            sleep(Duration::from_millis(15));
+            self.pause(Duration::from_millis(15))?;
         }
         Ok(())
     }
 
-    pub fn key(&mut self, code: u16, down: bool) -> Result<()> {
-        if code == 0 || code > KEY_MAX_CODE {
-            bail!("keycode {code} out of range");
-        }
-        self.keyboard
-            .emit(&[InputEvent::new_now(EventType::KEY.0, code, down as i32)])
-            .context("emit key")
-    }
-
     /// Press the chord in order, release in reverse. Always releases.
     pub fn combo(&mut self, keys: &[String]) -> Result<()> {
-        let codes = keymap::parse_combo(keys)
-            .ok_or_else(|| anyhow!("unknown key in combo {keys:?}"))?;
-        let mut pressed = Vec::with_capacity(codes.len());
-        let mut result = Ok(());
-        for &c in &codes {
-            if let Err(e) = self.key(c, true) {
-                result = Err(e);
-                break;
-            }
-            pressed.push(c);
-            sleep(Duration::from_millis(12));
+        if keys.is_empty() {
+            bail!("empty key combo");
         }
-        sleep(Duration::from_millis(self.tap_ms));
-        for &c in pressed.iter().rev() {
-            if let Err(e) = self.key(c, false) {
-                if result.is_ok() {
-                    result = Err(e);
-                }
-            }
-            sleep(Duration::from_millis(12));
-        }
-        result
+        self.with_modifiers(keys, |input| input.pause(Duration::from_millis(input.tap_ms)))
     }
 
     /// ASCII only. Returns the index of the first character it could not type.
@@ -306,27 +429,17 @@ impl Input {
         for (i, ch) in text.chars().enumerate() {
             let (code, shift) = keymap::char_to_key(ch)
                 .ok_or_else(|| anyhow!("cannot type {ch:?} at index {i}: not on the US keymap; paste it via the clipboard"))?;
-            let shift_code = KeyCode::KEY_LEFTSHIFT.0;
-            if shift {
-                self.key(shift_code, true)?;
-            }
-            let r = self
-                .key(code, true)
-                .and_then(|_| {
-                    sleep(delay);
-                    self.key(code, false)
-                });
-            if shift {
-                let _ = self.key(shift_code, false);
-            }
-            r?;
-            sleep(delay);
+            let modifiers = shift.then_some(Control::Key(KeyCode::KEY_LEFTSHIFT.0));
+            let keys = modifiers.into_iter().chain([Control::Key(code)]);
+            self.with_pressed(keys, Duration::ZERO, |input| input.pause(delay))?;
+            self.pause(delay)?;
         }
         Ok(())
     }
 
     /// One-pixel nudge and back, to wake a blanked output. Harmless otherwise.
     pub fn wake(&mut self) -> Result<()> {
+        self.pause(Duration::ZERO)?;
         self.pointer
             .emit(&[InputEvent::new_now(
                 EventType::RELATIVE.0,
@@ -338,30 +451,15 @@ impl Input {
         let cx = d.x + d.width as i32 / 2;
         let cy = d.y + d.height as i32 / 2;
         self.move_to(cx + 1, cy)?;
-        sleep(Duration::from_millis(20));
+        self.pause(Duration::from_millis(20))?;
         self.move_to(cx, cy)
     }
 
-    /// Release everything we could possibly be holding. Used on shutdown.
+    /// Release all controls owned by this virtual device on shutdown.
     pub fn release_all(&mut self) {
-        for b in [Button::Left, Button::Right, Button::Middle] {
-            let _ = self.button(b, false);
+        if let Err(e) = self.release_since(0, Duration::ZERO) {
+            log::warn!("shutdown: {e:#}");
         }
-        for c in [
-            KeyCode::KEY_LEFTSHIFT,
-            KeyCode::KEY_RIGHTSHIFT,
-            KeyCode::KEY_LEFTCTRL,
-            KeyCode::KEY_RIGHTCTRL,
-            KeyCode::KEY_LEFTALT,
-            KeyCode::KEY_RIGHTALT,
-            KeyCode::KEY_LEFTMETA,
-            KeyCode::KEY_RIGHTMETA,
-        ] {
-            let _ = self.key(c.0, false);
-        }
-        let _ = self
-            .keyboard
-            .emit(&[InputEvent::new_now(EventType::SYNCHRONIZATION.0, SYN, 0)]);
     }
 }
 
@@ -403,5 +501,142 @@ fn button_code(b: Button) -> u16 {
         Button::Left => KeyCode::BTN_LEFT.0,
         Button::Right => KeyCode::BTN_RIGHT.0,
         Button::Middle => KeyCode::BTN_MIDDLE.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorder {
+        keys: Vec<(u16, i32)>,
+        disconnect: Option<(u16, UnixStream)>,
+        fail_once: Option<(u16, i32)>,
+    }
+
+    impl Device for Recorder {
+        fn emit(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+            for event in events.iter().filter(|e| e.event_type() == EventType::KEY) {
+                self.keys.push((event.code(), event.value()));
+                if event.value() == 1
+                    && self.disconnect.as_ref().is_some_and(|(key, _)| *key == event.code())
+                {
+                    self.disconnect = None;
+                }
+                if self.fail_once == Some((event.code(), event.value())) {
+                    self.fail_once = None;
+                    return Err(std::io::Error::other("failed SYN"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn recording_input() -> Input<Recorder> {
+        Input {
+            pointer: Recorder::default(),
+            keyboard: Recorder::default(),
+            names: device_names(None),
+            desktop: Rect { x: 0, y: 0, width: 100, height: 100 },
+            motion: MotionTracker::default(),
+            client: None,
+            held: Vec::new(),
+            tap_ms: 0,
+        }
+    }
+
+    #[test]
+    fn client_can_half_close_and_disconnect_wakes_a_long_pause() {
+        let (client, server) = UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        wait(Some(&server), Duration::from_millis(5)).unwrap();
+        let close = std::thread::spawn(move || {
+            sleep(Duration::from_millis(50));
+            drop(client);
+        });
+        let start = Instant::now();
+        let err = wait(Some(&server), Duration::from_secs(4)).unwrap_err();
+        assert!(err.to_string().contains("client disconnected"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        close.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_hold_retries_failed_release() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut input = recording_input();
+        input.watch(Some(server));
+        let ctrl = KeyCode::KEY_LEFTCTRL.0;
+        input.keyboard.disconnect = Some((ctrl, client));
+        input.keyboard.fail_once = Some((ctrl, 0));
+        assert!(input.hold(&["ctrl".into()], 4.0).is_err());
+        assert_eq!(input.keyboard.keys, [(ctrl, 1), (ctrl, 0), (ctrl, 0)]);
+        assert!(input.held.is_empty());
+    }
+
+    #[test]
+    fn disconnect_during_drag_unwinds_only_this_gestures_controls() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut input = recording_input();
+        let alt = KeyCode::KEY_LEFTALT.0;
+        let ctrl = KeyCode::KEY_LEFTCTRL.0;
+        let left = KeyCode::BTN_LEFT.0;
+        let right = KeyCode::BTN_RIGHT.0;
+        input.key(alt, true).unwrap();
+        input.button(Button::Right, true).unwrap();
+        input.watch(Some(server));
+        input.pointer.disconnect = Some((left, client));
+        let result = input.with_modifiers(&["alt".into(), "ctrl".into()], |i| {
+            i.drag((1, 2), (20, 30), Button::Left, 10)
+        });
+        assert!(result.is_err());
+        assert_eq!(input.pointer.keys, [(right, 1), (left, 1), (left, 0)]);
+        assert_eq!(input.keyboard.keys, [(alt, 1), (ctrl, 1), (ctrl, 0)]);
+        assert_eq!(input.held, [Control::Key(alt), Control::Button(Button::Right)]);
+    }
+
+    #[test]
+    fn interrupted_typing_releases_shift_and_key_even_on_partial_write() {
+        let shift = KeyCode::KEY_LEFTSHIFT.0;
+        let a = KeyCode::KEY_A.0;
+        for disconnect in [false, true] {
+            let mut input = recording_input();
+            if disconnect {
+                let (client, server) = UnixStream::pair().unwrap();
+                input.watch(Some(server));
+                input.keyboard.disconnect = Some((a, client));
+            } else {
+                input.keyboard.fail_once = Some((a, 1));
+            }
+            assert!(input.type_text("Ab", 4).is_err());
+            assert_eq!(input.keyboard.keys, [(shift, 1), (a, 1), (a, 0), (shift, 0)]);
+            assert!(input.held.is_empty());
+            input.watch(None);
+            input.type_text("b", 4).unwrap();
+        }
+    }
+
+    #[test]
+    fn sample_is_bound_to_the_last_successful_motion_and_layout() {
+        let tracker = MotionTracker::default();
+        let d = Rect { x: 0, y: 0, width: 100, height: 200 };
+        let moved = Rect { x: -20, ..d };
+        tracker.reset(Some(d));
+        tracker.emit(d, (5, 10), || Ok(())).unwrap();
+        let first = tracker.latest().unwrap();
+        tracker.emit(d, (12, 30), || Ok(())).unwrap();
+        assert!(!tracker.consume(first));
+        assert_eq!(tracker.latest().unwrap().position, (12, 30));
+        tracker.reset(Some(moved));
+        assert_eq!(tracker.latest(), None);
+        tracker.emit(d, (12, 30), || Ok(())).unwrap();
+        assert_eq!(tracker.latest(), None);
+        tracker.emit(moved, (19, 30), || Ok(())).unwrap();
+        assert!(tracker.consume(tracker.latest().unwrap()));
+        assert_eq!(tracker.latest(), None);
+        tracker.emit(moved, (19, 30), || Ok(())).unwrap();
+        assert!(tracker.emit(moved, (19, 35), || bail!("simulated emit failure")).is_err());
+        assert_eq!(tracker.latest(), None);
     }
 }

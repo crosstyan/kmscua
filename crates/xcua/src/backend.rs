@@ -234,6 +234,7 @@ impl XBackend {
     fn status(&self) -> Result<Status> {
         let cap = lock(&self.capture);
         Ok(Status {
+            layout_rev: 0,
             version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: env!("KMSCUA_BUILD_ID").to_string(),
             build: env!("KMSCUA_BUILD").to_string(),
@@ -373,6 +374,8 @@ impl XBackend {
                 (serde_json::to_value(self.record_start(opts)?)?, empty)
             }
             RecordStop => (serde_json::to_value(self.record_stop()?)?, empty),
+            Guarded { .. } => bail!("guarded scanout gestures require cuad"),
+            Stream { .. } => bail!("DMA-BUF streaming requires cuad"),
             SetLayout { .. } => bail!(
                 "SetLayout is not supported on X11: the X server owns the monitor layout (RandR) and xcua reads it from there; one Xvfb is one display"
             ),
@@ -448,9 +451,10 @@ impl Kind {
     fn of(req: &Request) -> Self {
         use Request::*;
         match req {
-            Ping | Status | Displays | Screenshot { .. } | Cursor | SetLayout { .. } => Kind::Read,
+            Ping | Status | Displays | Stream { .. } | Screenshot { .. } | Cursor | SetLayout { .. } => Kind::Read,
             RecordStart { .. } | RecordStop | RecordStatus => Kind::Record,
-            PointerMove { .. }
+            Guarded { .. }
+            | PointerMove { .. }
             | PointerButton { .. }
             | Click { .. }
             | Drag { .. }

@@ -5,6 +5,8 @@
 //! context: it answers screenshot requests over a channel and, while a
 //! recording is active, grabs a frame on every tick between requests.
 
+mod stream;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -39,6 +41,10 @@ pub struct RecordConfig {
 }
 
 enum CaptureCmd {
+    Export(Sender<Result<stream::Export>>),
+    LayoutRev(Sender<u64>),
+    /// Wake the worker even when idle so it can observe a settled cursor plane.
+    Motion,
     Screenshot {
         cursor: bool,
         region: Option<Rect>,
@@ -48,7 +54,7 @@ enum CaptureCmd {
         reply: Sender<Result<(serde_json::Value, Vec<u8>)>>,
     },
     Cursor(Sender<Result<serde_json::Value>>),
-    Displays(Sender<Result<serde_json::Value>>),
+    Displays(Sender<Result<(serde_json::Value, u64)>>),
     Info(Sender<CaptureInfo>),
     /// Place the displays; answers the new desktop rect.
     SetLayout {
@@ -81,6 +87,7 @@ struct CaptureInfo {
 type DesktopUpdate = Arc<Mutex<Option<Rect>>>;
 
 struct CaptureWorker {
+    layout_rev: u64,
     capture: Capturer,
     rec: RecordConfig,
     recorder: Option<Recorder>,
@@ -91,28 +98,52 @@ struct CaptureWorker {
 impl CaptureWorker {
     /// Re-enumerate after a hotplug. Not while recording: the recorder's
     /// frame size is fixed, so the change waits until it stops.
-    fn hotplug(&mut self) {
-        if self.recorder.as_ref().map(|r| r.is_running()).unwrap_or(false) {
-            return;
+    fn hotplug(&mut self) -> u64 {
+        // Zero withholds the live revision whenever the current placement
+        // cannot be verified. Legacy captures still use the last good layout.
+        if self.recorder.as_ref().is_some_and(Recorder::is_running) {
+            return 0;
         }
-        if self.capture.check_hotplug() {
-            if let Ok(d) = self.capture.desktop_rect() {
-                *self.desktop_update.lock().unwrap() = Some(d);
+        match self.capture.check_hotplug() {
+            Ok(true) => {
+                self.layout_rev += 1;
+                if let Ok(d) = self.capture.desktop_rect() {
+                    *self.desktop_update.lock().unwrap() = Some(d);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("display re-enumeration failed: {e:#}");
+                return 0;
             }
         }
+        self.layout_rev
     }
 
     fn run(mut self, rx: mpsc::Receiver<CaptureCmd>) {
+        let mut probe = None;
         loop {
-            let timeout = match &self.recorder {
-                Some(r) if r.is_running() => r
-                    .next_tick()
-                    .saturating_duration_since(Instant::now()),
-                _ => Duration::from_secs(3600),
-            };
+            let now = Instant::now();
+            if probe.is_some_and(|due| due <= now) {
+                probe = None;
+                if self.capture.calibration_pending() {
+                    let _ = self.capture.cursor();
+                }
+            }
+            if probe.is_none() && self.capture.calibration_pending() {
+                probe = Some(now + Duration::from_millis(50));
+            }
+            let next_record = self.recorder.as_ref().filter(|r| r.is_running()).map(Recorder::next_tick);
+            // An always-readable request queue must not starve the recorder.
+            if next_record.is_some_and(|due| due <= now) {
+                self.tick();
+            }
+            let timeout = next_record.into_iter().chain(probe).min()
+                .map(|due| due.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(3600));
             match rx.recv_timeout(timeout) {
                 Ok(cmd) => self.handle(cmd),
-                Err(RecvTimeoutError::Timeout) => self.tick(),
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
                     if let Some(mut r) = self.recorder.take() {
                         let _ = r.stop();
@@ -187,6 +218,22 @@ impl CaptureWorker {
 
     fn handle(&mut self, cmd: CaptureCmd) {
         match cmd {
+            CaptureCmd::Motion => {}
+            CaptureCmd::LayoutRev(reply) => {
+                let _ = reply.send(self.hotplug());
+            }
+            CaptureCmd::Export(reply) => {
+                let layout_rev = self.hotplug();
+                if layout_rev == 0 {
+                    let _ = reply.send(Err(anyhow!("cannot verify layout, stop any recording first")));
+                    return;
+                }
+                let at = Instant::now();
+                let frame = self.capture.export().map(|(frame, render_node, region)| stream::Export {
+                    frame, render_node, region, at, layout_rev,
+                });
+                let _ = reply.send(frame);
+            }
             CaptureCmd::Screenshot {
                 cursor,
                 region,
@@ -195,11 +242,15 @@ impl CaptureWorker {
                 quality,
                 reply,
             } => {
-                self.hotplug();
+                let layout_rev = self.hotplug();
                 let r = self
                     .capture
                     .screenshot(cursor, region, max_side, format, quality)
-                    .and_then(|(info, bytes)| Ok((serde_json::to_value(info)?, bytes)));
+                    .and_then(|(info, bytes)| {
+                        let mut data = serde_json::to_value(info)?;
+                        data["layout_rev"] = json!(layout_rev);
+                        Ok((data, bytes))
+                    });
                 let _ = reply.send(r);
             }
             CaptureCmd::Cursor(reply) => {
@@ -207,8 +258,9 @@ impl CaptureWorker {
                 let _ = reply.send(self.capture.cursor().and_then(|c| Ok(serde_json::to_value(c)?)));
             }
             CaptureCmd::Displays(reply) => {
-                self.hotplug();
-                let _ = reply.send(self.capture.displays().and_then(|d| Ok(serde_json::to_value(d)?)));
+                let layout_rev = self.hotplug();
+                let result = self.capture.displays().and_then(|d| Ok((serde_json::to_value(d)?, layout_rev)));
+                let _ = reply.send(result);
             }
             CaptureCmd::Info(reply) => {
                 let record_codec = match *self.rec.codec.lock().unwrap() {
@@ -228,7 +280,12 @@ impl CaptureWorker {
                     let _ = reply.send(Err(anyhow!("cannot change the layout while recording")));
                 } else {
                     self.hotplug();
-                    let _ = reply.send(self.capture.set_layout(monitors));
+                    let result = self.capture.set_layout(monitors);
+                    if result.is_ok() {
+                        self.layout_rev += 1;
+                        self.desktop_update.lock().unwrap().take();
+                    }
+                    let _ = reply.send(result);
                 }
             }
             CaptureCmd::RecordStart {
@@ -365,6 +422,8 @@ fn chown_path(path: &Path, uid: u32) {
 }
 
 pub struct Daemon {
+    stream_uid: Option<u32>,
+    stream_worker: Option<std::thread::JoinHandle<()>>,
     capture_tx: Sender<CaptureCmd>,
     pub input: Input,
     desktop_update: DesktopUpdate,
@@ -401,7 +460,8 @@ fn save_layout(path: &Path, monitors: &[LayoutMonitor]) -> Result<()> {
 }
 
 impl Daemon {
-    pub fn new(capture: Capturer, input: Input, rec: RecordConfig, layout_file: PathBuf) -> Self {
+    pub fn new(mut capture: Capturer, input: Input, rec: RecordConfig, layout_file: PathBuf, stream_uid: Option<u32>) -> Self {
+        capture.track_motion(input.motion());
         let record_dir = rec.dir.display().to_string();
         if let Err(e) = fs::create_dir_all(&rec.dir) {
             log::warn!("create {}: {e}", rec.dir.display());
@@ -412,6 +472,9 @@ impl Daemon {
         let (tx, rx) = mpsc::channel();
         let desktop_update: DesktopUpdate = Default::default();
         let worker = CaptureWorker {
+            // Avoid reusing the same generation after a daemon restart.
+            layout_rev: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_nanos() as u64,
             capture,
             rec,
             recorder: None,
@@ -423,6 +486,8 @@ impl Daemon {
             .spawn(move || worker.run(rx))
             .expect("spawn capture thread");
         Self {
+            stream_uid,
+            stream_worker: None,
             capture_tx: tx,
             input,
             desktop_update,
@@ -437,7 +502,9 @@ impl Daemon {
     fn sync_pointer(&mut self) -> Result<()> {
         let pending = self.desktop_update.lock().unwrap().take();
         match pending {
-            Some(d) => self.input.set_desktop(d),
+            Some(d) => self.input.set_desktop(d).inspect_err(|_| {
+                self.desktop_update.lock().unwrap().get_or_insert(d);
+            }),
             None => Ok(()),
         }
     }
@@ -497,9 +564,39 @@ impl Daemon {
             }
         };
         self.served += 1;
+        if let Request::Stream { fps } = req {
+            return self.start_stream(stream, fps);
+        }
+        // Complete a pending pointer resize before the final revision check.
+        // Do not resize into a different layout between validation and dispatch.
+        if let Err(e) = self.sync_pointer() {
+            return reply_err(&mut stream, e.to_string());
+        }
+        let req = match req {
+            Request::Guarded { layout_rev, action } => {
+                if self.input.has_held_controls() {
+                    return reply_err(&mut stream, "virtual keys or buttons already held".into());
+                }
+                let current = self.ask(CaptureCmd::LayoutRev)?;
+                if let Err(e) = validate_gesture(layout_rev, current, &action) {
+                    return reply_err(&mut stream, e.to_string());
+                }
+                *action
+            }
+            req => req,
+        };
         let t0 = Instant::now();
         let name = op_name(&req);
+        let motion = matches!(req, Request::Click { .. } | Request::Drag { .. }
+            | Request::Scroll { .. } | Request::PointerMove { .. } | Request::Wake);
+        if motion || matches!(req, Request::Type { .. } | Request::KeyCombo { .. } | Request::KeyHold { .. }) {
+            self.input.watch(Some(stream.try_clone()?));
+        }
         let result = self.dispatch(req);
+        self.input.watch(None);
+        if motion {
+            let _ = self.capture_tx.send(CaptureCmd::Motion);
+        }
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         match result {
             Ok((data, payload)) => {
@@ -522,20 +619,22 @@ impl Daemon {
     fn dispatch(&mut self, req: Request) -> Result<(serde_json::Value, Vec<u8>)> {
         use Request::*;
         let empty = Vec::new();
-        self.sync_pointer()?;
         Ok(match req {
+            Guarded { .. } => bail!("nested guarded request"),
+            Stream { .. } => bail!("stream requires a dedicated connection"),
             Ping => (json!({"pong": true}), empty),
             SetLayout { monitors } => {
                 let saved = monitors.clone();
                 let desktop = self.ask(|reply| CaptureCmd::SetLayout { monitors, reply })??;
-                self.input.set_desktop(desktop)?;
+                *self.desktop_update.lock().unwrap() = Some(desktop);
+                self.sync_pointer()?;
                 if let Err(e) = save_layout(&self.layout_file, &saved) {
                     log::warn!("layout applied but not saved: {e:#}");
                 }
                 (serde_json::to_value(self.status()?)?, empty)
             }
             Status => (serde_json::to_value(self.status()?)?, empty),
-            Displays => (self.ask(CaptureCmd::Displays)??, empty),
+            Displays => (self.ask(CaptureCmd::Displays)??.0, empty),
             Screenshot {
                 max_side,
                 format,
@@ -646,12 +745,13 @@ impl Daemon {
     }
 
     fn status(&mut self) -> Result<Status> {
-        let displays = self.ask(CaptureCmd::Displays)??;
+        let (displays, layout_rev) = self.ask(CaptureCmd::Displays)??;
         // Displays may just have re-enumerated; let the pointer follow first
         // so `desktop` below is what input will use.
         self.sync_pointer()?;
         let info = self.ask(CaptureCmd::Info)?;
         Ok(Status {
+            layout_rev,
             version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: env!("KMSCUA_BUILD_ID").to_string(),
             build: env!("KMSCUA_BUILD").to_string(),
@@ -670,6 +770,27 @@ impl Daemon {
     }
 }
 
+fn validate_gesture(expected: u64, current: u64, req: &Request) -> Result<()> {
+    if current == 0 || expected != current {
+        bail!("display layout changed since observation, take another screenshot");
+    }
+    if !matches!(req, Request::PointerMove { .. } | Request::Click { .. } | Request::Drag { .. }
+        | Request::Scroll { .. } | Request::KeyCombo { .. } | Request::Type { .. }) {
+        bail!("expected one complete input gesture");
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_or_incomplete_gestures_never_reach_input() {
+    let click = Request::PointerMove { x: 10, y: 20 };
+    assert!(validate_gesture(4, 4, &click).is_ok());
+    assert!(validate_gesture(0, 0, &click).is_err());
+    assert!(validate_gesture(4, 5, &click).is_err());
+    assert!(validate_gesture(4, 4, &Request::Key { code: 2, down: true }).is_err());
+    assert!(validate_gesture(4, 4, &Request::Guarded { layout_rev: 4, action: Box::new(click) }).is_err());
+}
+
 fn reply_err(stream: &mut UnixStream, message: String) -> Result<()> {
     let header = Header {
         ok: false,
@@ -685,6 +806,8 @@ fn reply_err(stream: &mut UnixStream, message: String) -> Result<()> {
 fn op_name(req: &Request) -> &'static str {
     use Request::*;
     match req {
+        Guarded { .. } => "guarded",
+        Stream { .. } => "stream",
         Ping => "ping",
         Status => "status",
         Displays => "displays",

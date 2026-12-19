@@ -35,6 +35,10 @@ struct Args {
     /// next login picks up the group (env KMSCUA_OWNER).
     #[arg(long, env = "KMSCUA_OWNER")]
     owner: Option<String>,
+    /// Allow this trusted local user to receive raw primary scanout DMA-BUFs.
+    /// Disabled by default. The user must also have access to the socket.
+    #[arg(long, env = "KMSCUA_STREAM_USER")]
+    stream_user: Option<String>,
     /// DRM device (default: auto-detect the card with an active CRTC).
     #[arg(long)]
     device: Option<String>,
@@ -145,7 +149,8 @@ fn main() -> Result<()> {
         owner_uid,
         zero_copy,
     };
-    let mut daemon = server::Daemon::new(capture, input, rec, args.layout_file.clone());
+    let stream_uid = args.stream_user.as_deref().map(server::lookup_uid).transpose()?;
+    let mut daemon = server::Daemon::new(capture, input, rec, args.layout_file.clone(), stream_uid);
 
     if args.check {
         let (info, bytes) = daemon.screenshot(Some(1280))?;

@@ -1,0 +1,22 @@
+--- a/src/cursor.c
++++ b/src/cursor.c
+@@ -175,13 +175,15 @@
+     cursor->y = (int32_t)crtc_y;
+
+     /* Read hotspot if available (VM drivers like virtio export this) */
++    /* kmscua calibrates only when *both* properties are absent. Distinguish
++     * that case from a genuine upper-left hotspot without changing the ABI. */
+     uint64_t hot_x = 0, hot_y = 0;
+-    get_property_value(ctx->drm_fd, cursor_plane_id,
++    int x_status = get_property_value(ctx->drm_fd, cursor_plane_id,
+                        DRM_MODE_OBJECT_PLANE, "HOTSPOT_X", &hot_x);
+-    get_property_value(ctx->drm_fd, cursor_plane_id,
++    int y_status = get_property_value(ctx->drm_fd, cursor_plane_id,
+                        DRM_MODE_OBJECT_PLANE, "HOTSPOT_Y", &hot_y);
+-    cursor->hot_x = (int32_t)hot_x;
+-    cursor->hot_y = (int32_t)hot_y;
++    cursor->hot_x = x_status && y_status ? -1 : (int32_t)hot_x;
++    cursor->hot_y = x_status && y_status ? -1 : (int32_t)hot_y;
+
+     /* Get cursor framebuffer info */
+     drmModeFB2 *fb2 = drmModeGetFB2(ctx->drm_fd, plane->fb_id);

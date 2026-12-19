@@ -1,0 +1,15 @@
+[package]
+name = "kmscua-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local DMA-BUF frame transport and unprivileged scanout rendering for kmscua"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "0.25", default-features = false }
+kmscua-proto = { path = "../proto" }
+libdrmtap = { path = "../libdrmtap" }
+rustix = { version = "1.1.5", features = ["net", "time"] }

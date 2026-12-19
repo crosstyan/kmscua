@@ -29,6 +29,9 @@ use image::{codecs::jpeg::JpegEncoder, ImageEncoder, RgbaImage};
 use kmscua_proto::{CursorInfo, DisplayInfo, ImageFormat, LayoutMonitor, Rect, ScreenshotInfo};
 use libdrmtap::{Config, DrmTap};
 
+use crate::input::MotionTracker;
+mod hotspot;
+
 const FOURCC_XR24: u32 = 0x3432_5258; // 'XR24' BGRX little-endian
 const FOURCC_AR24: u32 = 0x3432_5241; // 'AR24' BGRA
 const FOURCC_XB24: u32 = 0x3432_4258; // 'XB24' RGBX
@@ -40,6 +43,31 @@ pub const LAYOUT_COMPOSITOR: &str = "compositor";
 struct Head {
     tap: DrmTap,
     info: DisplayInfo,
+    hotspots: hotspot::Calibration,
+}
+
+impl Head {
+    /// Keep the cursor origin unchanged for compositing. The learned hotspot
+    /// affects only where the pointer is reported inside the sprite.
+    fn read_cursor(&mut self, tracker: &MotionTracker) -> Result<(libdrmtap::Cursor, CursorInfo)> {
+        let motion = tracker.latest();
+        let c = self.tap.get_cursor().map_err(|e| anyhow!("get_cursor({}): {e}", self.info.name))?;
+        let mut info = cursor_info(&c);
+        // The direct path marks missing properties. Older helpers have no
+        // such marker, so treat even their (0, 0) answer as authoritative.
+        if c.visible() && (c.hot_x(), c.hot_y()) == (-1, -1) {
+            if let (Some(px), Some(d)) = (c.pixels(), self.info.desktop) {
+                let size = (self.info.width, self.info.height);
+                self.hotspots.observe(&mut info, px, d, size, motion, tracker);
+            }
+        } else {
+            self.hotspots.interrupt();
+            if let Some(m) = motion.filter(|m| c.visible() && m.at.elapsed() >= hotspot::LAG) {
+                tracker.consume(m);
+            }
+        }
+        Ok((c, info))
+    }
 }
 
 pub struct Capturer {
@@ -47,6 +75,7 @@ pub struct Capturer {
     helper: Option<String>,
     /// `--crtc`: capture only this CRTC. 0 = every active one.
     only_crtc: u32,
+    retry_hotplug: bool,
     heads: Vec<Head>,
     /// The head that is 1:1 with desktop space. Also answers `gpu_driver`
     /// and feeds the zero-copy recorder.
@@ -56,6 +85,7 @@ pub struct Capturer {
     /// The layout last pushed; re-applied after a hotplug re-enumeration.
     monitors: Vec<LayoutMonitor>,
     layout: Option<String>,
+    motion: MotionTracker,
 }
 
 /// A captured region as tightly packed RGBA plus where it came from.
@@ -84,12 +114,14 @@ impl Capturer {
             device,
             helper,
             only_crtc: crtc_id,
+            retry_hotplug: false,
             heads: Vec::new(),
             primary: 0,
             cursor_ok: false,
             gpu_driver: None,
             monitors: Vec::new(),
             layout: None,
+            motion: MotionTracker::default(),
         };
         s.open_heads()?;
         Ok(s)
@@ -146,6 +178,7 @@ impl Capturer {
             }
             heads.push(Head {
                 tap,
+                hotspots: hotspot::Calibration::default(),
                 info: DisplayInfo {
                     name: d.name,
                     crtc_id: d.crtc_id,
@@ -198,6 +231,7 @@ impl Capturer {
         self.primary = 0;
         self.monitors.clear();
         self.layout = None;
+        self.reset_motion();
         if self.heads.len() > 1 {
             log::info!(
                 "{} active displays, no layout: capturing {} only; push the compositor layout with `cua layout`",
@@ -229,6 +263,7 @@ impl Capturer {
         self.primary = plan.primary;
         self.monitors = monitors;
         self.layout = Some(LAYOUT_COMPOSITOR.to_string());
+        self.reset_motion();
         let desktop = self.desktop_rect()?;
         log::info!(
             "layout: desktop {}x{} at ({},{}); {}",
@@ -252,22 +287,45 @@ impl Capturer {
         self.layout.clone()
     }
 
+    pub fn track_motion(&mut self, motion: MotionTracker) {
+        self.motion = motion;
+        self.reset_motion();
+    }
+
+    fn reset_motion(&mut self) {
+        // A partial desktop can map an ABS point to the wrong output.
+        let complete = self.heads.iter().all(|h| h.info.desktop.is_some());
+        let desktop = if complete { self.desktop_rect().ok() } else { None };
+        self.invalidate_hotspots(desktop);
+    }
+
+    fn invalidate_hotspots(&mut self, desktop: Option<Rect>) {
+        self.motion.reset(desktop);
+        for h in &mut self.heads {
+            h.hotspots = hotspot::Calibration::default();
+        }
+    }
+
+    pub fn calibration_pending(&self) -> bool {
+        self.motion.latest().is_some_and(|m| m.at.elapsed() <= hotspot::MAX_AGE)
+    }
+
     /// Re-enumerate after a monitor was plugged, unplugged or re-moded.
     /// Returns true when the heads were rebuilt (the desktop rect may have
     /// changed and the pointer range must follow).
-    pub fn check_hotplug(&mut self) -> bool {
+    pub fn check_hotplug(&mut self) -> Result<bool> {
         let changed = self.heads.get_mut(self.primary).map(|h| h.tap.displays_changed()).unwrap_or(false);
-        if !changed {
-            return false;
+        if !changed && !self.retry_hotplug {
+            return Ok(false);
         }
         log::info!("display topology changed, re-enumerating");
-        match self.open_heads() {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("re-enumeration failed: {e:#}; keeping the previous heads");
-                false
-            }
-        }
+        self.invalidate_hotspots(None);
+        // displays_changed updates its topology hash before we can reopen.
+        // A failed enumeration must not make the next check report success.
+        self.retry_hotplug = true;
+        self.open_heads()?;
+        self.retry_hotplug = false;
+        Ok(true)
     }
 
     pub fn gpu_driver(&self) -> Option<String> {
@@ -294,9 +352,9 @@ impl Capturer {
         let primary = self.primary;
         for (i, h) in self.heads.iter_mut().enumerate() {
             let Some(d) = h.info.desktop else { continue };
-            let c = h.tap.get_cursor().map_err(|e| anyhow!("get_cursor({}): {e}", h.info.name))?;
-            let info = to_desktop(&cursor_info(&c), &d, h.info.width, h.info.height);
-            if c.visible() {
+            let (_, cursor) = h.read_cursor(&self.motion)?;
+            let info = to_desktop(&cursor, &d, h.info.width, h.info.height);
+            if info.visible {
                 return Ok(info);
             }
             if hidden.is_none() || i == primary {
@@ -337,9 +395,8 @@ impl Capturer {
             let native = Rect { x: nx0 as i32, y: ny0 as i32, width: nx1 - nx0, height: ny1 - ny0 };
             let mut img = grab_native(&mut h.tap, &h.info.name, native)?;
             if with_cursor {
-                match h.tap.get_cursor() {
-                    Ok(c) => {
-                        let info = cursor_info(&c);
+                match h.read_cursor(&self.motion) {
+                    Ok((c, info)) => {
                         if c.visible() {
                             if let Some(px) = c.pixels() {
                                 composite_cursor(&mut img, &native, &info, px);
@@ -367,6 +424,17 @@ impl Capturer {
         })
     }
 
+    /// Export the primary head for conversion on the GPU that owns it.
+    pub fn export(&mut self) -> Result<(libdrmtap::ExportedFrame, Option<String>, Rect)> {
+        let head = self.heads.get_mut(self.primary).ok_or_else(|| anyhow!("no display"))?;
+        let region = head.info.desktop.ok_or_else(|| anyhow!("primary head is not placed"))?;
+        let frame = head.tap.export().map_err(|e| anyhow!("export({}): {e}", head.info.name))?;
+        if (frame.desc.width, frame.desc.height) != (head.info.width, head.info.height) {
+            bail!("primary scanout changed size during export");
+        }
+        Ok((frame, head.tap.render_node(), region))
+    }
+
     /// Grab the primary scanout as a dma-buf without mapping or converting it.
     pub fn grab_scanout(&mut self, with_cursor: bool) -> Result<Scanout> {
         let grabbed = Instant::now();
@@ -376,9 +444,9 @@ impl Capturer {
             bail!("capture path returned no dma-buf");
         }
         let cursor = if with_cursor {
-            head.tap.get_cursor().ok().and_then(|c| {
+            head.read_cursor(&self.motion).ok().and_then(|(c, info)| {
                 let px = c.pixels().filter(|_| c.visible())?.to_vec();
-                Some((cursor_info(&c), px))
+                Some((info, px))
             })
         } else {
             None
@@ -485,8 +553,9 @@ fn cursor_info(c: &libdrmtap::Cursor) -> CursorInfo {
         visible: c.visible(),
         x: c.x(),
         y: c.y(),
-        hot_x: c.hot_x(),
-        hot_y: c.hot_y(),
+        // The build patch marks absent driver properties with -1 internally.
+        hot_x: c.hot_x().max(0),
+        hot_y: c.hot_y().max(0),
         width: c.width(),
         height: c.height(),
     }
@@ -502,8 +571,9 @@ fn to_desktop(c: &CursorInfo, d: &Rect, scan_w: u32, scan_h: u32) -> CursorInfo 
         visible: c.visible,
         x: d.x + sx(c.x),
         y: d.y + sy(c.y),
-        hot_x: sx(c.hot_x),
-        hot_y: sy(c.hot_y),
+        // Scale the actual pointer point once, avoiding two rounding errors.
+        hot_x: sx(c.x.saturating_add(c.hot_x)) - sx(c.x),
+        hot_y: sy(c.y.saturating_add(c.hot_y)) - sy(c.y),
         width: ((c.width as f64 * fx).round() as u32).max(1),
         height: ((c.height as f64 * fy).round() as u32).max(1),
     }
@@ -882,6 +952,14 @@ mod tests {
         let t = to_desktop(&c, &d, 3840, 2160);
         assert_eq!((t.x, t.y), (3840 + 2460, 1080));
         assert_eq!((t.hot_x, t.hot_y, t.width), (3, 6, 24));
+    }
+
+    #[test]
+    fn fractional_scale_rounds_the_hotspot_position_once() {
+        let d = Rect { x: -100, y: -50, width: 100, height: 100 };
+        let c = CursorInfo { visible: true, x: 1, y: 1, hot_x: 1, hot_y: 1, width: 32, height: 32 };
+        let t = to_desktop(&c, &d, 200, 200);
+        assert_eq!((t.x + t.hot_x, t.y + t.hot_y), (-99, -49));
     }
 
     #[test]

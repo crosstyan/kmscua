@@ -64,6 +64,12 @@ pub enum Request {
     /// Daemon status: backend, displays, uinput devices, uptime.
     Status,
     Displays,
+    /// Upgrade the connection to a cursorless primary-output DMA-BUF stream.
+    /// Use kmscua_stream::Stream for the handshake and subsequent FD transfer.
+    Stream { fps: u8 },
+    /// Perform one complete input gesture only if the display layout still
+    /// matches the screenshot. Older daemons reject this entire request.
+    Guarded { layout_rev: u64, action: Box<Request> },
     /// One frame of the scanout with the hardware cursor composited in.
     Screenshot {
         /// Upper bound on the longest side of the returned image. The
@@ -293,6 +299,9 @@ pub struct ScreenshotInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
+    /// Generation of the KMS desktop mapping. Zero if unknown or frozen for recording.
+    #[serde(default)]
+    pub layout_rev: u64,
     pub version: String,
     /// `<git hash>[-dirty]` of the daemon's build; `cua doctor` compares it
     /// with its own to catch a daemon that was not restarted after an

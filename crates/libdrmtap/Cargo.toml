@@ -7,3 +7,8 @@ description = "Safe wrapper for libdrmtap, sourced from the git submodule"
 
 [dependencies]
 libdrmtap-sys = { path = "../libdrmtap-sys" }
+libc.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

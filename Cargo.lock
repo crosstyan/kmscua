@@ -630,9 +630,11 @@ dependencies = [
  "image",
  "kmscua-buildinfo",
  "kmscua-proto",
+ "kmscua-stream",
  "libc",
  "libdrmtap",
  "log",
+ "rustix",
  "serde",
  "serde_json",
 ]
@@ -1248,6 +1250,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmscua-stream"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "kmscua-proto",
+ "libdrmtap",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1263,7 +1278,10 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 name = "libdrmtap"
 version = "0.5.4"
 dependencies = [
+ "libc",
  "libdrmtap-sys",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@ name = "cuad"
 path = "src/main.rs"
 
 [dependencies]
+rustix = { version = "1", features = ["net", "event"] }
+kmscua-stream = { path = "../stream" }
 kmscua-proto = { path = "../proto" }
 libdrmtap = { path = "../libdrmtap" }
 anyhow.workspace = true
