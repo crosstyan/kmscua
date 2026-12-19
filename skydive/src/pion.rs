@@ -1,6 +1,6 @@
 //! Optional media peer. Only the Rust parent holds the ChatGPT sign-in and
 //! proxy configuration. KSP2 adds H.264 samples and typed events after setup.
-use crate::{Config, loopback, relay, session_created, signaling};
+use crate::{Config, exit::Exit, loopback, relay, session_created, signaling};
 use anyhow::{Context, Result, ensure};
 use opendyv_protocol::{MAX_EVENT_BYTES, MAX_OFFER_BYTES, ServerEvent};
 use std::{process::Stdio, time::Duration};
@@ -86,14 +86,21 @@ async fn session(
 }
 
 pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
-    let path = std::env::current_exe()?.with_file_name("cua-pion");
-    let mut child = Command::new(path)
+    let exit = config.exit.as_deref().map(Exit::load).transpose()?;
+    let mut cmd = match &exit {
+        Some(remote) => {
+            relay::proxy()?;
+            remote.launcher()?
+        }
+        None => Command::new(std::env::current_exe()?.with_file_name("cua-pion")),
+    };
+    let mut child = cmd
         .env_clear()
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("install cua-pion beside cua-skydive")?;
+        .context("start Pion peer (install cua-pion or cua-pion-ssh beside cua-skydive)")?;
     let mut input = child.stdin.take().context("missing Pion input")?;
     let mut output = child.stdout.take().context("missing Pion output")?;
     input
@@ -101,15 +108,32 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
         .await?;
     let offer = String::from_utf8(read_frame(&mut output, MAX_OFFER_BYTES).await?)?;
     let mut offline = None;
-    let result = if config.connect || config.check_proxy {
+    let result = if let Some(remote) = &exit {
+        let offer = remote.offer(&offer)?;
+        eprintln!("Pinned exit mapping verified.");
+        if config.check_proxy {
+            Ok(())
+        } else {
+            let response = signaling::exchange(offer, relay::proxy()?, config).await?;
+            let answer = Exit::answer(&response.transport.sdp)?;
+            session(
+                &mut input,
+                &mut output,
+                &answer,
+                &response.session.id,
+                config,
+                preview,
+            )
+            .await
+        }
+    } else if config.connect || config.check_proxy {
         let proxy = relay::proxy()?;
         let (mut relay, offer) = relay::Relay::start(proxy, relay::stun()?, &offer).await?;
         if config.check_proxy {
             eprintln!("Pion offer passed proxy and address checks.");
             Ok(())
         } else {
-            let response =
-                signaling::exchange(offer, proxy, config.macos_compat, config.gnome).await?;
+            let response = signaling::exchange(offer, proxy, config).await?;
             let answer = relay.route(&response.transport.sdp).await?;
             tokio::select! {
                 result = session(&mut input,&mut output,&answer,&response.session.id,config,preview) => result,
@@ -118,7 +142,7 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
         }
     } else {
         let scenario = if preview.is_some() {
-            loopback::Scenario::Preview((u16::from(config.fps) * config.seconds).min(3))
+            loopback::scenario(config)
         } else {
             loopback::Scenario::SetupOnly
         };
@@ -127,7 +151,11 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
         session(&mut input, &mut output, &answer, "offline", config, preview).await
     };
     drop(input);
-    let status = timeout(Duration::from_secs(2), child.wait()).await;
+    let status = timeout(
+        Duration::from_secs(if exit.is_some() { 8 } else { 2 }),
+        child.wait(),
+    )
+    .await;
     result?;
     ensure!(
         status.context("Pion peer shutdown timed out")??.success(),

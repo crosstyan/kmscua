@@ -105,3 +105,70 @@ fn pion_confirms_a_rust_session_without_media() -> std::io::Result<()> {
     assert!(log.contains("Pion confirmed session.created"), "{log}");
     Ok(())
 }
+
+#[test]
+fn managed_followup_survives_pause_and_closes_on_deadline() -> std::io::Result<()> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
+        .env_clear()
+        .args([
+            "--managed",
+            "--interactive",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--fps",
+            "8",
+            "--seconds",
+            "2",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    input.write_all(b"\x02\0\0\0go")?;
+    let mut n = 0;
+    let mut labels = vec![];
+    let mut tag = [0];
+    let image = vec![123; 320 * 180 * 4];
+    while output.read(&mut tag)? != 0 {
+        match tag[0] {
+            b'F' => {
+                n += 1;
+                match n {
+                    1..=3 => input.write_all(b"V\x01\0\0\0\0\0\0\0")?,
+                    4..=5 => {
+                        input.write_all(b"P")?;
+                        continue;
+                    }
+                    6 => input.write_all(b"T\x03\0\0\0\0\0\0\0\x04\0\0\0next")?,
+                    _ => input.write_all(b"V\x03\0\0\0\0\0\0\0")?,
+                }
+                input.write_all(&image)?;
+            }
+            b'D' => {
+                let mut generation = [0; 8];
+                let mut len = [0; 4];
+                output.read_exact(&mut generation)?;
+                output.read_exact(&mut len)?;
+                let mut data = vec![0; u32::from_le_bytes(len) as usize];
+                output.read_exact(&mut data)?;
+                let shape: serde_json::Value = serde_json::from_slice(&data)?;
+                assert_eq!(shape["type"], "label");
+                labels.push(u64::from_le_bytes(generation));
+                input.write_all(&[1])?;
+            }
+            _ => panic!("unexpected request"),
+        }
+    }
+    let result = child.wait_with_output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(labels, vec![1, 3]);
+    Ok(())
+}

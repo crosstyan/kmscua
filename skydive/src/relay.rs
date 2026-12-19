@@ -44,7 +44,7 @@ fn source(pkt: &[u8]) -> Option<SocketAddrV4> {
     ))
 }
 
-fn candidate(line: &str) -> Option<SocketAddrV4> {
+pub(crate) fn candidate(line: &str) -> Option<SocketAddrV4> {
     let mut fields = line.strip_prefix("a=candidate:")?.split_ascii_whitespace();
     fields.next()?;
     if fields.next()? != "1" || !fields.next()?.eq_ignore_ascii_case("udp") {
@@ -57,7 +57,7 @@ fn candidate(line: &str) -> Option<SocketAddrV4> {
     ))
 }
 
-fn public(addr: SocketAddrV4) -> bool {
+pub(crate) fn public(addr: SocketAddrV4) -> bool {
     let ip = addr.ip();
     let [a, b, _, _] = ip.octets();
     addr.port() != 0
@@ -71,7 +71,11 @@ fn public(addr: SocketAddrV4) -> bool {
         && !(a == 198 && (18..=19).contains(&b))
 }
 
-fn rewrite(sdp: &str, routes: &HashMap<SocketAddrV4, SocketAddrV4>, outbound: bool) -> String {
+pub(crate) fn rewrite(
+    sdp: &str,
+    routes: &HashMap<SocketAddrV4, SocketAddrV4>,
+    outbound: bool,
+) -> String {
     let mut out = String::new();
     for line in sdp.lines() {
         if line.starts_with("a=candidate:") {
@@ -363,7 +367,7 @@ pub fn stun() -> Result<Option<SocketAddrV4>> {
         .transpose()
 }
 
-fn check_offer(sdp: &str, mapped: SocketAddrV4) -> Result<()> {
+pub(crate) fn check_offer(sdp: &str, mapped: SocketAddrV4) -> Result<()> {
     for line in sdp.lines() {
         if line.starts_with("a=candidate:") {
             ensure!(candidate(line) == Some(mapped), "unexpected ICE candidate");

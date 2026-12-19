@@ -1,7 +1,9 @@
 //! Optional, unprivileged Skydive network process. No kmscua socket, input
-//! backend or microphone. Stdout carries one byte of credit per RGBA frame.
+//! backend or microphone. Stdio carries frame requests and local receipts.
+mod controller;
 mod diagnostics;
 mod events;
+mod exit;
 mod loopback;
 mod pion;
 mod relay;
@@ -30,6 +32,9 @@ struct Config {
     /// Stream video and events with the Pion peer over private pipes.
     #[arg(long, conflicts_with_all = ["pion", "check_proxy", "check_connection"])]
     pion_preview: bool,
+    /// Use a pinned remote Pion peer via relayed SSH. Never falls back to local UDP.
+    #[arg(long, value_name = "SSH_ALIAS")]
+    exit: Option<String>,
     /// Test proxied STUN and offer privacy without accessing sign-in or Skydive.
     #[arg(long, conflicts_with = "connect")]
     check_proxy: bool,
@@ -42,6 +47,18 @@ struct Config {
     /// Describe GNOME and its shortcuts in session.context.
     #[arg(long, requires = "connect", conflicts_with = "check_proxy")]
     gnome: bool,
+    /// Use the versioned frame and action protocol with a local controller.
+    #[arg(long)]
+    managed: bool,
+    /// Allow follow-up instructions in the local simulator.
+    #[arg(long, requires = "managed")]
+    interactive: bool,
+    /// Request pen and clear events when a renderer is connected.
+    #[arg(long, requires = "managed")]
+    ink: bool,
+    /// Use Linux shortcuts on a dedicated, headless desktop.
+    #[arg(long, conflicts_with = "gnome")]
+    private_desktop: bool,
     /// Return the last nonempty label after the frame requests.
     #[arg(long)]
     return_label: bool,
@@ -106,7 +123,7 @@ async fn preview(
             eprintln!("Offer contains only the proxy mapping and unspecified addresses.");
             return Ok(());
         }
-        let answer = signaling::exchange(offer, proxy, config.macos_compat, config.gnome).await?;
+        let answer = signaling::exchange(offer, proxy, config).await?;
         eprintln!("Skydive returned a WebRTC answer. Waiting for the data channel.");
         let answer_sdp = relay.route(&answer.transport.sdp).await?;
         tokio::select! {
@@ -114,12 +131,12 @@ async fn preview(
             result = relay.failure() => result,
         }
     } else {
-        let (answer, server) = loopback::answer(
-            &offer,
-            loopback::Scenario::Preview((u16::from(config.fps) * config.seconds).min(3)),
-        )
-        .await?;
+        let (answer, server) = loopback::answer(&offer, loopback::scenario(config)).await?;
         session(peer, config, video, prompt, rx, answer, "offline").await?;
+        if config.interactive {
+            // The simulator listens for follow-ups until we disconnect.
+            let _ = timeout(Duration::from_secs(2), peer.close()).await;
+        }
         timeout(Duration::from_secs(3), server)
             .await
             .context("loopback peer stalled")???;
@@ -177,11 +194,11 @@ async fn session(
 ) -> Result<()> {
     start_session(peer, &mut rx, answer, id, config.connect).await?;
     eprintln!(
-        "{} preview connected. Microphone and input disabled.",
+        "{} connected. Microphone disabled.",
         if config.connect {
             "Skydive"
         } else {
-            "Loopback"
+            "Loopback preview"
         }
     );
     if config.check_connection {
@@ -223,7 +240,8 @@ async fn stream(
     let period = Duration::from_secs_f64(1. / f64::from(config.fps));
     let mut ticker = interval(period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut state = events::Preview::default();
+    let mut state = events::Preview::new(config.interactive);
+    let mut controller = controller::Controller::default();
     let mut frames = 0;
     let mut input = tokio::io::stdin();
     let mut output = tokio::io::stdout();
@@ -250,23 +268,51 @@ async fn stream(
             }
             event = rx.recv() => {
                 let event = event.context("data channel disconnected")?;
-                if let Some(reply) = state.handle(event)? {
-                    sender.event(&reply).await?;
+                if controller.accepted(&event) { continue; }
+                let mut failure = None;
+                let reply = state.handle_with(event, |kind, value| {
+                    if !config.managed || failure.is_some() { return false; }
+                    match controller.dispatch(kind, value) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            failure = Some(error);
+                            false
+                        }
+                    }
+                })?;
+                if let Some(error) = failure { return Err(error); }
+                if state.task_finished {
+                    controller.disarm();
+                    state.task_finished = false;
+                    eprintln!("Task ended. Send a new instruction to continue.");
                 }
+                if let Some(reply) = reply { sender.event(&reply).await?; }
             }
             _ = &mut disconnected => bail!("Skydive transport closed"),
             _ = ticker.tick() => {
                 // Only one outstanding request, even if encoding falls behind.
-                timeout(Duration::from_secs(4), async {
+                let tick = timeout(Duration::from_secs(6), async {
                     output.write_all(b"F").await?;
                     output.flush().await?;
-                    input.read_exact(&mut video.rgba).await
+                    let tick = if config.managed {
+                        controller.tick(&mut input).await?
+                    } else {
+                        controller::Tick::Frame(None)
+                    };
+                    if matches!(tick, controller::Tick::Frame(_)) {
+                        input.read_exact(&mut video.rgba).await?;
+                    }
+                    Ok::<_, anyhow::Error>(tick)
                 }).await.context("frame producer stalled")??;
+                let controller::Tick::Frame(text) = tick else { continue };
                 let bytes = video.encode()?;
                 sender.frame(bytes, period).await?;
                 frames += 1;
-                if frames == 1 {
-                    sender.event(&ClientEvent::text_prompt(&prompt)).await?;
+                let first = frames == 1 && (!config.managed || controller.initial());
+                if let Some(text) = text.as_deref().or(first.then_some(prompt.as_str())) {
+                    let event = ClientEvent::text_prompt(text);
+                    controller.submitting(&event);
+                    sender.event(&event).await?;
                 }
             }
         }
@@ -284,7 +330,7 @@ async fn stream(
             );
         }
         ensure!(
-            state.ready > 0,
+            config.interactive || state.ready > 0,
             "loopback did not exercise video and command handling"
         );
     }
@@ -297,8 +343,13 @@ async fn stream(
         output.flush().await?;
     }
     eprintln!(
-        "Preview ended. Video frames sent = {frames}, commands previewed = {}, no input injected.",
-        state.ready
+        "Preview ended. Video frames sent = {frames}, commands previewed = {}, {}.",
+        state.ready,
+        if config.managed {
+            "controller handled requests"
+        } else {
+            "no input injected"
+        }
     );
     Ok(())
 }
@@ -320,6 +371,11 @@ fn peer_config() -> PeerConfig {
 }
 
 async fn run(config: Config) -> Result<()> {
+    ensure!(
+        config.exit.is_none()
+            || ((config.pion || config.pion_preview) && (config.check_proxy || config.connect)),
+        "--exit requires Pion and either --connect or --check-proxy"
+    );
     if config.pion {
         ensure!(
             !config.connect || config.check_connection,

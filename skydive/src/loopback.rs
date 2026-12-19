@@ -47,7 +47,16 @@ impl PeerConnectionEventHandler for Events {
     }
 }
 
+pub(super) fn scenario(config: &crate::Config) -> Scenario {
+    if config.interactive {
+        Scenario::Interactive
+    } else {
+        Scenario::Preview((u16::from(config.fps) * config.seconds).min(3))
+    }
+}
+
 pub(super) enum Scenario {
+    Interactive,
     Preview(u16),
     SetupOnly,
     #[cfg(test)]
@@ -117,7 +126,11 @@ pub(super) async fn answer_with_mode(
     let sdp = loopback_candidates_only(&sdp)?;
     let task = tokio::spawn(async move {
         let outcome = timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(if matches!(scenario, Scenario::Interactive) {
+                365
+            } else {
+                15
+            }),
             simulate(dc.as_ref(), tracks, scenario),
         )
         .await;
@@ -152,6 +165,31 @@ async fn simulate(
         "loopback data channel did not open"
     );
     let frames = match scenario {
+        Scenario::Interactive => {
+            dc.send_text(r#"{"type":"session.created","session":{"id":"offline"}}"#)
+                .await?;
+            let mut n = 0;
+            while let Some(event) = dc.poll().await {
+                match event {
+                    DataChannelEvent::OnMessage(msg) => {
+                        let req: Value = serde_json::from_slice(&msg.data)?;
+                        if req["type"] != "input.text.append" {
+                            continue;
+                        }
+                        n += 1;
+                        dc.send_text(
+                            &json!({"type":"input.accepted","client_event_id":req["event_id"]})
+                                .to_string(),
+                        )
+                        .await?;
+                        dc.send_text(&json!({"type":"computer.label.updated","title":format!("Local instruction {n} received")}).to_string()).await?;
+                    }
+                    DataChannelEvent::OnClose | DataChannelEvent::OnClosing => break,
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         Scenario::Preview(frames) => frames,
         Scenario::SetupOnly => 0,
         #[cfg(test)]
@@ -175,8 +213,13 @@ async fn simulate(
         }
         return Ok(());
     }
+    let prompt = receive(dc).await?;
+    dc.send_text(
+        &json!({"type":"input.accepted","client_event_id":prompt["event_id"]}).to_string(),
+    )
+    .await?;
     ensure!(
-        receive(dc).await?["type"] == "input.text.append",
+        prompt["type"] == "input.text.append",
         "expected input.text.append"
     );
 
