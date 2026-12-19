@@ -219,24 +219,28 @@ any click. Never reinterpret old coordinates against the latest layout.
    Keep failed releases tracked and block new input until reconciled. Late
    model responses cannot re-arm control.
 
-## Direct Skydive preview
+## Direct Skydive sessions
 
-[Build and run the preview](../README.md#direct-skydive-preview).
+[Build and run a session](../README.md#direct-skydive-sessions).
 The [Rust helper](../skydive/src/main.rs) uses the peer, protocol and
 authentication crates from [opendyv](https://github.com/OttoOps/opendyv/tree/d20e6a4aa65302c9d6b273ebf916fc92052f1f37).
 The helper has its own Cargo workspace so ordinary builds skip WebRTC
 and OpenH264. The Go planner remains independent.
 
-1. The [controller](../crates/cua/src/live/skydive.rs) selects one primary
-   display or generates a moving square. It launches the adjacent
-   `cua-skydive` executable as the same user without a sandbox. It sends a
-   little-endian u32 prompt length and UTF-8 text over a pipe. Each `F` on
-   the return pipe requests one fixed-size RGBA frame. With `--notify`,
-   an optional final `L` carries a little-endian u32 length and up to 4096
-   bytes of UTF-8 label text. The controller escapes notification markup
-   and invokes `notify-send` after the helper exits. There is no gesture
-   message, inherited capture descriptor or daemon connection in this protocol.
-2. The WebRTC peer binds only to loopback. With `--connect`, the
+1. The [controller](../crates/cua/src/live/skydive.rs) selects a primary
+   scanout, a [private compositor](private-desktop.md) or synthetic video.
+   It starts the adjacent `cua-skydive` as the same user without a sandbox.
+   A u32 length precedes the initial UTF-8 instruction. In [managed mode](../skydive/src/controller.rs)
+   the helper requests a frame with `F`. The controller replies with `P`
+   to suspend video, or `V` plus a u64 generation and fixed-size RGBA.
+   A `T` reply includes a u32-length follow-up before the pixels. `A`
+   (gesture) and `D` (drawing) carry a generation and u32-length JSON up
+   to 64 KiB. The controller replies with a single success byte (0 or 1).
+   The optional final `L` carries a u32-length label up to 4096 bytes.
+   Integers are little-endian. The controller escapes notification markup.
+2. The optional [SSH exit](skydive-exit.md) terminates WebRTC on a trusted
+   server. Signaling and authentication stay local. With local peers,
+   WebRTC binds to loopback. With `--connect`, the
    [relay](../skydive/src/relay.rs) opens a local SOCKS5 UDP association
    and obtains a public mapping from STUN. The helper replaces host
    candidates with that mapping, rejects unexpected addresses and sends
@@ -252,11 +256,13 @@ and OpenH264. The Go planner remains independent.
    scanout region and layout revision. It downscales to fit H.264 Baseline
    Level 3.1. The helper encodes on the CPU and sends the prompt after the
    first video frame. No model runs locally.
-4. The [event handler](../skydive/src/events.rs) prints labels and video
-   coordinates, reports commands as failed and rejects cancelled or repeated
-   IDs. It stops on tool requests and failed safety checks. This preview
-   has no execution mode. Any future input path needs local approval,
-   focus, freshness and cancellation checks.
+4. The [event handler](../skydive/src/events.rs) rejects cancelled and
+   repeated IDs, blocks input during pending safety checks, and stops on
+   failed checks or tool requests. It reports success only when the local
+   controller accepts the gesture or the Shell bridge accepts the drawing.
+   A prompt acknowledgement must match the submitted event ID to arm
+   gestures. See [input and takeover](skydive-linux.md#input-and-takeover)
+   for the local limits and what a receipt proves.
 
 ### Test results
 
@@ -424,8 +430,9 @@ the symbolic launcher shortcut to Super. Skydive launched Firefox, searched
 YouTube from the home page and correctly reported a video title and channel
 without operator input. The run sent 350 frames in 78 seconds.
 
-The temporary exit peer and input adapter were removed. The regular
-preview still rejects gestures. The experiment established that the
+The temporary exit peer and input adapter were removed. The new
+[controller and exit](skydive-linux.md) were developed separately.
+The experiment established that the
 service could act on changing desktop video. It did not test unrestricted
 control, reliable cancellation or the local proxy's DTLS behavior.
 
@@ -436,11 +443,9 @@ control, reliable cancellation or the local proxy's DTLS behavior.
 | [Backend](../crates/cua/src/backend.rs) and [MCP](../crates/cua/src/mcp.rs) | Move observation, mapping and action execution into a session library. Preserve the current request/reply interface as a compatibility adapter. |
 | [cuad worker](../crates/cuad/src/server.rs) and [recorder](../crates/cuad/src/recorder.rs) | Publish frames independently of recording. Move blocking encoding and file writes off the capture thread. Add a persistent session with a cancellable input worker. |
 | [uinput](../crates/cuad/src/input.rs) and [XTEST](../crates/xcua/src/input.rs) | Extend xcua's held-input tracking and sliced waits to the whole session. Give the owning executor a disconnect watchdog. |
-| [Virtual desktop](virtual-desktop.md) | Use vkms/Weston now. Evaluate [Waywire](https://github.com/joshuadavidthomas/waywire) for a rootless Smithay desktop with [input receipts](https://github.com/joshuadavidthomas/waywire/blob/main/docs/input-delivery.md), clean overlays and human input arbitration. Only apps launched inside it are controllable. Isolate files, credentials and the session bus separately. |
+| [Virtual desktop](virtual-desktop.md) | Use [headless Sway](private-desktop.md) or vkms/Weston. Evaluate [Waywire](https://github.com/joshuadavidthomas/waywire) for a rootless Smithay desktop with [input receipts](https://github.com/joshuadavidthomas/waywire/blob/main/docs/input-delivery.md), clean overlays and human input arbitration. Only apps launched inside it are controllable. Isolate files, credentials and the session bus separately. |
 
-**Next steps** — exercise confirmed input with a dedicated app fixture,
-measure stream latency, retain significant transitions and add human activity detection,
-then evaluate Waywire for agent-owned workspaces.
+**Next steps** — measure end-to-end interruption latency under load, retain significant visual transitions and evaluate Waywire delivery receipts against the GTK fixture.
 
 **Cancellation test** — issue a drag in epoch 7, block the worker after the
 button goes down, then trigger takeover. Assert that the executor emits a

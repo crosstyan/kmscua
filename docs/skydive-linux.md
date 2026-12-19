@@ -1,108 +1,150 @@
 # Skydive on Linux
 
-The most useful next demo is **“Show me where to click, then watch me do
-it.”** Keep a session open, draw a hint over a real application and wait
-for the person to change the screen. Let them ask a follow-up without
-reconnecting. This works as a teaching mode even when desktop input is
-disabled. [OpenAI's product description](https://openai.com/index/meet-skydive/)
-describes typed interaction, on-screen drawings and immediate interruption.
-It does not specify the widget rendering technology.
+Use one session to ask “Show me where to click”, try the step yourself,
+then ask “Did that work?” The controller keeps sending video while you
+type follow-ups. It can show guidance on GNOME, drive a dedicated test
+desktop, or handle a GUI task in the background on a private compositor.
+The model runs remotely. Audio devices are never opened.
 
-## What worked on this machine
+## Start locally
 
-On GNOME Wayland, a [temporary test adapter](live-session.md#gnome-browser-experiment)
-opened Activities, launched a signed-out Firefox profile and searched
-YouTube. The model chose the query and correctly identified the title
-and channel from the changing video. The browser started on YouTube,
-and the adapter limited input to that task. No microphone or local
-inference was involved.
+[Build the client and helper](../README.md#direct-skydive-sessions).
+These commands use a local simulator. It acknowledges instructions and
+displays numbered labels. It has no model or ChatGPT sign-in.
 
-The checked-in client streams video and previews proposals. Two pieces
-of the test still need production implementations. The WebRTC peer ran
-on a trusted proxy exit, and an experimental local program converted the
-model's gestures into input. Neither is installed by the preview.
+```sh
+bin=target/release
+"$bin/cua" skydive --synthetic --interactive 'Describe the square'
+```
 
-## Build order
+Type one line per instruction. The most recent unsent correction wins.
+Keep stdin open. Interactive sessions last up to five minutes, including
+time spent paused. Use `--seconds` for a shorter session.
 
-### 1. Make the working connection repeatable
+| Control | Effect |
+|---|---|
+| A new line of text | Invalidate old work and submit the correction with a fresh frame. |
+| `:pause` | Suspend new video frames and input. A frame in flight may already be shared. |
+| `:resume` | Resume video. Input remains disarmed until a new instruction is accepted. |
+| `:resume show the second result` | Resume with a replacement instruction. |
+| `:stop` or EOF | Stop the local helper and end the session. |
 
-Keep signaling, credentials, display selection, H.264 encoding and all
-input decisions on the workstation. Run the [Pion peer](../skydive/pion)
-on a trusted exit through an authenticated relay. Reuse the private
-[KSP2 pipes](../skydive/src/pion.rs). The exit can see video, typed
-instructions and events, so name the exit in the sharing indicator.
+An interactive task-finish event ends the current task and disarms input.
+A service hangup, session closure, failed safety check or unsupported
+confirmation ends the session. The service may impose a shorter lifetime.
 
-Make the remote peer an explicit deployment target. Check its version
-and public mapping against a configured pin before signaling. A failed
-relay, unexpected candidate or pin mismatch must end the check. Preserve
-the local client's loopback-only networking. Test with a mock exit and
-socket tracing, including failure before the first frame request.
+## Connect through a trusted exit
 
-### 2. Let the user guide a running task
+The [exit setup](skydive-exit.md) covers deployment and the four required
+environment variables. Use a trusted SSH alias and a loopback SOCKS5 relay.
+The workstation handles ChatGPT sign-in and signaling through a local
+proxy. The pinned exit handles WebRTC and sees the video, prompts and
+events. An exit failure ends the attempt. There is no direct fallback.
 
-The current [session loop](../skydive/src/main.rs) submits one prompt
-after the first frame. Add a separate local control channel so follow-ups
-can arrive while capture continues. Correlate each `input.accepted` with
-its originating event ID. The existing log treats every acknowledgement
-as a prompt, including acknowledgements after command results.
+```sh
+"$bin/cua-skydive" --pion --exit "$alias_name" --check-proxy
+```
 
-Offer **Pause**, **Stop** and **Send correction** in a small local bar.
-Pause stops new media and input. Stop closes the session. A correction
-invalidates pending gestures. Keep local stop independent of the worker,
-transport and model. Test by changing “open the first result” to “show
-me the second one” during a delayed reply. No old click may land.
+This check verifies the exit mapping with STUN. It needs no sign-in.
+**All examples below with `--connect` use the Codex ChatGPT sign-in,
+share video and may consume account usage.** The unofficial service
+[rejected Linux](live-session.md#isolating-the-platform-rejection) during
+testing. `--macos-compat` explicitly declares macOS on the wire.
+`--gnome` describes the actual Linux environment separately in the
+session context. The private backend supplies its own Sway context.
 
-### 3. Render live hints on GNOME
+## Live GNOME guidance
 
-The [event handler](../skydive/src/events.rs) already recognizes labels
-and the controller can send the final one to `notify-send`. Start by
-forwarding updated labels to a local renderer while the session is open.
-Then add rectangles, arrows, ink and clearing. Advertise only the shapes
-the renderer supports in the [offer](../skydive/src/signaling.rs).
-Report a drawing as displayed only after the renderer accepts it.
+Install the [Shell 51 extension](gnome-overlay.md) as the desktop user.
+For a repository build, place the bridge beside `cua`. Select the primary
+connector from `cua displays` and verify the
+[stream grant and seat checks](../README.md#live-planner).
 
-On this GNOME Shell 51.2 desktop, a read-only Wayland registry probe found
-fractional scaling and viewporter support. It found no
-`zwlr_layer_shell_v1`. A thin GNOME Shell extension with a non-reactive
-drawing surface is a good fit. [Freefall's GNOME renderer](https://github.com/colonelpanic8/freefall/blob/9480a079783b88e1848c282bd1639d90db494374/contrib/gnome-extension/extension.js)
-uses GJS, St and Cairo. Keep parsing, layout and network access in the
-user process. Send bounded drawing data to the extension. Clear it on
-disconnect, lock or monitor changes.
+```sh
+install -m755 overlay/kmscua-overlay "$bin/kmscua-overlay"
+"$bin/cua" skydive --display DP-1 --gnome --overlay ink --interactive \
+  --connect --exit "$alias_name" --macos-compat \
+  'Point out the next step in this app. Wait for me to try it.'
+```
 
-**Capture feedback is the main risk.** KMS can include the overlay in
-the outgoing picture. A click-through surface still has visible pixels.
-Start with an unshared display or a window-only
-[ScreenCast portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)
-stream. Draw a bright test marker and check the actual encoded frames
-for it. Verify placement at fractional scale and after moving the window.
-If clean capture cannot be established, offer post-session feedback.
+The Shell draws plain labels, rectangles, arrows and ink in a click-through
+layer. Its buttons request Pause, Resume and Stop. A successful drawing
+receipt means Shell accepted the update. Repaint may happen later.
 
-### 4. Turn gestures into verified Linux actions
+**KMS captures visible annotations.** With `--overlay ink`, guidance and
+controls can be sent back to the service. Use `--overlay controls` to omit
+the canvas and black out the top 12% of the video, including any app content
+in that strip. Both modes reserve the strip against model pointer gestures.
+Omit the overlay to use terminal labels and optional `--notify` on exit.
 
-Share the [coordinate mapper](../crates/cua/src/live/action.rs), seat and
-focus checks with the API controller. Keep the helper unable to inject
-input. Only the controller can approve and submit a bounded gesture.
-Map symbolic launcher requests such as `spotlight` to Super in GNOME.
-In [cuad's key names](../crates/cuad/src/keymap.rs), `super` and `win`
-send the Windows key while `meta` means Alt. Test both a named shortcut
-and an ordinary key chord.
+## Input and takeover
 
-After a focus-changing click, wait for a fresh observation and check
-the target before typing. Cancel queued work on human input and release
-only held controls owned by that session. This desktop advertises
-[GlobalShortcuts v2](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html),
-ScreenCast v5 and RemoteDesktop v2. A registered stop shortcut and a
-physical activity monitor serve different purposes. The portal versions
-were queried locally. Grants and delivery under load still need testing.
+**`--execute` permits automatic desktop input without a prompt per action.**
+Use it only on a dedicated session with trusted apps. Instructions inside
+screen content can mislead a model. A model with keyboard and mouse access
+can launch programs, send messages and change files. Run the controller in
+a separate terminal outside the shared display, preferably over SSH. Use
+`--max-actions` to set an attempt budget for the whole session (default 40).
+The session becomes view-only when the budget runs out.
 
-### 5. Give background tasks their own desktop
+```sh
+"$bin/cua" skydive --display DP-1 --gnome --interactive --execute \
+  --connect --exit "$alias_name" --macos-compat --max-actions 5 \
+  'Open Activities with Super and search for Calculator. Stop there.'
+```
 
-Start a browser inside a private Wayland compositor while the user keeps
-working on the physical seat. [Waywire's input receipts](https://github.com/joshuadavidthomas/waywire/blob/main/docs/input-delivery.md)
-can identify the receiving window and dropped events. Follow
-`WaitSettled` with a new frame to check the application result. Isolate
-files, credentials, network and session bus separately. Test a modal
-dialog stealing focus and a human taking over mid-drag.
+* A physical session requires an updated `cuad` with a working seat0
+  [activity monitor](../crates/cuad/src/server/activity.rs). Mouse, touch
+  or key activity, hotplug, monitor loss or queue overflow pauses control.
+  Device events stay inside the daemon. Other programs using an exclusive
+  evdev grab can hide activity. Keep a separate stop channel available.
+* Release keys and buttons, then use `:resume` with a new instruction.
+  Local input invalidates pending work, including delayed acknowledgements.
+  The helper checks the exact instruction event ID. The service can still
+  send a late command after acknowledging a newer instruction. The wire
+  protocol cannot prove which frame a command used.
+* Each attempt requires a new capture less than one second old. The
+  [Rust executor](../crates/cua/src/live/skydive/gesture.rs) checks session,
+  layout and bounds. Application typing needs stable AT-SPI focus. GNOME
+  search uses the Shell overview state over D-Bus. Launcher shortcuts map
+  to Super. Text uses direct keys without clipboard fallback. Some mouse
+  actions such as middle click can still paste an app selection.
+* A positive reply means the local backend submitted the gesture. Focus
+  can change during dispatch. Check the next screen to verify the outcome.
+  Pause cannot undo completed input or recall a private gesture already
+  handed to the compositor.
+
+## Run a task off the physical seat
+
+Start the [private GTK demo](private-desktop.md) in a separate terminal,
+then set `session` to its directory. It has its own Sway compositor,
+virtual pointer, keyboard, temporary home and bus. No host `cuad`, GNOME
+extension or raw desktop capture permission is required.
+
+```sh
+"$bin/cua" skydive --private "$session" --interactive --execute \
+  --connect --exit "$alias_name" --macos-compat --max-actions 4 \
+  'Type Hello Wayland in the notes field, press Enter and read the new title.'
+```
+
+The controller checks the focused window around capture and the backend
+checks its ID again before input. Host activity does not pause the private
+seat. Use stdin to stop it. The app shares your account's files and network
+access. The launcher omits proxy environment variables. Use an independently
+network-restricted environment before running a browser. Sway does not
+provide [Waywire delivery receipts](https://github.com/joshuadavidthomas/waywire/blob/main/docs/input-delivery.md).
+
+## What has been tested
+
+The [earlier hosted experiment](live-session.md#gnome-browser-experiment)
+used a temporary task-limited adapter on GNOME Wayland. Skydive launched
+Firefox, searched YouTube and correctly identified a title and channel.
+The browser used a signed-out profile and started on YouTube.
+
+The integrated version has separate checks for relayed exit STUN, local
+Rust and Pion WebRTC, interactive corrections, private GTK actions,
+headless GNOME Shell drawing and controls, and arming the real activity
+watch. The combined hosted desktop path still needs a live validation.
 
 ## Linux demos worth trying
 

@@ -159,19 +159,22 @@ target/release/cua live --display DP-1 --stream --fps 12 --lookback 2 \
 See [live session design](docs/live-session.md) for the remaining work on
 voice, human takeover and a Waywire private desktop.
 
-## Direct Skydive preview
+## Direct Skydive sessions
 
-`cua skydive` streams H.264 and sends a typed prompt over WebRTC. It prints
-labels and proposed gestures and rejects every command. **No microphone,
-audio playback or desktop control.** The default peer is a local simulator.
-In [two checks on the proxy exit](docs/live-session.md#isolating-the-platform-rejection),
+`cua skydive` streams H.264 and typed instructions over WebRTC. The
+defaults are a local simulator and view-only access. No microphone or
+audio playback is used. See [Skydive on Linux](docs/skydive-linux.md)
+for interactive guidance, GNOME annotations, physical takeover and
+background tasks on a private Wayland desktop.
+
+In [two checks on a proxy exit](docs/live-session.md#isolating-the-platform-rejection),
 the hosted service rejected `linux` and confirmed a session with `macos`.
 An [exit-side desktop test](docs/live-session.md#gnome-browser-experiment)
-verified hosted visual reasoning on Wayland. It used a temporary remote
-peer. The packaged preview runs the peer locally and can still stall
-during DTLS. See [the API planner](#live-planner) for another hosted option.
-The [Linux feature roadmap](docs/skydive-linux.md) covers live annotations,
-follow-up instructions, human takeover and private desktop tasks.
+verified hosted visual reasoning on Wayland using a temporary adapter.
+For local DTLS stalls, [deploy a Pion exit](docs/skydive-exit.md) and
+pass `--exit SSH_ALIAS` to the controller. The exit sees video, prompts
+and events. This option requires a relayed SSH connection and a pinned
+public address. The [API planner](#live-planner) remains independent.
 
 The optional helper builds separately with Rust and a C++ compiler for
 OpenH264. These commands build both binaries and test synthetic video with
@@ -188,7 +191,31 @@ target/release/cua skydive --synthetic 'Describe the moving shape'
 The simulated peer verifies video delivery and proposes a click at (100, 80).
 The client should report three frames and one rejected gesture at default
 settings. For a system install use `KMSCUA_SKYDIVE=1 packaging/install.sh`.
-You can combine it with `KMSCUA_LIVE=1` for the Go planner.
+Set `KMSCUA_PION=1` to build and install the Skydive helpers and both
+Go peers. Installation does not deploy to an exit, enable the GNOME
+extension or grant DMA-BUF access. Add `KMSCUA_LIVE=1` for the Go planner.
+
+### Interactive guidance and control
+
+Try the local simulator first. Enter a second instruction, then
+`:pause`, `:resume describe it again` and `:stop` on separate lines.
+
+```sh
+target/release/cua skydive --synthetic --interactive 'Describe the square'
+```
+
+For a hosted session add `--connect` after configuring the proxy below.
+Choose exactly one of `--synthetic`, `--display CONNECTOR` or
+[`--private DIR`](docs/private-desktop.md). The [GNOME extension](docs/gnome-overlay.md)
+supports `--overlay controls` with a masked top strip or `--overlay ink`
+with live drawings visible in the captured video.
+
+**Adding `--execute` authorizes automatic input** on the selected physical
+or private desktop, without per-gesture prompts. It requires `--interactive`
+and `--connect`. Use a disposable session and a separate control terminal.
+The default budget is 40 attempts. Physical activity or monitor loss
+pauses a controlled physical session. See [input limits and recovery](docs/skydive-linux.md#input-and-takeover)
+before enabling it.
 
 ### Hosted connection checks
 
@@ -232,7 +259,8 @@ other people and can include text from your screen.
 Replace `--synthetic` with `--display DP-1` to select the primary connector
 from `cua displays`. The [stream grant and seat checks](#live-planner) apply.
 With `--connect`, everything on that display can be shared without redaction.
-The default limit is 30 seconds of connected time at up to 12 fps.
+The default limit is 30 seconds of connected time at up to 12 fps, or
+300 seconds with `--interactive`.
 For a Cage OpenVPN namespace see the [tunnel check and results](docs/live-session.md#testing-through-cage-openvpn).
 
 ### Optional Pion peer
@@ -266,7 +294,9 @@ target/release/cua skydive --pion --connect --macos-compat --gnome --notify \
 crates/proto   wire protocol + blocking client: u32 length-prefixed JSON, binary payload after
 crates/stream  DMA-BUF transport and unprivileged render client
 worker/        Go vision planner adapted from Dive Makeup
-skydive/       optional Rust WebRTC preview helper and loopback peer
+skydive/       optional Rust WebRTC helper, Pion peers and exit launcher
+overlay/       GNOME Shell 51 controls, drawing canvas and bridge
+private-desktop/ headless Sway launcher and offline GTK fixture
 crates/cuad    root daemon
                capture.rs   libdrmtap grab, cursor composite, crop, resize, encode
                input.rs     uinput absolute pointer + keyboard; every request atomic
