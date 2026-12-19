@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build and install kmscua: cuad (root daemon) + cua (client/MCP).
-# Usage: [KMSCUA_LIVE=1] [KMSCUA_SKYDIVE=1] packaging/install.sh [user-to-add-to-group]
+# Usage: [KMSCUA_LIVE=1] [KMSCUA_SKYDIVE=1] [KMSCUA_PION=1] packaging/install.sh [user-to-add-to-group]
 set -eu
 here="$(cd "$(dirname "$0")/.." && pwd)"
 user="${1:-${SUDO_USER:-$(id -un)}}"
@@ -23,12 +23,18 @@ if [ -z "${KMSCUA_NO_JETSON:-}" ] && { [ -e /etc/nv_tegra_release ] ||
 fi
 live="${KMSCUA_LIVE:-0}"
 skydive="${KMSCUA_SKYDIVE:-0}"
+pion="${KMSCUA_PION:-0}"
+if [ "$pion" = 1 ]; then skydive=1; fi
 if [ "$live" = 1 ] || [ "$skydive" = 1 ]; then
     set -- "$@" --features cua/live-stream
 fi
 cargo build --release --manifest-path "$here/Cargo.toml" "$@"
 if [ "$skydive" = 1 ]; then
     cargo build --release --locked --manifest-path "$here/skydive/Cargo.toml"
+fi
+if [ "$pion" = 1 ]; then
+    (cd "$here/skydive/pion" && CGO_ENABLED=0 go build -mod=readonly -o "$here/target/release/cua-pion" .)
+    "$here/skydive/exit/build.sh" "$here/target/release"
 fi
 if [ "$live" = 1 ]; then
     (cd "$here/worker" && CGO_ENABLED=0 go build -o "$here/target/release/cua-planner" .)
@@ -38,6 +44,12 @@ sudo install -m755 "$here/target/release/cuad" /usr/local/bin/cuad
 sudo install -m755 "$here/target/release/cua" /usr/local/bin/cua
 if [ "$skydive" = 1 ]; then
     sudo install -m755 "$here/skydive/target/release/cua-skydive" /usr/local/bin/cua-skydive
+    sudo install -m755 "$here/overlay/kmscua-overlay" /usr/local/bin/kmscua-overlay
+    if [ "$pion" = 1 ]; then
+        for name in cua-pion cua-pion-ssh cua-pion-exit-v1; do
+            sudo install -m755 "$here/target/release/$name" "/usr/local/bin/$name"
+        done
+    fi
     sudo install -d /usr/local/share/doc/kmscua
     sudo install -m644 "$here/LICENSE" "$here/skydive/LICENSE.opendyv" \
         "$here/skydive/NOTICE.opendyv" "$here/skydive/LICENSE.openh264" \
