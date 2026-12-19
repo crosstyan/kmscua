@@ -44,14 +44,14 @@ func readFrame(r io.Reader, limit uint32) ([]byte, error) {
 	return buf, err
 }
 
-func readAnswer(r io.Reader) (string, error) {
+func readAnswer(r io.Reader, allowed func(string) bool) (string, error) {
 	buf, err := readFrame(r, maxSDP)
 	if err != nil {
 		return "", err
 	}
 	s := string(buf)
-	if !localOnly(s) {
-		return "", errors.New("nonlocal ICE candidate")
+	if !allowed(s) {
+		return "", errors.New("invalid ICE candidate")
 	}
 	return s, nil
 }
@@ -114,7 +114,7 @@ func run() error {
 	if _, err := io.ReadFull(os.Stdin, preface[:]); err != nil || (string(preface[:]) != "KSP1" && string(preface[:]) != "KSP2") {
 		return errors.New("expected setup protocol")
 	}
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	conn, err := openSocket(os.Args[1:])
 	if err != nil {
 		return err
 	}
@@ -125,9 +125,10 @@ func run() error {
 	settings := webrtc.SettingEngine{LoggerFactory: logs}
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	settings.SetIncludeLoopbackCandidate(true)
-	settings.SetIPFilter(net.IP.IsLoopback)
-	settings.SetRemoteIPFilter(net.IP.IsLoopback)
+	local := conn.LocalAddr().(*net.UDPAddr)
+	settings.SetIncludeLoopbackCandidate(local.IP.IsLoopback())
+	settings.SetIPFilter(local.IP.Equal)
+	settings.SetRemoteIPFilter(remoteAllowed)
 	settings.SetICEUDPMux(mux)
 	settings.SetICETimeouts(10*time.Second, 25*time.Second, time.Second)
 
@@ -204,14 +205,14 @@ func run() error {
 	case <-time.After(4 * time.Second):
 		return errors.New("gathering timed out")
 	}
-	sdp := pc.LocalDescription().SDP
-	if !localOnly(sdp) {
-		return errors.New("expected a loopback offer")
+	sdp, err := offerSDP(pc.LocalDescription().SDP, local)
+	if err != nil {
+		return err
 	}
 	if err = writeFrame(os.Stdout, []byte(sdp)); err != nil {
 		return err
 	}
-	answer, err := readAnswer(os.Stdin)
+	answer, err := readAnswer(os.Stdin, answerAllowed)
 	if err == io.EOF {
 		// --check-proxy stops after the offer.
 		return nil

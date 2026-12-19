@@ -23,7 +23,7 @@ func TestOnlyLoopbackUDP(t *testing.T) {
 		if err := writeFrame(&buf, []byte(tt.sdp)); err != nil {
 			t.Fatal(err)
 		}
-		got, err := readAnswer(&buf)
+		got, err := readAnswer(&buf, localOnly)
 		if (err == nil) != tt.ok || (tt.ok && got != tt.sdp) {
 			t.Fatalf("unexpected result for %q", tt.sdp)
 		}
@@ -36,7 +36,7 @@ func TestRejectInvalidLengths(t *testing.T) {
 		if err := binary.Write(&buf, binary.LittleEndian, size); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readAnswer(&buf); err == nil {
+		if _, err := readAnswer(&buf, localOnly); err == nil {
 			t.Fatal("accepted malformed frame")
 		}
 	}
