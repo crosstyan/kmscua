@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build and install kmscua: cuad (root daemon) + cua (client/MCP).
-# Usage: packaging/install.sh [user-to-add-to-group]
+# Usage: [KMSCUA_LIVE=1] [KMSCUA_SKYDIVE=1] packaging/install.sh [user-to-add-to-group]
 set -eu
 here="$(cd "$(dirname "$0")/.." && pwd)"
 user="${1:-${SUDO_USER:-$(id -un)}}"
@@ -9,23 +9,46 @@ git -C "$here" submodule update --init
 
 # Jetson (L4T): add the zero-copy recorder (feature cuad/jetson), which needs the Jetson
 # Multimedia API headers. KMSCUA_NO_JETSON=1 builds without it.
-features=""
+set -- # Cargo feature arguments
 mmapi="${JETSON_MMAPI_INCLUDE:-/usr/src/jetson_multimedia_api/include}"
 if [ -z "${KMSCUA_NO_JETSON:-}" ] && { [ -e /etc/nv_tegra_release ] ||
     tr '\0' '\n' </proc/device-tree/compatible 2>/dev/null | grep -q '^nvidia,tegra'; }; then
     if [ -e "$mmapi/nvbufsurface.h" ]; then
-        features="--features cuad/jetson"
+        set -- "$@" --features cuad/jetson
         echo "Jetson detected: building with the zero-copy recorder (cuad/jetson)."
     else
         echo "Jetson detected, but $mmapi/nvbufsurface.h is missing (package" \
             "nvidia-l4t-jetson-multimedia-api); recording will use GStreamer." >&2
     fi
 fi
-# shellcheck disable=SC2086 # $features is empty or two words
-cargo build --release --manifest-path "$here/Cargo.toml" $features
+live="${KMSCUA_LIVE:-0}"
+skydive="${KMSCUA_SKYDIVE:-0}"
+if [ "$live" = 1 ] || [ "$skydive" = 1 ]; then
+    set -- "$@" --features cua/live-stream
+fi
+cargo build --release --manifest-path "$here/Cargo.toml" "$@"
+if [ "$skydive" = 1 ]; then
+    cargo build --release --locked --manifest-path "$here/skydive/Cargo.toml"
+fi
+if [ "$live" = 1 ]; then
+    (cd "$here/worker" && CGO_ENABLED=0 go build -o "$here/target/release/cua-planner" .)
+fi
 
 sudo install -m755 "$here/target/release/cuad" /usr/local/bin/cuad
 sudo install -m755 "$here/target/release/cua" /usr/local/bin/cua
+if [ "$skydive" = 1 ]; then
+    sudo install -m755 "$here/skydive/target/release/cua-skydive" /usr/local/bin/cua-skydive
+    sudo install -d /usr/local/share/doc/kmscua
+    sudo install -m644 "$here/LICENSE" "$here/skydive/LICENSE.opendyv" \
+        "$here/skydive/NOTICE.opendyv" "$here/skydive/LICENSE.openh264" \
+        /usr/local/share/doc/kmscua/
+fi
+if [ "$live" = 1 ]; then
+    sudo install -m755 "$here/target/release/cua-planner" /usr/local/bin/cua-planner
+    sudo install -d /usr/local/share/doc/kmscua
+    sudo install -m644 "$here/LICENSE" "$here/worker/LICENSE.divemakeup" \
+        "$here/worker/NOTICE.md" /usr/local/share/doc/kmscua/
+fi
 getent group kmscua >/dev/null || sudo groupadd --system kmscua
 sudo usermod -aG kmscua "$user"
 sudo install -m644 "$here/packaging/cuad.service" /etc/systemd/system/cuad.service
