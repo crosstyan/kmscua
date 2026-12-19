@@ -149,6 +149,7 @@ pub fn name_to_key(name: &str) -> Option<u16> {
         "semicolon" => K::KEY_SEMICOLON,
         "apostrophe" | "quote" => K::KEY_APOSTROPHE,
         "grave" => K::KEY_GRAVE,
+        "102nd" => K::KEY_102ND,
         "bracketleft" => K::KEY_LEFTBRACE,
         "bracketright" => K::KEY_RIGHTBRACE,
         "volumeup" => K::KEY_VOLUMEUP,

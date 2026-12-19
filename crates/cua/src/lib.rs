@@ -15,6 +15,8 @@ pub mod mcp;
 pub mod session;
 pub mod stills;
 pub mod video;
+#[cfg(feature = "wayland-keymap")]
+mod wayland_keymap;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -26,52 +28,94 @@ pub use backend::Backend;
 pub use kmscua_proto as proto;
 pub use mcp::{serve_stdio, CuaServer, ServeOptions};
 
-/// Type ASCII through the virtual keyboard; anything else through the
-/// clipboard and Ctrl+V, which needs the session's Wayland or X socket.
+/// The virtual keyboard's physical keys, expressed in cuad's US vocabulary.
+/// A character missing from the map needs a clipboard paste.
+#[derive(Default)]
+struct TypingMap {
+    plain: std::collections::HashMap<char, char>,
+    chords: std::collections::HashMap<char, String>,
+    paste_key: Option<String>,
+}
+
+/// Type through the Wayland session's keyboard layout when available, falling
+/// back to the daemon's US layout otherwise. Paste unmappable runs with Ctrl+V.
 /// A backend that [types Unicode](Backend::types_unicode) gets the whole
 /// text in one request.
 pub fn type_text(c: &dyn Backend, text: &str) -> Result<()> {
-    if text.is_ascii() || c.types_unicode() {
+    if c.types_unicode() {
         c.call(&Request::Type {
             text: text.to_string(),
             delay_ms: None,
         })?;
         return Ok(());
     }
-    // Mixed text: type ASCII runs, paste the rest, keep order.
-    let mut run = String::new();
-    let flush_ascii = |run: &mut String| -> Result<()> {
-        if !run.is_empty() {
-            c.call(&Request::Type {
-                text: std::mem::take(run),
-                delay_ms: None,
-            })?;
+    #[cfg(feature = "wayland-keymap")]
+    let map = wayland_keymap::query()?;
+    #[cfg(not(feature = "wayland-keymap"))]
+    let map = None;
+    type_mapped(c, text, map.as_ref(), paste)
+}
+
+fn type_mapped(
+    c: &dyn Backend,
+    text: &str,
+    map: Option<&TypingMap>,
+    paste: impl Fn(&dyn Backend, &str, &str) -> Result<()>,
+) -> Result<()> {
+    // Don't emit a prefix if a later character would invoke an unknown
+    // shortcut or feed an unsupported control byte to the clipboard.
+    if text.chars().any(|ch| ch.is_ascii_control() && !matches!(ch, '\n' | '\t')) {
+        bail!("unsupported control character in text");
+    }
+    let paste_key = match map {
+        None => Some("ctrl+v"),
+        Some(m) => m.paste_key.as_deref(),
+    };
+    if let Some(m) = map.filter(|_| paste_key.is_none()) {
+        if text.chars().any(|ch| !m.plain.contains_key(&ch) && !m.chords.contains_key(&ch)) {
+            bail!("cannot determine paste shortcut across Wayland keyboard groups");
+        }
+    }
+    let mut keys = String::new();
+    let mut clipboard = String::new();
+    let flush_keys = |keys: &mut String| -> Result<()> {
+        if !keys.is_empty() {
+            c.call(&Request::Type { text: std::mem::take(keys), delay_ms: None })?;
         }
         Ok(())
     };
-    let mut paste_buf = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            if !paste_buf.is_empty() {
-                paste(c, &paste_buf)?;
-                paste_buf.clear();
+    let flush_clipboard = |clipboard: &mut String| -> Result<()> {
+        if let Some(chord) = paste_key {
+            if !clipboard.is_empty() {
+                paste(c, clipboard, chord)?;
+                clipboard.clear();
             }
-            run.push(ch);
+        }
+        Ok(())
+    };
+    for ch in text.chars() {
+        let physical = match map {
+            Some(m) => m.plain.get(&ch).copied(),
+            None => ch.is_ascii().then_some(ch),
+        };
+        if let Some(key) = physical {
+            flush_clipboard(&mut clipboard)?;
+            keys.push(key);
+        } else if let Some(chord) = map.and_then(|m| m.chords.get(&ch)) {
+            flush_keys(&mut keys)?;
+            flush_clipboard(&mut clipboard)?;
+            c.call(&Request::KeyCombo { keys: vec![chord.clone()] })?;
         } else {
-            flush_ascii(&mut run)?;
-            paste_buf.push(ch);
+            flush_keys(&mut keys)?;
+            clipboard.push(ch);
         }
     }
-    flush_ascii(&mut run)?;
-    if !paste_buf.is_empty() {
-        paste(c, &paste_buf)?;
-    }
-    Ok(())
+    flush_keys(&mut keys)?;
+    flush_clipboard(&mut clipboard)
 }
 
-fn paste(c: &dyn Backend, text: &str) -> Result<()> {
+fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {
     let env = session::hydrate();
-    session::apply(&env);
     let tried: &[(&str, &[&str])] = &[
         ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
         ("xclip", &["-selection", "clipboard"]),
@@ -81,6 +125,7 @@ fn paste(c: &dyn Backend, text: &str) -> Result<()> {
     for (bin, args) in tried {
         match Command::new(bin)
             .args(*args)
+            .envs(&env)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -92,7 +137,7 @@ fn paste(c: &dyn Backend, text: &str) -> Result<()> {
                 if out.status.success() {
                     std::thread::sleep(std::time::Duration::from_millis(80));
                     c.call(&Request::KeyCombo {
-                        keys: vec!["ctrl+v".into()],
+                        keys: vec![chord.into()],
                     })?;
                     return Ok(());
                 }
@@ -102,7 +147,7 @@ fn paste(c: &dyn Backend, text: &str) -> Result<()> {
         }
     }
     bail!(
-        "cannot paste non-ASCII text: no working clipboard tool ({}); install wl-clipboard or xclip",
+        "cannot paste text outside the keyboard layout: no working clipboard tool ({}); install wl-clipboard or xclip",
         last.unwrap_or_default()
     )
 }
@@ -150,7 +195,7 @@ pub fn doctor(c: &Client) -> Doctor {
         .find(|b| which(b))
         .map(|s| s.to_string());
     if clipboard_tool.is_none() {
-        notes.push("no clipboard tool: non-ASCII typing will fail (apt install wl-clipboard)".into());
+        notes.push("no clipboard tool: characters outside the keyboard layout cannot be pasted (apt install wl-clipboard)".into());
     }
     if let Some(d) = &daemon {
         let mine = env!("KMSCUA_BUILD_ID");

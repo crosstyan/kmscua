@@ -452,11 +452,10 @@ impl CuaServer {
             let t0 = Instant::now();
             let mut prev = Self::sample(c, region)?;
             let mut quiet_since = Instant::now();
-            let mut last_ratio = 0.0;
             loop {
                 std::thread::sleep(Duration::from_millis(120));
                 let cur = Self::sample(c, region)?;
-                last_ratio = Self::changed_ratio(&prev, &cur);
+                let last_ratio = Self::changed_ratio(&prev, &cur);
                 if last_ratio > threshold {
                     quiet_since = Instant::now();
                 }
@@ -884,7 +883,7 @@ impl CuaServer {
 
     #[tool(
         name = "type",
-        description = "Type a string of text into the focused control. ASCII goes through the virtual keyboard; anything else is pasted through the clipboard."
+        description = "Type a string of text into the focused control. Uses the Wayland keyboard layout when available and pastes unmapped characters through the clipboard."
     )]
     async fn type_text(&self, Parameters(p): Parameters<TypeParams>) -> Result<CallToolResult, ErrorData> {
         self.do_type(&p.text).await?;

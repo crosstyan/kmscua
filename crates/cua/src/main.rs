@@ -2,7 +2,7 @@
 //!
 //! A CLI for humans and scripts, and an MCP stdio server for agents. Pixels
 //! and input go to cuad over its socket. Anything that needs the user's
-//! session (clipboard paste for non-ASCII text, AT-SPI later) finds the
+//! session (keyboard layout, clipboard paste, AT-SPI) finds the
 //! session environment itself, so it also works from an SSH shell.
 
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ enum Cmd {
     },
     /// Key chord, e.g. "ctrl+shift+t" or "enter".
     Key { combo: String },
-    /// Type text (non-ASCII goes through the clipboard).
+    /// Type text using the Wayland keyboard layout when available. Paste unmapped characters.
     Type { text: String },
     /// Wake a blanked display.
     Wake,
