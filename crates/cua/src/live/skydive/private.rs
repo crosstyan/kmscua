@@ -11,13 +11,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct Pointer {
+    window: u64,
+    position: (i32, i32),
+    moved_at: Option<Instant>,
+}
+
 pub(super) struct Desktop {
     dir: std::path::PathBuf,
     inode: u64,
     pub region: Rect,
     focus: Option<u64>,
-    cursor: Option<(i32, i32)>,
-    moved: Option<(u64, Instant)>,
+    pointer: Option<Pointer>,
 }
 impl Desktop {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -38,8 +43,7 @@ impl Desktop {
                 height: 0,
             },
             focus: None,
-            cursor: None,
-            moved: None,
+            pointer: None,
         };
         #[derive(serde::Deserialize)]
         struct Info {
@@ -87,15 +91,23 @@ impl Desktop {
 
     pub fn clear(&mut self) {
         self.focus = None;
-        self.cursor = None;
-        self.moved = None;
+        self.pointer = None;
+    }
+
+    fn captured(&mut self, focus: Option<u64>) {
+        self.focus = focus;
+        // An ordinary video tick can also land between a move and a click.
+        // Never carry implicit coordinates into a different window.
+        self.pointer = self.pointer.take().filter(|p| Some(p.window) == focus);
+        if let Some(pointer) = &mut self.pointer {
+            pointer.moved_at = None;
+        }
     }
 
     pub fn next(&mut self, size: (u32, u32), execute: bool) -> Result<RgbaImage> {
-        self.moved = None;
         let before = if execute { self.focused()? } else { None };
         let png = self.request(&["frame"], 80 << 20)?;
-        self.focus = if execute && before == self.focused()? {
+        let focus = if execute && before == self.focused()? {
             before
         } else {
             None
@@ -110,6 +122,7 @@ impl Desktop {
             frame.dimensions() == (self.region.width, self.region.height),
             "private desktop changed size"
         );
+        self.captured(focus);
         if frame.dimensions() == size {
             return Ok(frame);
         }
@@ -125,7 +138,7 @@ impl Desktop {
     /// next video tick. Take an extra local frame and require the same
     /// focused Sway window across the pair. Never reuse a consumed frame.
     pub fn refresh_click(&mut self, gesture: &Gesture, size: (u32, u32)) -> Result<bool> {
-        let Some((target, moved_at)) = self.moved.take() else {
+        let Some(moved_at) = self.pointer.as_mut().and_then(|p| p.moved_at.take()) else {
             return Ok(false);
         };
         if !matches!(gesture, Gesture::Click { at: None, .. })
@@ -134,7 +147,7 @@ impl Desktop {
             return Ok(false);
         }
         self.next(size, true)?;
-        if self.focus != Some(target) || moved_at.elapsed() >= Duration::from_secs(1) {
+        if self.pointer.is_none() || moved_at.elapsed() >= Duration::from_secs(1) {
             self.clear();
             return Ok(false);
         }
@@ -152,8 +165,8 @@ impl Desktop {
             Button::Right => "right",
             Button::Middle => "middle",
         };
-        let pos =
-            |at: Option<(i32, i32)>| at.or(self.cursor).context("no private pointer position");
+        let current = self.pointer.as_ref().map(|p| p.position);
+        let pos = |at: Option<(i32, i32)>| at.or(current).context("no private pointer position");
         let send = |args: &[&str]| -> Result<()> {
             let mut cmd = vec!["guard", id.as_str()];
             cmd.extend_from_slice(args);
@@ -163,7 +176,7 @@ impl Desktop {
             );
             Ok(())
         };
-        self.cursor = match gesture {
+        let position = match gesture {
             Gesture::Move { x, y } => {
                 send(&["move", &x.to_string(), &y.to_string()])?;
                 Some((*x, *y))
@@ -212,14 +225,18 @@ impl Desktop {
             }
             Gesture::Keys(keys) => {
                 send(&["key", &keys.join("+")])?;
-                self.cursor
+                current
             }
             Gesture::Text(text) => {
                 send(&["type", text])?;
-                self.cursor
+                current
             }
         };
-        self.moved = matches!(gesture, Gesture::Move { .. }).then(|| (target, Instant::now()));
+        self.pointer = position.map(|position| Pointer {
+            window: target,
+            position,
+            moved_at: matches!(gesture, Gesture::Move { .. }).then(Instant::now),
+        });
         Ok(())
     }
 }
@@ -241,15 +258,27 @@ mod tests {
         for changed_focus in [true, false] {
             d.next(size, true)?;
             d.execute(&Gesture::Move { x: 40, y: 40 })?;
-            let (target, time) = d.moved.as_mut().unwrap();
+            let pointer = d.pointer.as_mut().unwrap();
             if changed_focus {
-                *target += 1;
+                pointer.window += 1;
             } else {
-                *time -= Duration::from_secs(2);
+                *pointer.moved_at.as_mut().unwrap() -= Duration::from_secs(2);
             }
             assert!(!d.refresh_click(&click, size)?);
             assert!(d.execute(&click).is_err());
         }
+        // A regular frame can land between requests. Keep the coordinates
+        // in the original window but consume the extra-capture allowance.
+        d.next(size, true)?;
+        d.execute(&Gesture::Move { x: 40, y: 40 })?;
+        d.next(size, true)?;
+        let pointer = d.pointer.as_mut().unwrap();
+        assert_eq!(pointer.position, (40, 40));
+        assert!(pointer.moved_at.is_none());
+        pointer.window += 1;
+        d.next(size, true)?;
+        assert!(d.focus.is_some() && d.pointer.is_none());
+        assert!(d.execute(&click).is_err());
         Ok(())
     }
 

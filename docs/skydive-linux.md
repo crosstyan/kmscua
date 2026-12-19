@@ -134,8 +134,10 @@ The controller checks the focused window around capture and the backend
 checks its ID again before input. When a move is followed immediately by a
 click without coordinates, the private backend can take an extra local
 frame before the next video tick. The same window must still have focus
-and the move must be less than one second old. Each gesture uses the
-session budget.
+and the move must be less than one second old. If a capture sees a
+different window or unstable focus, the backend forgets the previous
+pointer position. A new move or explicit coordinates are then required
+for pointer input. Each dispatched gesture uses the session budget.
 
 Host activity does not pause the private seat. Use stdin to stop it.
 By default the app shares your account's files and network
