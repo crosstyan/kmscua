@@ -64,6 +64,77 @@ the temporary runtime and unlinks the control socket. The caller owns the
 session directory, which must be private (mode 0700). A forced SIGKILL
 prevents cleanup. Use a new session directory after a crash.
 
+## Scanout Lab
+
+The [GTK calibration app](../private-desktop/calibrate) asks a visual
+agent to match an image, wait three seconds, then enter the row stride
+of the one intact image. It needs GTK 4.12+, PyGObject with Cairo support
+and Pycairo (`python-cairo` on Arch). Use a 1280 × 720 desktop at scale 1.
+The test uses a synthetic framebuffer. It makes no changes to DRM settings.
+
+Run `private-desktop/smoke --calibrate` for an offline test. It launches
+the app, checks the pixel matches in PNG captures, submits incorrect and
+correct answers, checks the run ID and shuts down the desktop. It never
+starts a model client.
+
+### Repeat the hosted test
+
+For a dedicated guest on a merged-`/usr` system with bubblewrap and user
+namespaces, run this from the repository root. Copy the printed session
+path into a second terminal. The guest sees the private compositor tools
+and a fresh socket directory. It has its own network namespace and no
+host home directory. The app writes its answer key and attempts to a
+separate file outside the guest.
+
+```sh
+lab=$(mktemp -d /tmp/kmscua-lab.XXXXXXXX)
+session="$lab/seat"
+mkdir -m 700 "$session"
+echo "$session"
+bwrap --unshare-all --die-with-parent \
+  --ro-bind /usr /usr --ro-bind /etc/fonts /etc/fonts \
+  --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
+  --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+  --dev /dev --proc /proc --tmpfs /tmp --dir /run \
+  --ro-bind "$PWD/private-desktop" /lab --bind "$session" /session \
+  --symlink usr/lib /lib --symlink usr/lib /lib64 \
+  --symlink usr/bin /bin --symlink usr/bin /sbin \
+  --chdir /tmp --clearenv --setenv PATH /usr/bin:/bin \
+  --setenv USER "$(id -un)" --setenv LANG C.UTF-8 \
+  -- /lab/start /session --size 1280x720 -- /lab/calibrate > "$lab/audit.jsonl"
+```
+
+In the second terminal, set `session` to that path. Follow the
+[exit setup](skydive-exit.md) to configure `alias_name`, the proxy
+and the exit address. Confirm that `focus` reports `Scanout Lab / output`.
+Keep the app log separate from the model prompt.
+
+**This command consumes ChatGPT usage, shares guest video through the
+trusted exit and permits up to 14 input attempts in the guest.**
+`--macos-compat` declares macOS to the service. The session context
+identifies Linux and Sway.
+
+```sh
+private-desktop/control "$session" focus
+target/release/cua skydive --private "$session" --interactive --execute \
+  --connect --exit "$alias_name" --macos-compat --max-actions 14 --fps 8 --seconds 60 \
+  'Operate only the Scanout Lab GTK app in this private Linux Wayland session.
+Complete both calibration steps yourself. Click the Select output button whose
+landscape exactly matches the reference orientation. Wait for the row stride
+test to appear. Find the one intact, undistorted landscape, type the number
+below it into the entry, and press Enter. Use separate actions and let the screen
+update after each. When Calibration passed appears, return the selected output,
+stride, matching pixel count and exact Run ID in a short text label.
+Do not use any other app.'
+```
+
+Ask for the padding per row and per frame in another text label. End the
+session with `:stop`. In the first terminal, stop the guest with Ctrl+C
+and inspect `"$lab/audit.jsonl"`. Compare the reported ID with `receipt`.
+For a clean run there should be exactly one `select` and one `verify`,
+both correct. Check `(stride - 1280) × 180` against the reported frame
+padding. See the [two hosted results](live-session.md#hosted-scanout-lab).
+
 ## Local interface
 
 The [control client](../private-desktop/control) speaks to a single Unix

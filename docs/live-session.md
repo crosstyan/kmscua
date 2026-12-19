@@ -240,7 +240,7 @@ and OpenH264. The Go planner remains independent.
    Integers are little-endian. The controller escapes notification markup.
 2. The optional [SSH exit](skydive-exit.md) terminates WebRTC on a trusted
    server. Signaling and authentication stay local. With local peers,
-   WebRTC binds to loopback. With `--connect`, the
+   WebRTC binds to loopback. With `--connect` and no exit, the
    [relay](../skydive/src/relay.rs) opens a local SOCKS5 UDP association
    and obtains a public mapping from STUN. The helper replaces host
    candidates with that mapping, rejects unexpected addresses and sends
@@ -251,15 +251,16 @@ and OpenH264. The Go planner remains independent.
    same SOCKS association. One bundled transport is supported. Audio is
    negotiated with an empty track. The client discards incoming audio.
 3. The helper checks the ID in `session.created` against the signaling
-   answer before requesting video. For desktop capture, the controller checks
+   answer before requesting video. For physical capture, the controller checks
    the local unlocked seat before and after each frame and validates the
    scanout region and layout revision. It downscales to fit H.264 Baseline
    Level 3.1. The helper encodes on the CPU and sends the prompt after the
    first video frame. No model runs locally.
 4. The [event handler](../skydive/src/events.rs) rejects cancelled and
    repeated IDs, blocks input during pending safety checks, and stops on
-   failed checks or tool requests. It reports success only when the local
-   controller accepts the gesture or the Shell bridge accepts the drawing.
+   failed checks or tool requests. Gesture results report dispatch by the
+   local controller. Text labels can be acknowledged on the terminal.
+   Geometry needs the Shell bridge to accept the drawing.
    A prompt acknowledgement must match the submitted event ID to arm
    gestures. See [input and takeover](skydive-linux.md#input-and-takeover)
    for the local limits and what a receipt proves.
@@ -323,7 +324,7 @@ The default check contacts STUN and validates the offer locally. The numeric
 STUN endpoint is an example that worked on the test date. Appending
 `--connect` uses the Codex sign-in for a single Skydive setup check.
 The helper stops before requesting frames or sending a prompt. For
-[the optional Go peer](../README.md#optional-pion-setup-probe) append
+[the optional Go peer](../README.md#optional-pion-peer) append
 `--pion` for a proxy check or `--pion --connect` for a hosted setup check.
 
 On 2026-12-19, STUN confirmed the same pinned public exit on both paths.
@@ -435,6 +436,51 @@ The temporary exit peer and input adapter were removed. The new
 The experiment established that the
 service could act on changing desktop video. It did not test unrestricted
 control, reliable cancellation or the local proxy's DTLS behavior.
+
+### Hosted Scanout Lab
+
+On 2026-12-20 (Singapore time) the integrated `cua skydive` controller
+completed two [Scanout Lab](private-desktop.md#scanout-lab) sessions
+against the hosted service. Each used an isolated 1280 × 720 Sway
+desktop, H.264 at up to 8 fps, typed prompts and terminal feedback.
+The service received `macos` in the platform field and Linux/Sway in
+the session context. The guest had no external network or host home.
+The workstation used loopback proxies for signaling and relayed SSH to
+the pinned Pion exit. A socket trace of the local controller and children
+in each run saw only loopback IP destinations. The exit handled WebRTC.
+
+The prompt contained no answers. The app shuffled three orientations of
+an asymmetric landscape. For the second run we chose a fresh board with
+a different correct button before connecting. Only after a correct click
+and a three-second delay did the app choose a random row stride. It
+copied a 320 × 180 XRGB8888 image into a padded buffer, then decoded
+that buffer with three candidate strides. The model had to type the
+number below the intact image and read back a code generated only after
+verification. No operator supplied gestures.
+
+| Run | Output | Strides on screen (B) | Entered (B) | Padding per row (B) | Padding per frame (B) | Run ID read back |
+|---|---|---|---:|---:|---:|---|
+| 1 | A | 1600, 1312, 1376 | 1600 | 320 | 57,600 | BIRCH211 |
+| 2 | B | 1504, 1440, 1376 | 1504 | 224 | 40,320 | ORBIT136 |
+
+Both first submissions to the app were correct in each run. The app
+compared all 57,600 decoded pixels with the original. A separate check
+on the compositor PNG recordings found exactly one match to the reference
+in each set of three images. The service correctly calculated both padding
+totals on follow-up. In run 2 it also identified the sun on the right,
+four reflection marks and a color strip running from white to near-black.
+These are two observations on synthetic images, with no estimate of
+general task accuracy or physical display calibration.
+
+Run 1 exposed two early clicks without coordinates. The controller
+refused them because a preceding move had already consumed the current
+frame. The service retried. The controller also printed labels while
+reporting failure to the service. After the fixes, run 2 dispatched all
+eight gestures with no refusals and acknowledged the labels. The service
+still repeated some text and sent `computer.clear`. Support for that
+annotation command and suppression of duplicate terminal lines were
+verified offline after run 2. These sessions used neither the physical
+seat nor the GNOME extension.
 
 ## Remaining migration and visual demo
 

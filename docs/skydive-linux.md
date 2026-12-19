@@ -76,6 +76,9 @@ controls can be sent back to the service. Use `--overlay controls` to omit
 the canvas and black out the top 12% of the video, including any app content
 in that strip. Both modes reserve the strip against model pointer gestures.
 Omit the overlay to use terminal labels and optional `--notify` on exit.
+Ask for a **text label** when you want a written answer. The terminal
+prints consecutive identical labels once. A clear resets that state and
+leaves terminal history intact. The Shell still receives each drawing.
 
 ## Input and takeover
 
@@ -128,13 +131,26 @@ extension or raw desktop capture permission is required.
 ```
 
 The controller checks the focused window around capture and the backend
-checks its ID again before input. Host activity does not pause the private
-seat. Use stdin to stop it. The app shares your account's files and network
+checks its ID again before input. When a move is followed immediately by a
+click without coordinates, the private backend can take an extra local
+frame before the next video tick. The same window must still have focus
+and the move must be less than one second old. Each gesture uses the
+session budget.
+
+Host activity does not pause the private seat. Use stdin to stop it.
+By default the app shares your account's files and network
 access. The launcher omits proxy environment variables. Use an independently
 network-restricted environment before running a browser. Sway does not
 provide [Waywire delivery receipts](https://github.com/joshuadavidthomas/waywire/blob/main/docs/input-delivery.md).
 
 ## What has been tested
+
+The integrated controller [passed two hosted runs](live-session.md#hosted-scanout-lab)
+on isolated Sway desktops. Skydive matched a landscape, waited for the
+app to change, selected the correct decoded image and typed its row stride.
+It read back both freshly generated run IDs and calculated the padding
+per frame. [Scanout Lab](private-desktop.md#scanout-lab) includes an offline
+check and instructions for repeating the hosted test.
 
 The [earlier hosted experiment](live-session.md#gnome-browser-experiment)
 used a temporary task-limited adapter on GNOME Wayland. Skydive launched
@@ -146,7 +162,8 @@ Rust and Pion WebRTC, interactive corrections, private GTK actions,
 headless GNOME Shell drawing and controls, and arming the real activity
 watch. Real primary-output capture was also exercised with both local
 simulators, including a rejected click and an interactive pause and resume.
-The combined hosted desktop path still needs a live validation.
+The hosted runs on Sway did not exercise physical input takeover or the
+GNOME overlay. Those paths have separate local checks.
 
 ## Linux demos worth trying
 

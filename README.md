@@ -171,6 +171,10 @@ In [two checks on a proxy exit](docs/live-session.md#isolating-the-platform-reje
 the hosted service rejected `linux` and confirmed a session with `macos`.
 An [exit-side desktop test](docs/live-session.md#gnome-browser-experiment)
 verified hosted visual reasoning on Wayland using a temporary adapter.
+The integrated controller also [passed two runs of a visual test](docs/live-session.md#hosted-scanout-lab)
+on private Sway desktops. [Try the GTK test offline](docs/private-desktop.md#scanout-lab)
+with `private-desktop/smoke --calibrate`.
+
 For local DTLS stalls, [deploy a Pion exit](docs/skydive-exit.md) and
 pass `--exit SSH_ALIAS` to the controller. The exit sees video, prompts
 and events. This option requires a relayed SSH connection and a pinned
