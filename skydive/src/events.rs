@@ -31,12 +31,14 @@ impl Preview {
     }
 
     fn draw(&mut self, shape: Value, dispatch: &mut impl FnMut(&str, Value) -> bool) -> bool {
-        if let Some(text) = shape["text"].as_str() {
-            // Debug-format remote strings to escape terminal controls.
-            eprintln!("Skydive  {text:?}");
-            self.label = Some(text.to_owned());
+        let label = shape["text"].as_str().map(str::to_owned);
+        let delivered = serde_json::to_vec(&shape).is_ok_and(|line| line.len() <= 16_384)
+            && dispatch("draw", shape);
+        // A stale or paused update must not become a post-session notification.
+        if delivered && label.is_some() {
+            self.label = label;
         }
-        serde_json::to_vec(&shape).is_ok_and(|line| line.len() <= 16_384) && dispatch("draw", shape)
+        delivered
     }
 
     #[cfg(test)]
@@ -250,7 +252,10 @@ mod tests {
             }))
             .unwrap()
         };
-        p.handle(event("computer.label", "first", "A blue square"))?;
+        p.handle_with(event("computer.label", "first", "A blue square"), |_, _| {
+            true
+        })?;
+        p.handle_with(event("computer.label", "stale", "Suppressed"), |_, _| false)?;
         p.handle(event("computer.stop", "last", ""))?;
         assert_eq!(p.label.as_deref(), Some("A blue square"));
         assert!(p.finished);

@@ -271,7 +271,14 @@ async fn stream(
                 if controller.accepted(&event) { continue; }
                 let mut failure = None;
                 let reply = state.handle_with(event, |kind, value| {
-                    if !config.managed || failure.is_some() { return false; }
+                    if !config.managed {
+                        if kind == "draw" && let Some(text) = value["text"].as_str() {
+                            eprintln!("Skydive  {text:?}");
+                            return true;
+                        }
+                        return false;
+                    }
+                    if failure.is_some() { return false; }
                     match controller.dispatch(kind, value) {
                         Ok(result) => result,
                         Err(error) => {

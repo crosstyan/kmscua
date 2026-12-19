@@ -489,10 +489,7 @@ fn serve(
                     let ok = if !current {
                         false
                     } else if credit[0] == b'D' {
-                        match &mut overlay {
-                            Some(ui) => ui.draw(value)?,
-                            None => false,
-                        }
+                        overlay::present(overlay.as_mut(), value, &mut std::io::stderr())?
                     } else if opts.execute
                         && instructed
                         && remaining > 0

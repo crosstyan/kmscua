@@ -21,6 +21,36 @@ pub(super) struct Overlay {
     closing: Arc<AtomicBool>,
     exit: Option<String>,
 }
+
+/// A label has a text representation even on a desktop without a canvas.
+/// Report delivery only after the enabled outputs have accepted it.
+pub(super) fn present(
+    ui: Option<&mut Overlay>,
+    data: Value,
+    terminal: &mut impl Write,
+) -> Result<bool> {
+    let label = if data["type"] == "label" {
+        let text = data["text"].as_str().context("missing label text")?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= 4096,
+            "invalid label text"
+        );
+        Some(text.to_owned())
+    } else {
+        None
+    };
+    let drawn = match ui {
+        Some(overlay) => overlay.draw(data)?,
+        None => false,
+    };
+    if let Some(text) = label {
+        // Escape terminal control characters in service-provided text.
+        writeln!(terminal, "Skydive  {text:?}")?;
+        return Ok(true);
+    }
+    Ok(drawn)
+}
+
 impl Overlay {
     pub fn start(
         mode: OverlayMode,
@@ -123,5 +153,24 @@ impl Drop for Overlay {
         self.closing.store(true, Ordering::Release);
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_delivers_escaped_labels_and_rejects_geometry() -> Result<()> {
+        let mut out = vec![];
+        let label = json!({"type":"label","x":0,"y":10,"text":"Result\n\u{1b}[31m"});
+        assert!(present(None, label.clone(), &mut out)?);
+        assert_eq!(
+            String::from_utf8(out.clone())?,
+            "Skydive  \"Result\\n\\u{1b}[31m\"\n"
+        );
+        assert!(!present(None, json!({"type":"rect"}), &mut out)?);
+        assert!(present(None, label, &mut [0; 1].as_mut_slice()).is_err());
+        Ok(())
     }
 }
