@@ -2,6 +2,23 @@
 
 Ordered by value. Estimates are for one person who knows the codebase.
 
+## Live planner
+
+- The [exit-side checks](docs/live-session.md#isolating-the-platform-rejection)
+  confirmed session creation with `macos` and a rejection with `linux`.
+  Investigate intermittent DTLS stalls through the tunnel separately
+  with a controlled WebRTC peer. Turn the temporary transport used for
+  the [GNOME test](docs/live-session.md#gnome-browser-experiment) into
+  an explicit, reproducible exit-side option with address verification.
+- Preserve important visual transitions across inference gaps and evaluate
+  how reliably the planner notices a transient error before the next action.
+- [Session design](docs/live-session.md) covers local interruption
+  on human activity, worker isolation and verified input delivery in Waywire.
+- Measure the primary DMA-BUF feed against JPEG snapshots on Jetson and desktop
+  GPUs. Add per-output selection and damage tracking.
+- Improve the conservative JPEG equality check for animations and blinking
+  carets. Distinguish action effects from unrelated changes.
+
 ## Codex profile (app-scoped, accessibility-first) — about 2 days
 
 Not started, on purpose: current vision models do not need the tree and are not trained
@@ -49,9 +66,8 @@ window listing, the cached tree walk and the focused-node search.
   of returning black.
 - `record_frames` extracts each still with its own ffmpeg seek (about 0.3 s each);
   one pass with a `select` filter would make a 30-frame sheet several times faster.
-- Cursor hotspot: libdrmtap reports `hot_x/hot_y` 0 on Tegra, so `cursor_position` is
-  off by the cursor's hotspot (6-14 px scanout). Either read the hotspot from the DRM
-  plane properties where the driver exposes them, or report the last injected position.
+- Verify hotspot calibration on Tegra and teach older helpers to signal
+  unknown hotspots separately from a real zero.
 
 ## Virtual desktop
 
@@ -66,8 +82,8 @@ window listing, the cached tree walk and the focused-node search.
 
 ## Input
 
-- xkb-aware typing: map characters through the active layout instead of assuming US;
-  keep the clipboard fallback for anything the layout cannot produce.
+- Map named shortcuts through XKB where appropriate and check active-group
+  reporting across GNOME, KWin and wlroots.
 - Touch/pen: a second uinput device with `BTN_TOUCH` for apps that only take touch.
 
 ## Privilege
@@ -82,9 +98,8 @@ window listing, the cached tree walk and the focused-node search.
 
 - Debian package with the systemd unit, group creation and the drop-in.
 - `uinput.ko` DKMS recipe for L4T kernels.
-- CI: build on x86_64 and aarch64, run `cargo test` (there are no tests yet; the daemon
-  needs a fake capturer to test the request loop, the keymap and the batch runner are
-  pure and easy).
+- Run Rust and Go tests on x86_64 and aarch64 in CI, including a simulated
+  display hotplug during a live task.
 
 ## oh-my-pi backend
 

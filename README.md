@@ -5,13 +5,12 @@ Computer use for Linux that works below the compositor.
 `cuad` runs as root, reads the GPU scanout through
 [libdrmtap](https://github.com/fxd0h/libdrmtap) (DRM/KMS, zero-copy, EGL detile on NVIDIA)
 and injects input through two uinput devices it creates once at start. `cua` is the
-unprivileged client: a CLI, and an MCP server whose tools copy the computer-use vocabulary
-Claude models are trained on.
+unprivileged client with a CLI, an MCP server and a [live planner](#live-planner).
 
-Because nothing talks to a compositor, it behaves the same on GNOME Wayland, KDE, Xfce,
-X11, the lock screen and the GDM greeter. No consent dialog, no portal, no private
-compositor API that a future release can close. It coexists with a running RustDesk
-session: both are read-only DRM clients, and the input devices are independent.
+Basic capture and input work below GNOME Wayland, KDE, Xfce and X11, including
+the greeter and lock screen. Desktop integrations supply layout, keyboard and
+focus information when available. The live planner checks the active user
+and lock state. RustDesk can run alongside kmscua with independent input devices.
 
 Measured on a Jetson Orin (GNOME 42 Wayland, 3840x2160, nvidia-drm):
 
@@ -48,7 +47,7 @@ For oh-my-pi, add to `~/.omp/agent/mcp.json`:
 
 Requirements: a DRM card with an active CRTC, kernel `uinput` (L4T ships without it; a
 DKMS-style build is in the TODO), root for `cuad`, `wl-clipboard` or `xclip` in the
-session for non-ASCII typing, `ffmpeg` for contact sheets and frame extraction, and for
+session for clipboard fallback, `ffmpeg` for contact sheets and frame extraction, and for
 recording a GStreamer H.264 encoder (`nvv4l2h264enc` on Jetson, `nvh264enc`, `x264enc` or
 `openh264enc` elsewhere). On Jetson, `cargo build --release --features cuad/jetson` adds a
 zero-copy recorder that needs no GStreamer: the scanout dma-buf goes through the VIC and NVENC
@@ -56,10 +55,216 @@ zero-copy recorder that needs no GStreamer: the scanout dma-buf goes through the
 path. It is used when the scanout imports, else recording falls back to GStreamer;
 `--record-codec jetson-zc` forces it.
 
+## Live planner
+
+`cua live` asks a vision model for the next gesture. By default it prints the
+suggestion and exits. The [Go worker](worker/README.md) reuses Dive Makeup's
+Classic planners. It stays alive for one task. Rust selects frames, maps
+points to the desktop, checks proposals and handles input. No API key is
+needed by the daemon.
+
+Build from a checkout with the libdrmtap submodule initialized and Go 1.22+
+installed. The Rust client and daemon still build without Go.
+
+```sh
+cargo build --release --locked -p cua -p cuad --features cua/live-stream
+(cd worker && CGO_ENABLED=0 go build -o ../target/release/cua-planner .)
+```
+
+For a system install, `KMSCUA_LIVE=1 packaging/install.sh` includes the worker
+and its license files. Restart an older running daemon after upgrading.
+The worker defaults to the executable beside `cua`. Use `--worker` only with a
+trusted binary. The worker runs as your user without a sandbox.
+
+Try a file first. This sends the image to the selected endpoint and never
+accesses the desktop. Set `KMSCUA_API_KEY` in the environment for authenticated
+requests. The worker honors `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their
+lowercase equivalents.
+
+```sh
+target/release/cua live --image panel.png --provider responses \
+  --endpoint https://api.openai.com/v1/responses --model gpt-5.4-mini \
+  'Where would you click to apply the changes?'
+```
+
+For a desktop, select one active connector from `cua displays`. Use the complete
+model endpoint. Unset the key when switching to an unauthenticated local
+server. The worker forwards a configured key even to loopback.
+
+```sh
+cua displays
+env -u KMSCUA_API_KEY cua live --display DP-1 \
+  --endpoint http://127.0.0.1:8000/v1/chat/completions --model my-vision-model \
+  'Where is the settings menu?'
+```
+
+* **Data sent** includes the goal, a cursorless JPEG of the selected monitor
+  or crop, and recent step summaries. Everything visible can be included.
+  There is no redaction. A planner can request crops within that monitor.
+  The defaults are 1280 pixels on the long side and eight planner turns per task.
+* **Desktop checks** require an updated `cuad`, an active local graphical
+  session owned by the caller on seat0, and an unlocked report from logind.
+  Lock reporting depends on the compositor. Stop any recording first because
+  the daemon defers hotplug detection while recording. Run `cua layout` after
+  rearranging monitors.
+* **Control** requires `--execute` and a separate confirmation for every
+  gesture. Use an SSH terminal so the prompt and your response stay off the
+  selected screen and do not steal focus. Review the actual coordinates,
+  keys and text. Press Enter to decline or Ctrl+C to interrupt. Text can
+  use the clipboard and replace its contents. Keyboard input requires a
+  stable AT-SPI focus identity. Pointer input can work without AT-SPI.
+  The controller rejects a changed JPEG before input, even for a blinking
+  caret. The daemon checks the layout revision. Neither check is atomic
+  with delivery to an app. Other input can still interfere. A changed image
+  alone cannot confirm that an action succeeded.
+* **Optional continuous capture** uses `--stream --fps 12` on the primary
+  output. It needs the `cua/live-stream` build feature and an explicit
+  `cuad --stream-user USER` or `KMSCUA_STREAM_USER` grant in addition to
+  socket access. Grant this only to a fully trusted user. Raw DMA-BUFs can
+  remain accessible after disconnect and can be repainted by the compositor.
+  The daemon allows one stream, passes one descriptor per frame and waits for
+  consumer credit. Conversion runs in the client on the exporting GPU.
+  Only requested images go to the planner. Omit `--stream` to use ordinary
+  on-demand JPEG capture, including on secondary displays.
+
+### Recent visual history with GPT-6.3 Astra
+
+With the stream grant above, add `--lookback 2` to offer the planner a
+two-second window of recent screen activity. This is optional and requires
+the Responses provider, `gpt-6.3-astra` and `--stream`.
+
+```sh
+target/release/cua live --display DP-1 --stream --fps 12 --lookback 2 \
+  --provider responses --model gpt-6.3-astra --max-steps 3 \
+  --endpoint https://api.openai.com/v1/responses \
+  'Watch for the build to finish and tell me whether it passed.'
+```
+
+* Rust keeps 1–6 seconds in memory at up to 4 fps, with at most 768 pixels
+  on the long side. The first turn waits for this buffer to fill. Capture
+  continues while the model is working.
+* Each full-display turn freezes a window for the Go worker. The current
+  screenshot goes to the endpoint immediately. The worker answers
+  [client-side video reads](https://developers.openai.com/api/docs/guides/tools-video-understanding#read-video-in-your-app)
+  from that window. The model may request the entire clip. No audio or
+  video file is required. A zoomed follow-up sends just the crop.
+* Astra can request another observation without sending input. Each such
+  turn counts toward `--max-steps`. One turn can use up to four HTTP requests
+  including replay of earlier results, and return up to 24 historical frames
+  across reads. This can increase latency and API costs. Events between
+  windows can be missed if inference takes longer than the window.
+* Only the latest screenshot defines action coordinates. Approval and
+  fresh-scene checks still apply.
+
+See [live session design](docs/live-session.md) for the remaining work on
+voice, human takeover and a Waywire private desktop.
+
+## Direct Skydive preview
+
+`cua skydive` streams H.264 and sends a typed prompt over WebRTC. It prints
+labels and proposed gestures and rejects every command. **No microphone,
+audio playback or desktop control.** The default peer is a local simulator.
+In [two checks on the proxy exit](docs/live-session.md#isolating-the-platform-rejection),
+the hosted service rejected `linux` and confirmed a session with `macos`.
+An [exit-side desktop test](docs/live-session.md#gnome-browser-experiment)
+verified hosted visual reasoning on Wayland. It used a temporary remote
+peer. The packaged preview runs the peer locally and can still stall
+during DTLS. See [the API planner](#live-planner) for another hosted option.
+
+The optional helper builds separately with Rust and a C++ compiler for
+OpenH264. These commands build both binaries and test synthetic video with
+a scripted peer. No credentials, running daemon or desktop are needed for
+this test.
+
+```sh
+cargo build --release --locked -p cua -p cuad --features cua/live-stream
+cargo build --release --locked --manifest-path skydive/Cargo.toml
+cp skydive/target/release/cua-skydive target/release/
+target/release/cua skydive --synthetic 'Describe the moving shape'
+```
+
+The simulated peer verifies video delivery and proposes a click at (100, 80).
+The client should report three frames and one rejected gesture at default
+settings. For a system install use `KMSCUA_SKYDIVE=1 packaging/install.sh`.
+You can combine it with `KMSCUA_LIVE=1` for the Go planner.
+
+### Hosted connection checks
+
+The helper requires a trusted local IPv4 proxy that supports HTTP CONNECT
+and unauthenticated SOCKS5 UDP ASSOCIATE on the same port. Choose a
+dedicated mixed listener with a fixed upstream and no direct routing rules.
+The example port is illustrative. The client ignores system proxy settings
+and `NO_PROXY`. Missing proxy configuration stops startup.
+
+```sh
+export KMSCUA_SKYDIVE_PROXY=127.0.0.1:36101
+target/release/cua-skydive --check-proxy
+```
+
+This check sends a STUN binding request through the proxy and checks
+the outgoing WebRTC offer locally. It needs no credentials. If the proxy
+cannot resolve `stun.l.google.com`, set `KMSCUA_SKYDIVE_STUN` to a trusted
+IPv4 address and port such as `74.125.250.129:19302` and repeat the check.
+This address worked during testing and can change. The helper never falls
+back to a direct DNS or UDP request. A proxy can still choose to route
+traffic directly, so verify its configuration.
+
+**Adding `--connect` uses your Codex ChatGPT sign-in and may consume account
+usage.** It contacts an unofficial endpoint and requires Skydive access.
+The first command below checks setup without sending a prompt or video.
+Only try the synthetic preview if the setup check confirms session creation.
+
+```sh
+target/release/cua-skydive --connect --check-connection
+target/release/cua skydive --connect --synthetic --seconds 12 --fps 8 \
+  'Describe the shape in a short label'
+```
+
+Both commands accept `--macos-compat` to declare `macos` in the computer
+protocol. The default is the actual OS. For a GNOME desktop, `--gnome`
+adds Linux and Super key instructions to the session context, independently
+of the protocol setting. Use `--notify` to show the last nonempty reply via
+`notify-send` after capture ends. Desktop notifications may be visible to
+other people and can include text from your screen.
+
+Replace `--synthetic` with `--display DP-1` to select the primary connector
+from `cua displays`. The [stream grant and seat checks](#live-planner) apply.
+With `--connect`, everything on that display can be shared without redaction.
+The default limit is 30 seconds of connected time at up to 12 fps.
+For a Cage OpenVPN namespace see the [tunnel check and results](docs/live-session.md#testing-through-cage-openvpn).
+
+### Optional Pion peer
+
+Build the separate [Go peer](skydive/pion/main.go) with Go 1.24 or later.
+The first run checks Pion against a local Rust answerer. The second tests
+STUN through the configured proxy. Both run without ChatGPT credentials.
+
+```sh
+(cd skydive/pion && CGO_ENABLED=0 go build -mod=readonly -o ../../target/release/cua-pion .)
+target/release/cua-skydive --pion
+target/release/cua-skydive --pion --check-proxy
+```
+
+For a single hosted setup check using ChatGPT account usage, run
+`target/release/cua-skydive --pion --connect --check-connection`.
+This probe stops at a matching session ID and sends no prompt or media.
+For a video preview, pass `--pion` to the **controller** instead.
+The first example runs locally. The second shares the selected desktop
+with Skydive and consumes account usage.
+
+```sh
+target/release/cua skydive --pion --synthetic 'Describe the moving shape'
+target/release/cua skydive --pion --connect --macos-compat --gnome --notify \
+  --display DP-1 --seconds 15 --fps 6 'Describe the screen in a short label'
+```
+
 ## Layout
 
 ```
 crates/proto   wire protocol + blocking client: u32 length-prefixed JSON, binary payload after
+crates/stream  DMA-BUF transport and unprivileged render client
+worker/        Go vision planner adapted from Dive Makeup
+skydive/       optional Rust WebRTC preview helper and loopback peer
 crates/cuad    root daemon
                capture.rs   libdrmtap grab, cursor composite, crop, resize, encode
                input.rs     uinput absolute pointer + keyboard; every request atomic
@@ -70,6 +275,8 @@ crates/cuad    root daemon
 crates/xcua    the same tools over X11 in one unprivileged process (Xvfb, XTEST, no cuad)
 crates/cua     client; also the library kmscua_mcp (feature `atspi`, default on)
                main.rs      CLI
+               live.rs      observations, planner process and confirmed gestures
+               wayland_keymap.rs  session XKB map for typing
                lib.rs       serve_stdio, typing with clipboard fallback, doctor
                backend.rs   Backend trait: who answers the requests (cuad's Client, or in-process)
                mcp.rs       MCP server (rmcp), coordinate mapping, wait/record extras
@@ -99,8 +306,9 @@ resampler was measured at 134 ms for 4K to 1080p; see the pipeline table in
 union of the active displays, so `ABS(x, y)` lands on scanout pixel `(x, y)`, the same
 pixel the screenshot shows. The keyboard advertises `KEY_ESC..=KEY_MICMUTE` only:
 advertising `BTN_*` codes gets the device tagged as a joystick and libinput drops it.
-Every request releases whatever it pressed before it answers, including on error, so
-another pointer (a human, RustDesk) can interleave between requests but never inside one.
+Composite actions track and release their own presses on error or client
+disconnect. Explicit down/up commands can hold controls across requests.
+The daemon serializes requests. Other input devices can interleave events.
 
 **Recording.** A capture worker thread owns the DRM context. While recording it grabs a
 frame every tick, box-downscales by an integer factor (4K to 1080p is a 2x2 average) and
@@ -112,7 +320,7 @@ of process; nothing from it or from the NVIDIA stack is linked into the root dae
 **Several monitors.** DRM knows each CRTC's mode and nothing about where the monitors
 sit next to each other or at what scale; compositors give every CRTC its own
 framebuffer, so all of them report offset (0,0). The arrangement lives in the compositor,
-and that is the one thing `cua` asks it for: `cua layout` reads Mutter's `DisplayConfig`
+and `cua layout` reads Mutter's `DisplayConfig`
 over D-Bus and pushes the logical rectangles to `cuad` (the MCP server does this at
 start). From them the daemon builds one *desktop space*: the primary monitor 1:1 with its
 scanout, every other monitor resampled by the ratio of the two pixel densities, placed
@@ -149,7 +357,7 @@ and stops at the first failure. Details and the other vendors' shapes:
 | `left_mouse_down` `left_mouse_up` | none |
 | `cursor_position` | none → `X=…, Y=…` |
 | `scroll` | `coordinate` (omit = current cursor), `scroll_direction`, `scroll_amount`, `text` |
-| `type` | `text` (ASCII via keyboard, the rest via clipboard) |
+| `type` | `text` (Wayland keymap when available, clipboard fallback) |
 | `key` | `text` xdotool chord, `repeat` |
 | `hold_key` | `text`, `duration` |
 | `wait` | `duration` → screenshot |
@@ -337,16 +545,19 @@ dir says why. (Not tested in a cell here.)
   refused. The side monitors are resampled into the primary's pixel density for the
   full-desktop view; `switch_display` or `zoom` read them at native resolution.
   (xcua reads the layout from the X server's RandR monitors and needs none of this.)
-- **cuad's keyboard layout is US.** ASCII is typed through the virtual keyboard;
-  anything else goes through the clipboard, which needs the session's Wayland or X
-  socket to be discoverable from `/proc` (it is, from an SSH shell, for the same uid).
-  xcua has neither limit: it reads the X server's own keymap and binds a spare keycode
-  for any character the layout lacks.
+- **Typing depends on the reported layout.** The default client reads the
+  Wayland XKB keymap for `type` and falls back to US key positions if unavailable.
+  When the active group is unknown it uses mappings common to every group.
+  Unmapped text needs clipboard access and a known paste shortcut. Named
+  shortcuts such as `cua key ctrl+s` still use physical US key positions.
+  xcua reads the X server's own map.
 - **Compositor shortcuts win.** Super, Alt+Tab and friends are handled by the compositor
   before any app sees them, the same as for a physical keyboard.
-- **Cursor position is approximate on Tegra.** libdrmtap reports a zero hotspot there,
-  so `cursor_position` is off by the cursor's hotspot (6-14 px scanout), and the plane
-  lags an injected move by one frame.
+- **Cursor calibration takes two moves.** When both DRM hotspot properties
+  are absent, the daemon estimates the offset from two distinct settled
+  absolute moves with the same cursor shape. Estimates reset on layout
+  changes. Until then, and with older helpers reporting zero, the cursor
+  position can be off by the hotspot. The hardware plane can lag a move.
 - **It is not a sandbox.** Anyone who can connect to the socket controls the seat,
   including the lock screen and the greeter. The group and the socket mode are the
   whole boundary. Do not put the socket in a group that untrusted processes share.
