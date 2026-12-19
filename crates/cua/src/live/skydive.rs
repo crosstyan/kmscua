@@ -427,10 +427,12 @@ fn serve(
         let mut generation = 0;
         let mut instructed = false;
         let mut frame: Option<Instant> = None;
+        let mut last_text = None;
         while output.read(&mut credit)? != 0 {
             let (epoch, paused) = ctl.snapshot();
             if generation != epoch {
                 generation = epoch;
+                last_text = None;
                 instructed = epoch == 1;
                 frame = None;
                 source.clear(&mut executor, paused);
@@ -489,7 +491,12 @@ fn serve(
                     let ok = if !current {
                         false
                     } else if credit[0] == b'D' {
-                        overlay::present(overlay.as_mut(), value, &mut std::io::stderr())?
+                        overlay::present(
+                            overlay.as_mut(),
+                            value,
+                            &mut last_text,
+                            &mut std::io::stderr(),
+                        )?
                     } else if opts.execute && instructed && remaining > 0 {
                         let gesture = Gesture::parse(&value, size, region);
                         let fresh = match (frame.take(), &mut source, &gesture) {

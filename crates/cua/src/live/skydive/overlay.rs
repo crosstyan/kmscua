@@ -27,8 +27,10 @@ pub(super) struct Overlay {
 pub(super) fn present(
     ui: Option<&mut Overlay>,
     data: Value,
+    last_text: &mut Option<String>,
     terminal: &mut impl Write,
 ) -> Result<bool> {
+    let clear = data["type"] == "clear";
     let label = if data["type"] == "label" {
         let text = data["text"].as_str().context("missing label text")?;
         ensure!(
@@ -44,8 +46,17 @@ pub(super) fn present(
         None => false,
     };
     if let Some(text) = label {
-        // Escape terminal control characters in service-provided text.
-        writeln!(terminal, "Skydive  {text:?}")?;
+        // Repeated labels can have different positions or IDs. Still
+        // deliver those to Shell, but print the escaped text only once.
+        if last_text.as_ref() != Some(&text) {
+            writeln!(terminal, "Skydive  {text:?}")?;
+            *last_text = Some(text);
+        }
+        return Ok(true);
+    }
+    if clear {
+        // Forget visible feedback without erasing the terminal's history.
+        *last_text = None;
         return Ok(true);
     }
     Ok(drawn)
@@ -163,14 +174,19 @@ mod tests {
     #[test]
     fn terminal_delivers_escaped_labels_and_rejects_geometry() -> Result<()> {
         let mut out = vec![];
+        let mut last = None;
         let label = json!({"type":"label","x":0,"y":10,"text":"Result\n\u{1b}[31m"});
-        assert!(present(None, label.clone(), &mut out)?);
+        assert!(present(None, label.clone(), &mut last, &mut out)?);
+        assert!(present(None, label.clone(), &mut last, &mut out)?);
         assert_eq!(
             String::from_utf8(out.clone())?,
             "Skydive  \"Result\\n\\u{1b}[31m\"\n"
         );
-        assert!(!present(None, json!({"type":"rect"}), &mut out)?);
-        assert!(present(None, label, &mut [0; 1].as_mut_slice()).is_err());
+        assert!(!present(None, json!({"type":"rect"}), &mut last, &mut out)?);
+        assert!(present(None, json!({"type":"clear"}), &mut last, &mut out)?);
+        assert!(last.is_none());
+        assert!(present(None, label, &mut last, &mut [0; 1].as_mut_slice()).is_err());
+        assert!(last.is_none());
         Ok(())
     }
 }

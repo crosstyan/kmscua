@@ -406,6 +406,32 @@ mod tests {
     }
 
     #[test]
+    fn hosted_clear_only_affects_feedback() -> Result<()> {
+        let mut p = Preview::default();
+        let commands = ready(json!([
+            {"type":"computer.clear"},
+            {"type":"computer.clear","drawing_id":"tip"},
+            {"type":"computer.clear.clipboard"}
+        ]));
+        let mut shapes = vec![];
+        let reply = p
+            .handle_with(commands, |kind, value| {
+                assert_eq!(kind, "draw");
+                shapes.push(value);
+                true
+            })?
+            .unwrap();
+        assert_eq!(
+            shapes,
+            [json!({"type":"clear"}), json!({"type":"clear","id":"tip"})]
+        );
+        let wire = serde_json::to_value(reply)?;
+        assert_eq!(wire["results"][0]["status"], "succeeded");
+        assert_eq!(wire["results"][2]["status"], "failed");
+        Ok(())
+    }
+
+    #[test]
     fn validation_precedes_actions_even_for_late_cancellations() -> Result<()> {
         for op in ["cancelled", "ready"] {
             let mut p = Preview::default();

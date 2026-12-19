@@ -56,6 +56,11 @@ pub(super) fn shape(cmd: &CommandBody) -> Option<Value> {
     let at = cmd.at.or(cmd.origin).or(xy);
     let shape = match &cmd.kind {
         ClearAnnotations => return with_id(json!({"type":"clear"}), id),
+        // The hosted service also sends the short DSL spelling as JSON.
+        // It clears annotations only, never application or terminal input.
+        Other(name) if matches!(name.as_str(), "computer.clear" | "clear") => {
+            return with_id(json!({"type":"clear"}), id);
+        }
         Label | Platter | Stop | Hangup | TaskFinish => {
             let text = cmd
                 .text

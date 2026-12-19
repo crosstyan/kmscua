@@ -81,7 +81,7 @@ def test(directory):
             exe = shutil.copyfile(cua, directory / "cua")
             exe.chmod(0o700)
             shutil.copy2(HERE / "test-peer", directory / "cua-skydive")
-            with subprocess.Popen(
+            with tempfile.TemporaryFile() as log, subprocess.Popen(
                 [
                     exe,
                     "skydive",
@@ -95,10 +95,18 @@ def test(directory):
                     "offline test",
                 ],
                 stdin=subprocess.PIPE,
+                stderr=log,
                 env={"HOME": str(directory), "PATH": "/usr/bin:/bin"},
             ) as controller:
                 try:
-                    assert controller.wait(timeout=12) == 0
+                    # Keep stdin open during the exchange. EOF stops an
+                    # interactive session before the test peer can finish.
+                    status = controller.wait(timeout=12)
+                    log.seek(0)
+                    output = log.read()
+                    assert status == 0, output
+                    assert output.count(b'Skydive  "Test label"') == 2, output
+                    assert b'Skydive  "stale"' not in output, output
                 finally:
                     if controller.poll() is None:
                         controller.kill()
