@@ -67,6 +67,11 @@ pub enum Request {
     /// Upgrade the connection to a cursorless primary-output DMA-BUF stream.
     /// Use kmscua_stream::Stream for the handshake and subsequent FD transfer.
     Stream { fps: u8 },
+    /// Watch seat0 once on a dedicated connection. A normal success header
+    /// with payload [0] means armed. One raw byte [1] means activity.
+    /// Any error or EOF also requires the controller to stop. Reconnect
+    /// to re-arm. No raw input events cross the socket.
+    ActivityWatch,
     /// Perform one complete input gesture only if the display layout still
     /// matches the screenshot. Older daemons reject this entire request.
     Guarded { layout_rev: u64, action: Box<Request> },
@@ -425,6 +430,24 @@ impl Client {
     }
 
     pub fn call(&self, req: &Request) -> Result<Reply> {
+        if matches!(req, Request::ActivityWatch) {
+            bail!("use Client::activity_watch for a dedicated connection");
+        }
+        self.request(req).map(|(_, reply)| reply)
+    }
+
+    /// Arm a one-shot watch. Keep the returned socket open and stop automation
+    /// on any byte, EOF or read error. Close it to stop watching.
+    pub fn activity_watch(&self) -> Result<UnixStream> {
+        let (stream, reply) = self.request(&Request::ActivityWatch)?;
+        if reply.payload != [0] {
+            bail!("invalid activity watch handshake");
+        }
+        stream.set_read_timeout(None)?;
+        Ok(stream)
+    }
+
+    fn request(&self, req: &Request) -> Result<(UnixStream, Reply)> {
         let mut stream = UnixStream::connect(&self.socket)
             .with_context(|| format!("connect to cuad at {}", self.socket.display()))?;
         stream.set_read_timeout(Some(self.timeout))?;
@@ -441,6 +464,6 @@ impl Client {
             payload.resize(header.bytes as usize, 0);
             stream.read_exact(&mut payload).context("read reply payload")?;
         }
-        Reply { header, payload }.into_result()
+        Ok((stream, Reply { header, payload }.into_result()?))
     }
 }

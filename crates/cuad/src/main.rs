@@ -150,7 +150,14 @@ fn main() -> Result<()> {
         zero_copy,
     };
     let stream_uid = args.stream_user.as_deref().map(server::lookup_uid).transpose()?;
-    let mut daemon = server::Daemon::new(capture, input, rec, args.layout_file.clone(), stream_uid);
+    let mut daemon = server::Daemon::new(
+        capture,
+        input,
+        rec,
+        args.layout_file.clone(),
+        stream_uid,
+        args.seat.as_deref(),
+    );
 
     if args.check {
         let (info, bytes) = daemon.screenshot(Some(1280))?;

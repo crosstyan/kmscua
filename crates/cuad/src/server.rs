@@ -5,6 +5,7 @@
 //! context: it answers screenshot requests over a channel and, while a
 //! recording is active, grabs a frame on every tick between requests.
 
+mod activity;
 mod stream;
 
 use std::fs;
@@ -422,6 +423,7 @@ fn chown_path(path: &Path, uid: u32) {
 }
 
 pub struct Daemon {
+    activity: activity::Watch,
     stream_uid: Option<u32>,
     stream_worker: Option<std::thread::JoinHandle<()>>,
     capture_tx: Sender<CaptureCmd>,
@@ -460,7 +462,14 @@ fn save_layout(path: &Path, monitors: &[LayoutMonitor]) -> Result<()> {
 }
 
 impl Daemon {
-    pub fn new(mut capture: Capturer, input: Input, rec: RecordConfig, layout_file: PathBuf, stream_uid: Option<u32>) -> Self {
+    pub fn new(
+        mut capture: Capturer,
+        input: Input,
+        rec: RecordConfig,
+        layout_file: PathBuf,
+        stream_uid: Option<u32>,
+        seat: Option<&str>,
+    ) -> Self {
         capture.track_motion(input.motion());
         let record_dir = rec.dir.display().to_string();
         if let Err(e) = fs::create_dir_all(&rec.dir) {
@@ -486,6 +495,7 @@ impl Daemon {
             .spawn(move || worker.run(rx))
             .expect("spawn capture thread");
         Self {
+            activity: activity::Watch::new(seat),
             stream_uid,
             stream_worker: None,
             capture_tx: tx,
@@ -567,6 +577,9 @@ impl Daemon {
         if let Request::Stream { fps } = req {
             return self.start_stream(stream, fps);
         }
+        if let Request::ActivityWatch = req {
+            return self.activity.start(stream);
+        }
         // Complete a pending pointer resize before the final revision check.
         // Do not resize into a different layout between validation and dispatch.
         if let Err(e) = self.sync_pointer() {
@@ -622,6 +635,7 @@ impl Daemon {
         Ok(match req {
             Guarded { .. } => bail!("nested guarded request"),
             Stream { .. } => bail!("stream requires a dedicated connection"),
+            ActivityWatch => bail!("activity watch requires a dedicated connection"),
             Ping => (json!({"pong": true}), empty),
             SetLayout { monitors } => {
                 let saved = monitors.clone();
@@ -808,6 +822,7 @@ fn op_name(req: &Request) -> &'static str {
     match req {
         Guarded { .. } => "guarded",
         Stream { .. } => "stream",
+        ActivityWatch => "activity_watch",
         Ping => "ping",
         Status => "status",
         Displays => "displays",

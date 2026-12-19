@@ -376,6 +376,7 @@ impl XBackend {
             RecordStop => (serde_json::to_value(self.record_stop()?)?, empty),
             Guarded { .. } => bail!("guarded scanout gestures require cuad"),
             Stream { .. } => bail!("DMA-BUF streaming requires cuad"),
+            ActivityWatch => bail!("seat0 activity monitoring requires cuad"),
             SetLayout { .. } => bail!(
                 "SetLayout is not supported on X11: the X server owns the monitor layout (RandR) and xcua reads it from there; one Xvfb is one display"
             ),
@@ -451,7 +452,8 @@ impl Kind {
     fn of(req: &Request) -> Self {
         use Request::*;
         match req {
-            Ping | Status | Displays | Stream { .. } | Screenshot { .. } | Cursor | SetLayout { .. } => Kind::Read,
+            Ping | Status | Displays | Stream { .. } | ActivityWatch | Screenshot { .. }
+            | Cursor | SetLayout { .. } => Kind::Read,
             RecordStart { .. } | RecordStop | RecordStatus => Kind::Record,
             Guarded { .. }
             | PointerMove { .. }
