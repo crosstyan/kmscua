@@ -26,6 +26,12 @@ desktop and tests the actual GTK window, PNG dimensions, focus checks,
 Unicode typing, mouse buttons, scrolling, dragging and teardown. It sets
 unusable display and bus variables in the caller to test session selection.
 
+To test the integrated Rust controller, run
+`KMSCUA_TEST_CUA=target/release/cua private-desktop/smoke`. This copies
+the client beside a local [test peer](../private-desktop/test-peer) in a
+temporary directory. The test checks stale commands, the frame requirement,
+the action budget and a real saved title. It uses no credentials or network.
+
 For an interactive test start the launcher in one terminal.
 
 ```sh
@@ -44,6 +50,7 @@ printf '%s' 'Hello Wayland' | private-desktop/control "$session" type-stdin
 private-desktop/control "$session" key Return
 private-desktop/control "$session" focus
 private-desktop/control "$session" frame > note.png
+target/release/cua skydive --private "$session" 'Preview the notes app'
 ```
 
 The title should now be `Saved: Hello Wayland`. The demo intentionally

@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -45,7 +46,9 @@ def test(directory):
         WAYLAND_SOCKET="123",
         DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus",
     )
-    p = subprocess.Popen([HERE / "start", directory, "--size", "960x720", "--", HERE / "demo"], env=env)
+    p = subprocess.Popen(
+        [HERE / "start", directory, "--size", "960x720", "--", HERE / "demo"], env=env
+    )
     try:
         until = time.monotonic() + 5
         while True:
@@ -72,6 +75,36 @@ def test(directory):
         assert struct.unpack(">II", before[16:24]) == (960, 720)
         guard = ["guard", str(focus["id"])]
         assert b"focus changed" in control("guard", "0", "type", "wrong", fail=True)
+        if cua := os.environ.get("KMSCUA_TEST_CUA"):
+            # Copy the controller so current_exe() finds only our pipe fixture.
+            # No installed WebRTC helper, account directory or external peer.
+            exe = shutil.copyfile(cua, directory / "cua")
+            exe.chmod(0o700)
+            shutil.copy2(HERE / "test-peer", directory / "cua-skydive")
+            with subprocess.Popen(
+                [
+                    exe,
+                    "skydive",
+                    "--private",
+                    directory,
+                    "--connect",
+                    "--interactive",
+                    "--execute",
+                    "--max-actions",
+                    "2",
+                    "offline test",
+                ],
+                stdin=subprocess.PIPE,
+                env={"HOME": str(directory), "PATH": "/usr/bin:/bin"},
+            ) as controller:
+                try:
+                    assert controller.wait(timeout=12) == 0
+                finally:
+                    if controller.poll() is None:
+                        controller.kill()
+            title("Saved: Desktop")
+            control(*guard, "key", "ctrl+a")
+            print("Passed: local controller, stale generation, new frame and action budget")
         control(*guard, "type", "hello")
         control(*guard, "key", "enter")
         title("Saved: hello")

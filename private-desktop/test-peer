@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""Stand in for the managed helper in the private GTK test. Pipes only."""
+
+import json
+import struct
+import sys
+
+src, dst = sys.stdin.buffer, sys.stdout.buffer
+assert "--private-desktop" in sys.argv and "--managed" in sys.argv
+assert "--interactive" in sys.argv
+assert src.read(struct.unpack("<I", src.read(4))[0]) == b"offline test"
+
+
+def frame():
+    dst.write(b"F")
+    dst.flush()
+    assert src.read(9) == b"V" + struct.pack("<Q", 1)
+    assert len(src.read(960 * 720 * 4)) == 960 * 720 * 4
+
+
+def action(success, generation=1, **command):
+    body = json.dumps(command).encode()
+    dst.write(b"A" + struct.pack("<QI", generation, len(body)) + body)
+    dst.flush()
+    assert src.read(1) == bytes([success]), command
+
+
+frame()
+action(False, generation=2, type="computer.text", text="stale")
+action(True, type="computer.text", text="Desktop")
+action(False, type="computer.text", text="same frame")
+frame()
+action(True, type="computer.press", key="enter")
+frame()
+action(False, type="computer.text", text="over budget")
