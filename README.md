@@ -170,6 +170,8 @@ An [exit-side desktop test](docs/live-session.md#gnome-browser-experiment)
 verified hosted visual reasoning on Wayland. It used a temporary remote
 peer. The packaged preview runs the peer locally and can still stall
 during DTLS. See [the API planner](#live-planner) for another hosted option.
+The [Linux feature roadmap](docs/skydive-linux.md) covers live annotations,
+follow-up instructions, human takeover and private desktop tasks.
 
 The optional helper builds separately with Rust and a C++ compiler for
 OpenH264. These commands build both binaries and test synthetic video with
