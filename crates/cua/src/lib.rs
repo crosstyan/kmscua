@@ -49,11 +49,35 @@ pub fn type_text(c: &dyn Backend, text: &str) -> Result<()> {
         })?;
         return Ok(());
     }
-    #[cfg(feature = "wayland-keymap")]
-    let map = wayland_keymap::query()?;
-    #[cfg(not(feature = "wayland-keymap"))]
-    let map = None;
+    let map = typing_map()?;
     type_mapped(c, text, map.as_ref(), paste)
+}
+
+fn typing_map() -> Result<Option<TypingMap>> {
+    #[cfg(feature = "wayland-keymap")]
+    return wayland_keymap::query();
+    #[cfg(not(feature = "wayland-keymap"))]
+    Ok(None)
+}
+
+/// Prepare the complete sequence for guarded typing. The caller can recheck
+/// focus and cancellation before each dispatch. Never touches the clipboard.
+pub fn type_text_direct(text: &str) -> Result<Vec<Request>> {
+    direct_requests(text, typing_map()?.as_ref())
+}
+
+fn direct_requests(text: &str, map: Option<&TypingMap>) -> Result<Vec<Request>> {
+    let mut requests = Vec::new();
+    plan_text(
+        text,
+        map,
+        |req| {
+            requests.push(req);
+            Ok(())
+        },
+        |_, _| bail!("text cannot be typed without the clipboard"),
+    )?;
+    Ok(requests)
 }
 
 fn type_mapped(
@@ -61,6 +85,15 @@ fn type_mapped(
     text: &str,
     map: Option<&TypingMap>,
     paste: impl Fn(&dyn Backend, &str, &str) -> Result<()>,
+) -> Result<()> {
+    plan_text(text, map, |req| c.call(&req).map(drop), |s, key| paste(c, s, key))
+}
+
+fn plan_text(
+    text: &str,
+    map: Option<&TypingMap>,
+    mut emit: impl FnMut(Request) -> Result<()>,
+    paste: impl Fn(&str, &str) -> Result<()>,
 ) -> Result<()> {
     // Don't emit a prefix if a later character would invoke an unknown
     // shortcut or feed an unsupported control byte to the clipboard.
@@ -78,16 +111,16 @@ fn type_mapped(
     }
     let mut keys = String::new();
     let mut clipboard = String::new();
-    let flush_keys = |keys: &mut String| -> Result<()> {
+    let flush_keys = |keys: &mut String, emit: &mut dyn FnMut(Request) -> Result<()>| -> Result<()> {
         if !keys.is_empty() {
-            c.call(&Request::Type { text: std::mem::take(keys), delay_ms: None })?;
+            emit(Request::Type { text: std::mem::take(keys), delay_ms: None })?;
         }
         Ok(())
     };
     let flush_clipboard = |clipboard: &mut String| -> Result<()> {
         if let Some(chord) = paste_key {
             if !clipboard.is_empty() {
-                paste(c, clipboard, chord)?;
+                paste(clipboard, chord)?;
                 clipboard.clear();
             }
         }
@@ -102,16 +135,31 @@ fn type_mapped(
             flush_clipboard(&mut clipboard)?;
             keys.push(key);
         } else if let Some(chord) = map.and_then(|m| m.chords.get(&ch)) {
-            flush_keys(&mut keys)?;
+            flush_keys(&mut keys, &mut emit)?;
             flush_clipboard(&mut clipboard)?;
-            c.call(&Request::KeyCombo { keys: vec![chord.clone()] })?;
+            emit(Request::KeyCombo { keys: vec![chord.clone()] })?;
         } else {
-            flush_keys(&mut keys)?;
+            flush_keys(&mut keys, &mut emit)?;
             clipboard.push(ch);
         }
     }
-    flush_keys(&mut keys)?;
+    flush_keys(&mut keys, &mut emit)?;
     flush_clipboard(&mut clipboard)
+}
+
+#[test]
+fn direct_typing_prepares_every_key_or_rejects_the_whole_string() {
+    let map = TypingMap {
+        plain: [('a', 'q')].into(),
+        chords: [('@', "altgr+q".into())].into(),
+        paste_key: Some("ctrl+v".into()),
+    };
+    let plan = direct_requests("a@", Some(&map)).unwrap();
+    assert!(matches!(&plan[0], Request::Type { text, .. } if text == "q"));
+    assert!(matches!(&plan[1], Request::KeyCombo { keys } if keys == &["altgr+q"]));
+    assert!(direct_requests("a@b", Some(&map)).is_err());
+    assert!(direct_requests("a👍", None).is_err());
+    assert!(direct_requests("a\0", None).is_err());
 }
 
 fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {

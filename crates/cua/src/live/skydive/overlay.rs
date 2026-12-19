@@ -1,0 +1,127 @@
+use super::{control::Control, OverlayMode};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+pub(super) struct Overlay {
+    child: Child,
+    input: ChildStdin,
+    ack: Receiver<String>,
+    mode: OverlayMode,
+    closing: Arc<AtomicBool>,
+    exit: Option<String>,
+}
+impl Overlay {
+    pub fn start(
+        mode: OverlayMode,
+        connector: &str,
+        size: (u32, u32),
+        ctl: Control,
+        exit: Option<String>,
+    ) -> Result<Self> {
+        let path = std::env::current_exe()?.with_file_name("kmscua-overlay");
+        let mut child = Command::new(path)
+            .arg("--ack")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("install kmscua-overlay beside cua and enable the GNOME extension")?;
+        let input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (tx, ack) = mpsc::sync_channel(1);
+        let closing = Arc::new(AtomicBool::new(false));
+        let done = closing.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                match line.as_str() {
+                    "ready" | "ok" => {
+                        if tx.try_send(line).is_err() {
+                            break;
+                        }
+                    }
+                    "pause" | "resume" | "stop" => {
+                        if let Err(e) = ctl.command(&format!(":{line}")) {
+                            eprintln!("Overlay control failed: {e}");
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if !ctl.stopped() && !done.load(Ordering::Acquire) {
+                eprintln!("Overlay closed. Stopping session.");
+                ctl.stop();
+            }
+        });
+        let mut this = Self {
+            child,
+            input,
+            ack,
+            mode,
+            closing,
+            exit,
+        };
+        this.send(json!({"type":"monitor","connector":connector,"width":size.0,"height":size.1,"controls_only":mode==OverlayMode::Controls}),"ready")?;
+        Ok(this)
+    }
+    fn send(&mut self, data: Value, expect: &str) -> Result<()> {
+        let bytes = serde_json::to_vec(&data)?;
+        ensure!(bytes.len() <= 16384, "overlay update too large");
+        self.input.write_all(&bytes)?;
+        self.input.write_all(b"\n")?;
+        self.input.flush()?;
+        ensure!(
+            self.ack
+                .recv_timeout(Duration::from_secs(3))
+                .context("overlay acknowledgement missing")?
+                == expect,
+            "overlay rejected update"
+        );
+        Ok(())
+    }
+    pub fn status(&mut self, paused: bool, armed: bool) -> Result<()> {
+        let text = if paused {
+            "Paused"
+        } else if armed {
+            "Sharing · Input allowed"
+        } else {
+            "Sharing · View only"
+        };
+        let text = match &self.exit {
+            Some(alias) => format!("{text} via {alias}"),
+            None => text.to_owned(),
+        };
+        self.send(json!({"type":"clear"}), "ok")?;
+        self.send(json!({"type":"status","paused":paused,"text":text}), "ok")
+    }
+    pub fn draw(&mut self, data: Value) -> Result<bool> {
+        ensure!(
+            matches!(
+                data["type"].as_str(),
+                Some("label" | "rect" | "ink" | "arrow" | "clear")
+            ),
+            "invalid overlay command"
+        );
+        if self.mode == OverlayMode::Controls {
+            return Ok(false);
+        }
+        self.send(data, "ok")?;
+        Ok(true)
+    }
+}
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

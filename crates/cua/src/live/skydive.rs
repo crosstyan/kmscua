@@ -1,22 +1,52 @@
-//! The direct transport gets only the selected, downscaled picture. Its
-//! stdout requests frames and can return a final plain-text label. No remote input.
+//! The helper gets downscaled video. Only this controller can authorize input.
+mod control;
+mod gesture;
+mod overlay;
+mod private;
 use anyhow::{ensure, Context, Result};
+use control::Control;
+use gesture::{Executor, Gesture};
 use image::{Rgba, RgbaImage};
-use kmscua_proto::Client;
+use kmscua_proto::{Client, Rect};
+use overlay::Overlay;
 use std::{
     io::{Read, Write},
+    path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, clap::ValueEnum)]
+enum OverlayMode {
+    Controls,
+    Ink,
+}
+
 #[derive(clap::Args, Debug)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["display","synthetic","private"])))]
 pub(crate) struct Options {
     /// Share the primary output by connector name. Requires a DMA-BUF grant.
-    #[arg(
-        long,
-        required_unless_present = "synthetic",
-        conflicts_with = "synthetic"
-    )]
+    #[arg(long)]
     display: Option<String>,
+    /// Use a private-desktop/start session directory. Never touches the physical seat.
+    #[arg(long, value_name = "DIR")]
+    private: Option<PathBuf>,
+    /// Accept follow-ups, :pause, :resume [instruction] and :stop on stdin.
+    #[arg(long)]
+    interactive: bool,
+    /// Permit real input on the selected desktop. Physical input also requires seat monitoring.
+    #[arg(long, requires_all=["connect","interactive"],conflicts_with="synthetic")]
+    execute: bool,
+    /// Limit gesture attempts for the whole session.
+    #[arg(long,default_value_t=40,value_parser=clap::value_parser!(u16).range(1..=500))]
+    max_actions: u16,
+    /// GNOME Shell controls or visible annotations. Ink is captured in outgoing video.
+    #[arg(long, conflicts_with_all = ["private","synthetic"])]
+    overlay: Option<OverlayMode>,
+    /// Run Pion on a pinned exit through relayed SSH.
+    #[arg(long, requires = "connect", value_name = "SSH_ALIAS")]
+    exit: Option<String>,
     /// Generate a moving shape without opening the desktop or daemon.
     #[arg(long)]
     synthetic: bool,
@@ -26,11 +56,11 @@ pub(crate) struct Options {
     /// Use the optional cua-pion WebRTC peer for video and events.
     #[arg(long)]
     pion: bool,
-    /// Declare macOS in the hosted computer protocol. Local input stays disabled.
+    /// Declare macOS in the hosted computer protocol.
     #[arg(long, requires = "connect")]
     macos_compat: bool,
     /// Tell Skydive this display uses GNOME on Linux, including the Super shortcut.
-    #[arg(long, requires_all = ["connect", "display"])]
+    #[arg(long, requires = "connect", conflicts_with_all = ["private","synthetic"])]
     gnome: bool,
     /// Show the last label as a native notification after capture ends.
     #[arg(long)]
@@ -38,10 +68,10 @@ pub(crate) struct Options {
     /// Maximum video frame rate.
     #[arg(long,default_value_t=12,value_parser=clap::value_parser!(u8).range(1..=30))]
     fps: u8,
-    /// End the preview after this many seconds of connected time.
-    #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u16).range(1..=300))]
-    seconds: u16,
-    /// Text instruction. No microphone or input injection.
+    /// Connected seconds, up to 300. Defaults to 30 or 300 with --interactive.
+    #[arg(long,value_parser=clap::value_parser!(u16).range(1..=300))]
+    seconds: Option<u16>,
+    /// Text instruction. No microphone.
     prompt: String,
 }
 
@@ -65,20 +95,42 @@ struct Display {
     session: String,
     revision: u64,
     region: kmscua_proto::Rect,
-    stream: Option<kmscua_stream::Stream>,
+    stream: Option<(Instant, kmscua_stream::Stream)>,
+    // next_frame returns credit before it returns to us. The daemon may
+    // already have queued the next frame when a gesture is submitted.
+    discard_pending: bool,
 }
 
 #[cfg(feature = "live-stream")]
 impl Display {
-    fn next(&mut self, client: &Client, fps: u8, size: (u32, u32)) -> Result<RgbaImage> {
+    fn next(&mut self, client: &Client, fps: u8, size: (u32, u32)) -> Result<(RgbaImage, Instant)> {
         ensure!(
             super::seat::active()? == self.session,
             "active session changed"
         );
         if self.stream.is_none() {
-            self.stream = Some(kmscua_stream::Stream::open(client.socket_path(), fps)?);
+            // The daemon timestamps captures relative to a clock started
+            // after the open request. This gives a lower bound on freshness.
+            let start = Instant::now();
+            self.stream = Some((
+                start,
+                kmscua_stream::Stream::open(client.socket_path(), fps)?,
+            ));
+            self.discard_pending = false;
         }
-        let (header, rgba) = self.stream.as_mut().unwrap().next_frame()?;
+        let (start, stream) = self.stream.as_mut().unwrap();
+        if std::mem::take(&mut self.discard_pending) {
+            // Only one frame can be outstanding before a click or correction.
+            stream.next_frame()?;
+        }
+        let (header, rgba) = stream.next_frame()?;
+        let earliest = start
+            .checked_add(Duration::from_micros(header.captured_us))
+            .context("invalid capture timestamp")?;
+        ensure!(
+            earliest <= Instant::now(),
+            "capture timestamp ahead of local clock"
+        );
         ensure!(
             header.layout_rev == self.revision
                 && header.region == self.region
@@ -91,12 +143,11 @@ impl Display {
             super::seat::active()? == self.session,
             "active session changed"
         );
-        Ok(scaled)
+        Ok((scaled, earliest))
     }
 }
 
 // Fit the negotiated H.264 Baseline level, including macroblock padding.
-#[cfg(any(feature = "live-stream", test))]
 fn video_size(w: u32, h: u32) -> Result<(u32, u32)> {
     ensure!(w > 0 && h > 0, "empty display");
     let mut side = w.max(h).min(1280);
@@ -114,11 +165,88 @@ fn video_size(w: u32, h: u32) -> Result<(u32, u32)> {
     }
 }
 
-struct Transport(Child);
+enum Source {
+    Synthetic(Panel),
+    Private(private::Desktop),
+    #[cfg(feature = "live-stream")]
+    Physical(Display),
+}
+
+impl Source {
+    fn region(&self) -> Rect {
+        match self {
+            Self::Synthetic(_) => Rect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+            },
+            Self::Private(d) => d.region,
+            #[cfg(feature = "live-stream")]
+            Self::Physical(d) => d.region,
+        }
+    }
+
+    fn next(
+        &mut self,
+        _client: &Client,
+        opts: &Options,
+        size: (u32, u32),
+    ) -> Result<(RgbaImage, Instant)> {
+        let now = Instant::now();
+        match self {
+            Self::Synthetic(p) => Ok((p.next(), now)),
+            Self::Private(d) => Ok((d.next(size, opts.execute)?, now)),
+            #[cfg(feature = "live-stream")]
+            Self::Physical(d) => d.next(_client, opts.fps, size),
+        }
+    }
+
+    fn clear(&mut self, executor: &mut Option<Executor<'_>>, _paused: bool) {
+        if let Some(e) = executor {
+            e.clear()
+        }
+        match self {
+            Self::Private(d) => d.clear(),
+            #[cfg(feature = "live-stream")]
+            Self::Physical(d) => {
+                d.discard_pending = true;
+                if _paused {
+                    d.stream = None;
+                }
+            }
+            Self::Synthetic(_) => {}
+        }
+    }
+}
+
+// Reserve the control strip even when the user opted into visible ink.
+fn avoids_bar(gesture: &Gesture, region: Rect) -> bool {
+    let below = |y: i32| {
+        i64::from(y) - i64::from(region.y) >= i64::from((region.height * 12).div_ceil(100))
+    };
+    match gesture {
+        Gesture::Move { y, .. } => below(*y),
+        Gesture::Click { at, .. } | Gesture::Scroll { at, .. } => at.is_none_or(|p| below(p.1)),
+        Gesture::Drag { from, to, .. } => from.is_none_or(|p| below(p.1)) && below(to.1),
+        _ => true,
+    }
+}
+
+fn mask_bar(image: &mut RgbaImage) {
+    let rows = (image.height() * 12).div_ceil(100);
+    let end = (rows * image.width() * 4) as usize;
+    for p in image.as_mut()[..end].chunks_exact_mut(4) {
+        p.copy_from_slice(&[0, 0, 0, 255]);
+    }
+}
+
+struct Transport(Arc<Mutex<Child>>);
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let mut child = self.0.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -128,34 +256,61 @@ pub(crate) fn run(client: &Client, opts: &Options) -> Result<()> {
         "expected 1–16384 bytes of text"
     );
     if opts.synthetic {
-        let mut panel = Panel(0);
-        return serve(opts, (640, 360), || Ok(panel.next()));
+        return serve(client, opts, Source::Synthetic(Panel(0)), None);
+    }
+    if let Some(dir) = &opts.private {
+        return serve(
+            client,
+            opts,
+            Source::Private(private::Desktop::open(dir)?),
+            None,
+        );
     }
     #[cfg(feature = "live-stream")]
     {
         let name = opts.display.as_deref().context("select a display")?;
-        let (session, revision, region) = super::frame::select_display(client, name, false)?;
-        let size = video_size(region.width, region.height)?;
-        let mut display = Display {
+        let (session, revision, region) = super::frame::select_display(client, name, opts.execute)?;
+        let executor = opts
+            .execute
+            .then(|| Executor::new(client, &session, revision, opts.gnome, region))
+            .transpose()?;
+        let display = Display {
             session,
             revision,
             region,
             stream: None,
+            discard_pending: false,
         };
-        serve(opts, size, || display.next(client, opts.fps, size))
+        serve(client, opts, Source::Physical(display), executor)
     }
     #[cfg(not(feature = "live-stream"))]
-    {
-        let _ = client;
-        anyhow::bail!("desktop video requires the cua/live-stream feature")
-    }
+    anyhow::bail!("physical desktop video requires the cua/live-stream feature")
+}
+
+fn message(reader: &mut impl Read, max: usize) -> Result<Vec<u8>> {
+    let mut len = [0; 4];
+    reader.read_exact(&mut len)?;
+    let size = u32::from_le_bytes(len) as usize;
+    ensure!(
+        (1..=max).contains(&size),
+        "invalid transport message length"
+    );
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn serve(
+    client: &Client,
     opts: &Options,
-    size: (u32, u32),
-    mut next: impl FnMut() -> Result<RgbaImage>,
+    mut source: Source,
+    mut executor: Option<Executor<'_>>,
 ) -> Result<()> {
+    let region = source.region();
+    let size = video_size(region.width, region.height)?;
+    let seconds = opts
+        .seconds
+        .unwrap_or(if opts.interactive { 300 } else { 30 });
     let path = std::env::current_exe()?.with_file_name("cua-skydive");
     let mut command = Command::new(&path);
     command
@@ -168,7 +323,8 @@ fn serve(
             "--fps",
             &opts.fps.to_string(),
             "--seconds",
-            &opts.seconds.to_string(),
+            &seconds.to_string(),
+            "--managed",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -178,7 +334,25 @@ fn serve(
     if opts.notify {
         command.arg("--return-label");
     }
-    if opts.pion {
+    if opts.interactive {
+        command.arg("--interactive");
+    }
+    if opts.private.is_some() {
+        command.arg("--private-desktop");
+    }
+    if opts.overlay == Some(OverlayMode::Ink) {
+        eprintln!("Ink and controls will be visible in the shared video.");
+        command.arg("--ink");
+    }
+    if let Some(alias) = &opts.exit {
+        command.arg("--exit").arg(alias);
+        for name in ["KMSCUA_SKYDIVE_SSH_PROXY", "KMSCUA_SKYDIVE_EXIT_IP"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+    }
+    if opts.pion || opts.exit.is_some() {
         command.arg("--pion-preview");
     }
     if opts.macos_compat {
@@ -197,36 +371,170 @@ fn serve(
             }
         }
     }
-    let mut transport = Transport(command.spawn().with_context(|| {
-        format!(
-            "start {} (build skydive/ and install beside cua)",
-            path.display()
-        )
-    })?);
-    let mut input = transport.0.stdin.take().context("missing transport pipe")?;
-    let mut output = transport.0.stdout.take().context("missing credit pipe")?;
-    input.write_all(&(opts.prompt.len() as u32).to_le_bytes())?;
-    input.write_all(opts.prompt.as_bytes())?;
-    let mut credit = [0];
-    let mut label = None;
-    while output.read(&mut credit)? != 0 {
-        if credit == *b"L" && opts.notify {
-            let mut len = [0; 4];
-            output.read_exact(&mut len)?;
-            let size = u32::from_le_bytes(len) as usize;
-            ensure!((1..=4096).contains(&size), "invalid label length");
-            let mut text = vec![0; size];
-            output.read_exact(&mut text)?;
-            label = Some(String::from_utf8(text)?);
-            break;
-        }
-        ensure!(credit == *b"F", "unknown transport request");
-        let image = next()?;
-        ensure!(image.dimensions() == size, "video dimensions changed");
-        input.write_all(image.as_raw())?;
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("start {} (install beside cua)", path.display()))?;
+    let mut input = child.stdin.take().context("missing transport pipe")?;
+    let mut output = child.stdout.take().context("missing credit pipe")?;
+    let transport = Transport(Arc::new(Mutex::new(child)));
+    let ctl = Control::new(
+        Arc::downgrade(&transport.0),
+        executor.as_ref().map(|_| client.clone()),
+        opts.execute,
+    )?;
+    let mut overlay = opts
+        .overlay
+        .map(|mode| {
+            Overlay::start(
+                mode,
+                opts.display
+                    .as_deref()
+                    .context("overlay requires a physical display")?,
+                size,
+                ctl.clone(),
+                opts.exit.clone(),
+            )
+        })
+        .transpose()?;
+    if opts.interactive {
+        ctl.interactive();
     }
+    let mut exchange = || -> Result<Option<String>> {
+        input.write_all(&(opts.prompt.len() as u32).to_le_bytes())?;
+        input.write_all(opts.prompt.as_bytes())?;
+        let mut credit = [0];
+        let mut remaining = opts.max_actions;
+        let mut generation = 0;
+        let mut instructed = false;
+        let mut frame: Option<Instant> = None;
+        while output.read(&mut credit)? != 0 {
+            let (epoch, paused) = ctl.snapshot();
+            if generation != epoch {
+                generation = epoch;
+                instructed = epoch == 1;
+                frame = None;
+                source.clear(&mut executor, paused);
+                if let Some(ui) = &mut overlay {
+                    ui.status(paused, opts.execute && instructed && remaining > 0)?;
+                }
+            }
+            match credit[0] {
+                b'L' if opts.notify => {
+                    return Ok(Some(String::from_utf8(message(&mut output, 4096)?)?))
+                }
+                b'F' => {
+                    if paused {
+                        input.write_all(b"P")?;
+                        continue;
+                    }
+                    if remaining > 0 {
+                        if let Some(e) = &mut executor {
+                            e.observe();
+                        }
+                    }
+                    let (mut image, captured) = source.next(client, opts, size)?;
+                    ensure!(image.dimensions() == size, "video dimensions changed");
+                    if opts.overlay == Some(OverlayMode::Controls) {
+                        mask_bar(&mut image);
+                    }
+                    let Some(text) = ctl.take_prompt(epoch) else {
+                        input.write_all(b"P")?;
+                        continue;
+                    };
+                    if text.is_some() {
+                        instructed = true;
+                        if let Some(ui) = &mut overlay {
+                            ui.status(false, opts.execute && remaining > 0)?;
+                        }
+                        if ctl.cancelled(epoch) {
+                            input.write_all(b"P")?;
+                            continue;
+                        }
+                    }
+                    input.write_all(if text.is_some() { b"T" } else { b"V" })?;
+                    input.write_all(&epoch.to_le_bytes())?;
+                    if let Some(text) = text {
+                        input.write_all(&(text.len() as u32).to_le_bytes())?;
+                        input.write_all(text.as_bytes())?;
+                    }
+                    input.write_all(image.as_raw())?;
+                    frame = Some(captured);
+                }
+                b'A' | b'D' => {
+                    let mut serial = [0; 8];
+                    output.read_exact(&mut serial)?;
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&message(&mut output, 65536)?)?;
+                    let current = u64::from_le_bytes(serial) == epoch && !ctl.cancelled(epoch);
+                    let ok = if !current {
+                        false
+                    } else if credit[0] == b'D' {
+                        match &mut overlay {
+                            Some(ui) => ui.draw(value)?,
+                            None => false,
+                        }
+                    } else if opts.execute
+                        && instructed
+                        && remaining > 0
+                        && frame
+                            .take()
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                    {
+                        remaining -= 1;
+                        let result = Gesture::parse(&value, size, region).and_then(|gesture| {
+                            ensure!(
+                                opts.overlay.is_none() || avoids_bar(&gesture, region),
+                                "reserved overlay area"
+                            );
+                            ensure!(!ctl.cancelled(epoch), "cancelled");
+                            if let Source::Private(d) = &mut source {
+                                d.execute(&gesture)
+                            } else {
+                                gesture.execute(
+                                    executor.as_mut().context("no physical executor")?,
+                                    &|| ctl.cancelled(epoch),
+                                )
+                            }
+                        });
+                        #[cfg(feature = "live-stream")]
+                        if let Source::Physical(d) = &mut source {
+                            d.discard_pending = true;
+                        }
+                        if result.is_err() {
+                            source.clear(&mut executor, paused);
+                        }
+                        eprintln!(
+                            "Gesture {}. {remaining} attempts left.",
+                            if result.is_ok() {
+                                "dispatched"
+                            } else {
+                                "refused"
+                            }
+                        );
+                        if remaining == 0 {
+                            if let Some(ui) = &mut overlay {
+                                ui.status(false, false)?;
+                            }
+                        }
+                        result.is_ok()
+                    } else {
+                        false
+                    };
+                    input.write_all(&[u8::from(ok)])?;
+                }
+                _ => anyhow::bail!("unknown transport request"),
+            }
+        }
+        Ok(None)
+    };
+    let label = exchange();
     drop(input);
-    ensure!(transport.0.wait()?.success(), "Skydive preview failed");
+    if ctl.stopped() {
+        return Ok(());
+    }
+    let label = label?;
+    let status = transport.0.lock().unwrap().wait()?;
+    ensure!(status.success() || ctl.stopped(), "Skydive session failed");
     if let Some(text) = label {
         let safe = notification_body(&text);
         if !safe.is_empty() {
@@ -254,7 +562,7 @@ fn notification_body(text: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn requires_one_source_and_never_accepts_execution() {
+    fn requires_one_source_and_explicit_input_authority() {
         use clap::Parser;
         let parse = |flags: &[&str]| {
             crate::Args::try_parse_from(
@@ -265,7 +573,20 @@ mod tests {
         };
         assert!(parse(&[]).is_err());
         assert!(parse(&["--synthetic", "--display", "DP-1"]).is_err());
-        assert!(parse(&["--synthetic", "--execute"]).is_err());
+        assert!(parse(&["--synthetic", "--execute", "--connect", "--interactive"]).is_err());
+        assert!(parse(&["--private", "demo", "--display", "DP-1"]).is_err());
+        assert!(parse(&["--private", "demo", "--overlay", "ink"]).is_err());
+        assert!(parse(&[
+            "--private",
+            "demo",
+            "--execute",
+            "--connect",
+            "--interactive"
+        ])
+        .is_ok());
+        assert!(parse(&["--display", "DP-1", "--execute", "--connect"]).is_err());
+        assert!(parse(&["--display", "DP-1", "--execute", "--interactive"]).is_err());
+        assert!(parse(&["--display", "DP-1", "--exit", "ft"]).is_err());
         assert!(parse(&["--display", "DP-1", "--fps", "31"]).is_err());
         let crate::Cmd::Skydive(opts) = parse(&["--synthetic"]).unwrap().cmd else {
             unreachable!();
@@ -273,6 +594,22 @@ mod tests {
         assert!(!opts.connect && !opts.macos_compat && !opts.pion);
         assert!(parse(&["--synthetic", "--macos-compat"]).is_err());
         assert!(parse(&["--synthetic", "--pion", "--macos-compat", "--connect"]).is_ok());
+    }
+
+    #[test]
+    fn masks_bar_and_reserves_its_input_area() {
+        let mut img = RgbaImage::from_pixel(320, 360, Rgba([255; 4]));
+        mask_bar(&mut img);
+        assert_eq!(img.get_pixel(319, 43).0, [0, 0, 0, 255]);
+        assert_eq!(img.get_pixel(319, 44).0, [255; 4]);
+        let region = Rect {
+            x: 10,
+            y: -120,
+            width: 320,
+            height: 360,
+        };
+        assert!(!avoids_bar(&Gesture::Move { x: 15, y: -77 }, region));
+        assert!(avoids_bar(&Gesture::Move { x: 15, y: -76 }, region));
     }
 
     #[test]

@@ -31,7 +31,7 @@ struct Args {
 enum Cmd {
     /// Ask a vision planner about one monitor or image. Guide only unless --execute.
     Live(live::Options),
-    /// Preview a direct Skydive WebRTC session. Loopback unless --connect.
+    /// Start a Skydive WebRTC session. Loopback unless --connect.
     Skydive(live::skydive::Options),
     /// Check the daemon, the session, and helper tools.
     Doctor,
