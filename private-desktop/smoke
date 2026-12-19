@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Offline integration test. Only sends input to a freshly launched private desktop."""
+
+import json
+import os
+import struct
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def test(directory):
+    def control(*args, data=None, fail=False):
+        r = subprocess.run(
+            [HERE / "control", directory, *args],
+            check=False,
+            input=data,
+            capture_output=True,
+            timeout=10,
+        )
+        if fail:
+            assert r.returncode != 0, args
+            return r.stderr
+        r.check_returncode()
+        return r.stdout
+
+    def title(want):
+        until = time.monotonic() + 4
+        while True:
+            row = json.loads(control("focus"))
+            if row.get("title") == want:
+                return row
+            if time.monotonic() > until:
+                raise AssertionError(f"expected {want!r}, received {row}")
+            time.sleep(0.02)
+
+    # A broken display in the caller cannot change session selection.
+    env = dict(
+        os.environ,
+        WAYLAND_DISPLAY="/invalid/display",
+        DISPLAY=":999",
+        WAYLAND_SOCKET="123",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus",
+    )
+    p = subprocess.Popen([HERE / "start", directory, "--size", "960x720", "--", HERE / "demo"], env=env)
+    try:
+        until = time.monotonic() + 5
+        while True:
+            try:
+                info = json.loads(control("info"))
+                break
+            except subprocess.CalledProcessError:
+                if p.poll() is not None or time.monotonic() > until:
+                    raise
+                time.sleep(0.025)
+        assert info == {"width": 960, "height": 720, "backend": "sway"}
+        focus = title("Private notes")
+        pid = focus["pid"]
+        guest = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        env = dict(s.split(b"=", 1) for s in guest if b"=" in s)
+        runtime = Path(os.fsdecode(env[b"XDG_RUNTIME_DIR"]))
+        assert runtime.parent == Path("/tmp") and runtime.name.startswith("cua-")
+        assert Path(os.fsdecode(env[b"WAYLAND_DISPLAY"])).parent == runtime
+        assert env[b"DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={runtime}/bus".encode()
+        assert b"DISPLAY" not in env and b"WAYLAND_SOCKET" not in env
+
+        before = control("frame")
+        assert before[:8] == b"\x89PNG\r\n\x1a\n"
+        assert struct.unpack(">II", before[16:24]) == (960, 720)
+        guard = ["guard", str(focus["id"])]
+        assert b"focus changed" in control("guard", "0", "type", "wrong", fail=True)
+        control(*guard, "type", "hello")
+        control(*guard, "key", "enter")
+        title("Saved: hello")
+        control(*guard, "key", "ctrl+a")
+        control(*guard, "type-stdin", data="Wayland ✓好".encode())
+        control(*guard, "key", "Return")
+        title("Saved: Wayland ✓好")
+        assert control("frame") != before
+        control(*guard, "move", "0", "0")
+        control(*guard, "click", "40", "120", "right")
+        title("Clicked 3 at 40,120")
+        control(*guard, "scroll", "60", "160", "0", "-2")
+        title("Scrolled 0,-2")
+        control(*guard, "drag", "100", "100", "200", "220")
+        title("Clicked 1 at 100,100")
+        control(*guard, "click", "960", "2", fail=True)
+        control(*guard, "drag", "1", "2", "-1", "5", fail=True)
+        control("unknown", fail=True)
+    finally:
+        p.terminate()
+        p.wait(timeout=6)
+    assert not (directory / "control.sock").exists()
+    assert not runtime.exists()
+    assert not Path(f"/proc/{pid}").exists()
+    control("info", fail=True)
+    print("Passed: private sockets, focus guard, PNG, typing, pointer, bounds and teardown")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        test(Path(directory))

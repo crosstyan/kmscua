@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Offline GTK fixture. The title reports observable input for smoke tests."""
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+
+window = Gtk.Window(title="Private notes")
+layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+layout.set_valign(Gtk.Align.CENTER)
+layout.set_halign(Gtk.Align.CENTER)
+window.set_child(layout)
+heading = Gtk.Label()
+heading.set_markup("<span size='xx-large'>Private notes</span>")
+layout.append(heading)
+layout.append(Gtk.Label(label="Type a short note and press Save. This demo keeps it in memory."))
+entry = Gtk.Entry(placeholder_text="Your note")
+layout.append(entry)
+save = Gtk.Button(label="Save")
+save.add_css_class("suggested-action")
+layout.append(save)
+note = Gtk.Label(label="No saved note")
+layout.append(note)
+
+
+def save_note(*_):
+    text = entry.get_text()
+    note.set_text(f"Saved: {text}")
+    window.set_title(f"Saved: {text}")
+
+
+def clicked(gesture, count, x, y):
+    window.set_title(f"Clicked {gesture.get_current_button()} at {int(x)},{int(y)}")
+
+
+def scrolled(controller, dx, dy):
+    window.set_title(f"Scrolled {int(dx)},{int(dy)}")
+    return True
+
+
+click = Gtk.GestureClick(button=0)
+click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+click.connect("pressed", clicked)
+window.add_controller(click)
+scroll = Gtk.EventControllerScroll.new(
+    Gtk.EventControllerScrollFlags.BOTH_AXES | Gtk.EventControllerScrollFlags.DISCRETE
+)
+scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+scroll.connect("scroll", scrolled)
+window.add_controller(scroll)
+save.connect("clicked", save_note)
+entry.connect("activate", save_note)
+loop = GLib.MainLoop()
+window.connect("close-request", lambda *_: loop.quit())
+window.present()
+entry.grab_focus()
+loop.run()

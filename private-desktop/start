@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Own one private Wayland compositor, bus, application and control socket."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from pointer import Pointer
+
+# No desktop service activation. In particular, starting the guest app must
+# never activate a singleton in the user's existing session.
+BUS = """<busconfig>
+<listen>{address}</listen><type>session</type><auth>EXTERNAL</auth>
+<policy context="default">
+<allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>
+</policy>
+</busconfig>"""
+
+
+def stop(child):
+    # A child can launch helpers that still live after its own exit. Signal
+    # the dedicated child process group, never the caller's group.
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+def focused(node):
+    if node.get("focused") and "pid" in node:
+        return {
+            "id": node["id"],
+            "pid": node["pid"],
+            "app_id": node.get("app_id"),
+            "title": node["name"],
+        }
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        if match := focused(child):
+            return match
+
+
+def chord(value):
+    key = value.split("+")
+    args = []
+    for mod in key[:-1]:
+        mod = {"control": "ctrl", "super": "logo", "meta": "logo"}.get(mod.lower(), mod.lower())
+        if mod not in ("shift", "ctrl", "logo", "alt", "altgr"):
+            raise ValueError("invalid modifier")
+        args.extend(("-M", mod))
+    alias = {
+        k.lower(): k
+        for k in (
+            "Return",
+            "BackSpace",
+            "Tab",
+            "Escape",
+            "Delete",
+            "Home",
+            "End",
+            "Insert",
+            "Left",
+            "Right",
+            "Up",
+            "Down",
+            "Page_Up",
+            "Page_Down",
+            "space",
+            "Menu",
+        )
+    }
+    alias.update(enter="Return", esc="Escape", pageup="Page_Up", pagedown="Page_Down", super="Super_L")
+    alias.update(
+        {
+            "-": "minus",
+            "=": "equal",
+            "[": "bracketleft",
+            "]": "bracketright",
+            ";": "semicolon",
+            "'": "apostrophe",
+            ",": "comma",
+            ".": "period",
+            "/": "slash",
+            "`": "grave",
+            "\\": "backslash",
+        }
+    )
+    name = alias.get(key[-1].lower(), key[-1])
+    if not re.fullmatch("[A-Za-z0-9_]+", name):
+        raise ValueError("expected an XKB key name")
+    if re.fullmatch("[fF][0-9]+", name):
+        name = name.upper()
+    return [*args, "-k", name]
+
+
+def serve(server, env, sway, bus, app, width, height):
+    def run(*cmd, data=None):
+        return subprocess.run(
+            cmd, input=data, capture_output=True, env=env, timeout=5, check=True
+        ).stdout
+
+    def query(kind):
+        return json.loads(run("swaymsg", "-s", env["SWAYSOCK"], "-r", "-t", kind))
+
+    def geometry():
+        outputs = query("get_outputs")
+        rect = {"x": 0, "y": 0, "width": width, "height": height}
+        if (
+            len(outputs) != 1
+            or outputs[0]["name"] != "HEADLESS-1"
+            or outputs[0]["rect"] != rect
+            or outputs[0]["scale"] != 1
+            or outputs[0]["transform"] != "normal"
+        ):
+            raise RuntimeError("unexpected private output geometry")
+
+    geometry()
+    pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
+
+    def request(args):
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("expected command arguments")
+        geometry()
+        if args[:1] == ["guard"]:
+            if len(args) < 3 or args[2] not in {"click", "move", "drag", "scroll", "key", "type"}:
+                raise ValueError("guard requires a window id and an input command")
+            current = focused(query("get_tree"))
+            if not current or str(current["id"]) != args[1]:
+                raise ValueError("focus changed; input refused")
+            args = args[2:]
+        match args:
+            case ["info"]:
+                return (
+                    json.dumps({"backend": "sway", "width": width, "height": height}).encode() + b"\n"
+                )
+            case ["focus"]:
+                return json.dumps(focused(query("get_tree")) or {}).encode() + b"\n"
+            case ["frame"]:
+                return run("grim", "-l", "1", "-o", "HEADLESS-1", "-")
+            case ["click", x, y, *rest] if len(rest) <= 2:
+                pointer.click(int(x), int(y), *rest)
+            case ["move", x, y]:
+                pointer.move(int(x), int(y))
+            case ["drag", x, y, a, b, *rest] if len(rest) <= 1:
+                pointer.drag(int(x), int(y), int(a), int(b), *rest)
+            case ["scroll", x, y, dx, dy]:
+                pointer.scroll(int(x), int(y), int(dx), int(dy))
+            case ["key", key]:
+                run("wtype", "-s", "40", *chord(key))
+            case ["type", text] if len(text) <= 65536 and "\0" not in text:
+                run("wtype", "-s", "40", "-", data=text.encode())
+            case _:
+                raise ValueError("invalid private desktop command or arguments")
+        return b"OK\n"
+
+    server.listen(8)
+    server.settimeout(0.1)
+    while app.poll() is None:
+        if sway.poll() is not None or bus.poll() is not None:
+            raise RuntimeError("private compositor or session bus exited")
+        try:
+            client, _ = server.accept()
+        except TimeoutError:
+            continue
+        with client:
+            client.settimeout(3)
+            try:
+                with client.makefile("rb") as stream:
+                    body = stream.read(512 * 1024)
+                result = b"+" + request(json.loads(body))
+            except (ValueError, subprocess.SubprocessError, OSError, RuntimeError) as error:
+                result = b"-" + str(error).encode()
+            try:
+                client.sendall(result)
+            except OSError:
+                pass
+    return app.returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        usage="start SESSION-DIR [--size WIDTHxHEIGHT] -- PROGRAM [ARG...]"
+    )
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--size", default="1280x720")
+    if "--" not in sys.argv or sys.argv.index("--") == len(sys.argv) - 1:
+        parser.error("a program is required after --")
+    split = sys.argv.index("--")
+    args = parser.parse_args(sys.argv[1:split])
+    width, height = map(int, args.size.lower().split("x"))
+    if not (160 <= width <= 4096 and 120 <= height <= 4096):
+        parser.error("size outside 160x120..4096x4096")
+    os.umask(0o077)
+    directory = args.directory.absolute()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mode = directory.lstat()
+    if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o077:
+        parser.error("session directory must be owned by you with mode 0700")
+    sock = directory / "control.sock"
+
+    with ExitStack() as resources:
+        server = resources.enter_context(socket.socket(socket.AF_UNIX))
+        server.bind(str(sock))
+        resources.callback(sock.unlink, missing_ok=True)
+        # Short paths independent of the working directory and of the host's
+        # WAYLAND_DISPLAY, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, etc.
+        runtime = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cua-", dir="/tmp")))
+        env = {k: os.environ[k] for k in ("PATH", "USER", "LANG", "LC_ALL", "TZ") if k in os.environ}
+        env.update(
+            HOME=str(runtime),
+            XDG_RUNTIME_DIR=str(runtime),
+            XDG_SESSION_TYPE="wayland",
+            XDG_CURRENT_DESKTOP="sway",
+            DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus",
+            GDK_BACKEND="wayland",
+            QT_QPA_PLATFORM="wayland",
+            MOZ_ENABLE_WAYLAND="1",
+            GSK_RENDERER="cairo",
+            GTK_A11Y="none",
+            WLR_BACKENDS="headless",
+            WLR_RENDERER="pixman",
+            WLR_HEADLESS_OUTPUTS="1",
+            WLR_LIBINPUT_NO_DEVICES="1",
+        )
+        local = Path(__file__).resolve().parent / ".deps/usr"
+        if local.is_dir():
+            env.update(PATH=f"{local}/bin:{env['PATH']}", LD_LIBRARY_PATH=str(local / "lib"))
+        for tool in ("sway", "swaymsg", "grim", "wtype", "dbus-daemon"):
+            if not shutil.which(tool, path=env["PATH"]):
+                parser.error(f"missing {tool} in PATH")
+
+        def launch(*cmd):
+            child = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+            resources.callback(stop, child)
+            return child
+
+        config = runtime / "sway.conf"
+        config.write_text(
+            f"xwayland disable\nswaybg_command -\ndefault_border none\n"
+            f"output HEADLESS-1 mode {width}x{height} pos 0 0 scale 1\n"
+        )
+        sway = launch("sway", "-c", str(config))
+        ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+        bus_config = runtime / "bus.conf"
+        bus_config.write_text(BUS.format(address=env["DBUS_SESSION_BUS_ADDRESS"]))
+        bus = launch("dbus-daemon", "--nofork", f"--config-file={bus_config}")
+        for _ in range(250):
+            if sway.poll() is not None or bus.poll() is not None:
+                raise RuntimeError("private compositor or session bus failed at startup")
+            displays = [p for p in runtime.glob("wayland-*") if p.is_socket()]
+            if len(displays) == 1 and ipc.is_socket() and (runtime / "bus").is_socket():
+                break
+            time.sleep(0.02)
+        else:
+            raise RuntimeError("private compositor startup timeout")
+        env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
+        app = launch(*sys.argv[split + 1 :])
+        return serve(server, env, sway, bus, app, width, height)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"private desktop: {error}")

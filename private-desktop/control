@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Send a single request to a private-desktop/start process. No display discovery."""
+
+import json
+import socket
+import sys
+from pathlib import Path
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit("usage: control SESSION-DIR VERB [ARGS...]")
+    args = sys.argv[2:]
+    if args == ["type-stdin"] or (args[0] == "guard" and len(args) == 3 and args[-1] == "type-stdin"):
+        args[-1:] = ["type", sys.stdin.read(65537)]
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(10)
+        client.connect(str(Path(sys.argv[1]) / "control.sock"))
+        client.sendall(json.dumps(args, ensure_ascii=False).encode())
+        client.shutdown(socket.SHUT_WR)
+        with client.makefile("rb") as reply:
+            if reply.read(1) != b"+":
+                sys.exit(reply.read().decode(errors="replace") or "private desktop disconnected")
+            sys.stdout.buffer.write(reply.read())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except OSError as error:
+        sys.exit(f"private desktop unavailable: {error}")
