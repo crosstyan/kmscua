@@ -48,6 +48,7 @@ type PlanRequest struct {
 	TaskID        string           `json:"task_id"`
 	Prompt        string           `json:"prompt"`
 	StepSeq       int              `json:"step"`
+	Focus         string           `json:"focus,omitempty"`
 	History       []StepTranscript `json:"history,omitempty"`
 	JPEG          []byte           `json:"jpeg"`
 	Clip          *Clip            `json:"clip,omitempty"`
@@ -185,6 +186,9 @@ func buildUserPromptText(req PlanRequest) string {
 	fmt.Fprintf(&b, "Task ID: %s\nGoal: %s\n", req.TaskID, strings.TrimSpace(req.Prompt))
 	fmt.Fprintf(&b, "Step: %d\n", req.StepSeq)
 	fmt.Fprintf(&b, "Screenshot: %d x %d pixels\n", req.Width, req.Height)
+	if focus := sanitizePlannerText(req.Focus); focus != "" {
+		fmt.Fprintf(&b, "Focused: %s\n", focus)
+	}
 	if len(req.History) > 0 {
 		b.WriteString("Recent Steps:\n")
 		start := 0

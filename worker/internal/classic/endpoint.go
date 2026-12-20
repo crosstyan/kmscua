@@ -17,11 +17,12 @@ import (
 // ValidateDecisionEndpoint enforces HTTPS on all remote decision endpoints, permitting plain HTTP
 // ONLY for explicit loopback addresses (127.0.0.1 / ::1 / localhost) in local tests (Pi P2-3).
 func ValidateDecisionEndpoint(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	s := strings.TrimSpace(raw)
+	u, err := url.Parse(s)
 	if err != nil || u.Hostname() == "" {
 		return errors.New("decision: invalid endpoint URL")
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
 		return errors.New("decision: endpoint URL must not embed credentials, queries or fragments")
 	}
 	switch strings.ToLower(u.Scheme) {
