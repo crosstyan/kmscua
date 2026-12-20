@@ -1,9 +1,11 @@
 # Skydive Field Notes (2026-12-19 – 2026-12-20)
 
 Historical test logs and empirical measurements collected while bringing up the
-optional `cua skydive` WebRTC transport, Pion peer, SSH exit, and Cage L3
-namespace path. For the current architecture and protocol reference, see
-[docs/live-session.md](live-session.md) and [docs/skydive-linux.md](skydive-linux.md).
+optional `cua skydive` WebRTC transport, an earlier Go Pion peer and SSH exit
+(both since removed from the codebase after native Rust WebRTC succeeded
+directly over Cage L3 `tun0`), and the Cage L3 namespace path. For the current
+architecture and protocol reference, see [docs/live-session.md](live-session.md)
+and [docs/skydive-linux.md](skydive-linux.md).
 
 ## Initial loopback & mixed-proxy checks (2026-12-19)
 
@@ -57,12 +59,12 @@ starting with DTLS application data; the relay dropped zero unmatched replies.
 | Rust via OpenVPN over that listener | 28 / 16 | 2 / 4 | Channel open timed out |
 | Pion via the same OpenVPN tunnel | 45 / 17 | 9 / 6 | DTLS never connected, ICE later disconnected |
 
-The [Pion transport](../skydive/src/pion.rs) starts an adjacent Go binary with
-a cleared environment and private pipes. It uses a single loopback UDP socket,
-no external ICE servers, an empty Opus track, and a negotiated data channel on
-ID 0. The cross-language loopback check passed. The hosted failure also
-occurred with this independent WebRTC stack, so the result did not isolate a
-bug in the Rust implementation.
+The earlier Pion transport (removed from current code) started an adjacent Go
+binary with a cleared environment and private pipes. It used a single loopback
+UDP socket, no external ICE servers, an empty Opus track, and a negotiated data
+channel on ID 0. The cross-language loopback check passed. The hosted failure
+also occurred with this independent WebRTC stack, so the result did not isolate
+a bug in the Rust implementation.
 
 [Freefall's protocol notes](https://github.com/colonelpanic8/freefall/blob/9480a079783b88e1848c282bd1639d90db494374/docs/protocol.md#media-and-command-channel)
 describe a race on stream 0 in `webrtc-rs 0.17.4` when a server message reaches
@@ -93,11 +95,11 @@ remote `--exit` SSH relay, zero inner Mihomo, and zero `tun2socks`:
 | `irv` (`egress`) | 1420 | Legacy Go Pion (`--pion`) | `EXIT=0`, `session.created` | 4.73 s | 25 / 25 | 0 |
 
 Native single-binary Rust `cua-skydive` (`webrtc 0.21` / `rtc 0.21`, without
-`--pion`) passed **4/4** (`data channel open → Skydive connected → Session
+Pion) passed **4/4** (`data channel open → Skydive connected → Session
 confirmed`, setup-only, no media or prompt, zero stream-0 stalls, zero
-unmatched datagrams) directly over `tun0`. Both `--exit` (remote SSH exit
-peer) and `--pion` (`cua-pion` Go helper) are now deprecated legacy fallbacks
-when running over `cage-l3d` v2 `tun0`.
+unmatched datagrams) directly over `tun0`. Following this verification, both
+the Go Pion peer and the remote SSH exit helpers were removed from the
+codebase.
 
 ## Isolating the platform rejection (2026-12-19)
 

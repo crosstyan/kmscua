@@ -460,7 +460,6 @@ pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -
                 display,
                 (source.full.width, source.full.height),
                 ctl.clone().expect("control initialized for overlay"),
-                None,
             )?;
             ui.status(false, opts.execute)?;
             Ok::<_, anyhow::Error>(ui)

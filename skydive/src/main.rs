@@ -3,10 +3,8 @@
 mod controller;
 mod diagnostics;
 mod events;
-mod exit;
 mod loopback;
 mod netns;
-mod pion;
 mod relay;
 mod signaling;
 mod video;
@@ -27,22 +25,8 @@ struct Config {
     /// Use ChatGPT sign-in and the hosted service. Default is local loopback.
     #[arg(long)]
     connect: bool,
-    /// Use the optional Pion setup probe. Hosted checks require --check-connection.
-    #[arg(long)]
-    pion: bool,
-    /// Stream video and events with the Pion peer over private pipes.
-    #[arg(long, conflicts_with_all = ["pion", "check_proxy", "check_connection"])]
-    pion_preview: bool,
-    /// Use a pinned remote Pion peer via relayed SSH. Never falls back to local UDP.
-    #[arg(long, value_name = "SSH_ALIAS")]
-    exit: Option<String>,
     /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
-    #[arg(
-        long,
-        value_name = "IFACE",
-        env = "KMSCUA_SKYDIVE_TUN",
-        conflicts_with = "exit"
-    )]
+    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN")]
     netns_tun: Option<String>,
     /// Test proxied or TUN STUN and offer privacy without accessing sign-in or Skydive.
     #[arg(long, conflicts_with = "connect")]
@@ -231,29 +215,7 @@ async fn session(
         eprintln!("Session confirmed. Closing without sending a prompt or video.");
         return Ok(());
     }
-    stream(config, video, prompt, rx, Sender::Rust(peer)).await
-}
-
-enum Sender<'a> {
-    Rust(&'a TransceiverPeer),
-    Pion(&'a mut tokio::process::ChildStdin),
-}
-
-impl Sender<'_> {
-    async fn event(&mut self, event: &ClientEvent) -> Result<()> {
-        match self {
-            Self::Rust(peer) => peer.send_event(event).await?,
-            Self::Pion(pipe) => pion::write_frame(pipe, b'T', &event.to_wire_bytes()?).await?,
-        }
-        Ok(())
-    }
-    async fn frame(&mut self, data: Vec<u8>, period: Duration) -> Result<()> {
-        match self {
-            Self::Rust(peer) => peer.write_h264_frame(data.into(), period).await?,
-            Self::Pion(pipe) => pion::write_frame(pipe, b'V', &data).await?,
-        }
-        Ok(())
-    }
+    stream(config, video, prompt, rx, peer).await
 }
 
 async fn stream(
@@ -261,7 +223,7 @@ async fn stream(
     mut video: video::Video,
     prompt: String,
     mut rx: Receiver<ServerEvent>,
-    mut sender: Sender<'_>,
+    peer: &TransceiverPeer,
 ) -> Result<()> {
     let period = Duration::from_secs_f64(1. / f64::from(config.fps));
     let mut ticker = interval(period);
@@ -273,16 +235,9 @@ async fn stream(
     let mut output = tokio::io::stdout();
     let deadline = tokio::time::sleep(Duration::from_secs(config.seconds.into()));
     tokio::pin!(deadline);
-    let watcher = match &sender {
-        Sender::Rust(peer) => Some(peer.closed_watcher()),
-        Sender::Pion(_) => None,
-    };
+    let mut closed = peer.closed_watcher();
     let disconnected = async move {
-        if let Some(mut closed) = watcher {
-            let _ = closed.wait_for(|v| *v).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
+        let _ = closed.wait_for(|v| *v).await;
     };
     tokio::pin!(disconnected);
     while !state.finished {
@@ -319,7 +274,7 @@ async fn stream(
                     state.task_finished = false;
                     eprintln!("Task ended. Send a new instruction to continue.");
                 }
-                if let Some(reply) = reply { sender.event(&reply).await?; }
+                if let Some(reply) = reply { peer.send_event(&reply).await?; }
             }
             _ = &mut disconnected => bail!("Skydive transport closed"),
             _ = ticker.tick() => {
@@ -339,29 +294,27 @@ async fn stream(
                 }).await.context("frame producer stalled")??;
                 let controller::Tick::Frame(text) = tick else { continue };
                 let bytes = video.encode()?;
-                sender.frame(bytes, period).await?;
+                peer.write_h264_frame(bytes.into(), period).await?;
                 frames += 1;
                 let first = frames == 1 && (!config.managed || controller.initial());
                 if let Some(text) = text.as_deref().or(first.then_some(prompt.as_str())) {
                     let event = ClientEvent::text_prompt(text);
                     controller.submitting(&event);
-                    sender.event(&event).await?;
+                    peer.send_event(&event).await?;
                 }
             }
         }
     }
     ensure!(frames > 0, "session ended before video delivery");
     if !config.connect {
-        if let Sender::Rust(peer) = sender {
-            ensure!(
-                peer.audio_send_diagnostics().successful_writes == 0
-                    && peer
-                        .audio_transport_stats()
-                        .await
-                        .is_none_or(|stats| stats.packets_sent == 0),
-                "unexpected outgoing audio"
-            );
-        }
+        ensure!(
+            peer.audio_send_diagnostics().successful_writes == 0
+                && peer
+                    .audio_transport_stats()
+                    .await
+                    .is_none_or(|stats| stats.packets_sent == 0),
+            "unexpected outgoing audio"
+        );
         ensure!(
             config.interactive || state.ready > 0,
             "loopback did not exercise video and command handling"
@@ -404,21 +357,6 @@ fn peer_config() -> PeerConfig {
 }
 
 async fn run(config: Config) -> Result<()> {
-    ensure!(
-        config.exit.is_none()
-            || ((config.pion || config.pion_preview) && (config.check_proxy || config.connect)),
-        "--exit requires Pion and either --connect or --check-proxy"
-    );
-    if config.pion {
-        ensure!(
-            !config.connect || config.check_connection,
-            "Pion is setup-only. Use --connect --check-connection"
-        );
-        return tokio::select! {
-            result = timeout(Duration::from_secs(60),pion::run(&config,None)) => result.context("Pion probe timed out")?,
-            _ = tokio::signal::ctrl_c() => Ok(()),
-        };
-    }
     let video = video::Video::new(config.width, config.height, config.fps)?;
     let prompt = if config.check_proxy || config.check_connection {
         String::new()
@@ -430,13 +368,6 @@ async fn run(config: Config) -> Result<()> {
         input.read_exact(&mut buf).await?;
         String::from_utf8(buf).context("invalid prompt encoding")?
     };
-    if config.pion_preview {
-        let limit = Duration::from_secs(60 + u64::from(config.seconds));
-        return tokio::select! {
-            result=timeout(limit,pion::run(&config,Some((video,prompt)))) => result.context("Pion preview timed out")?,
-            _ = tokio::signal::ctrl_c()=>Ok(()),
-        };
-    }
     let mut peer = TransceiverPeer::create(peer_config()).await?;
     drop(peer.take_audio_receiver());
     let limit = Duration::from_secs(60 + u64::from(config.seconds));
@@ -489,7 +420,7 @@ mod tests {
         let args = ["probe", "--connect", "--check-connection"];
         assert!(!Config::try_parse_from(args).unwrap().macos_compat);
         assert!(
-            Config::try_parse_from(args.into_iter().chain(["--pion", "--macos-compat"]))
+            Config::try_parse_from(args.into_iter().chain(["--macos-compat"]))
                 .unwrap()
                 .macos_compat
         );
@@ -507,21 +438,9 @@ mod tests {
     }
 
     #[test]
-    fn netns_tun_flag_conflicts_with_exit() {
-        let parsed = Config::try_parse_from(["probe", "--netns-tun", "tun0", "--check-proxy"])
-            .unwrap();
+    fn netns_tun_flag_parses() {
+        let parsed =
+            Config::try_parse_from(["probe", "--netns-tun", "tun0", "--check-proxy"]).unwrap();
         assert_eq!(parsed.netns_tun.as_deref(), Some("tun0"));
-        assert!(
-            Config::try_parse_from([
-                "probe",
-                "--netns-tun",
-                "tun0",
-                "--exit",
-                "ft",
-                "--pion",
-                "--check-proxy",
-            ])
-            .is_err()
-        );
     }
 }

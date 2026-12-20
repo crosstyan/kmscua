@@ -1,13 +1,11 @@
 #!/bin/sh
 # Run as an ordinary user *inside* a dedicated Cage L3 TUN namespace.
-# Uses cua-skydive --netns-tun tun0 directly without a temporary inner proxy.
+# Uses native Rust cua-skydive --netns-tun tun0 directly without an inner proxy.
 set -eu
 case "$*" in
     "") set -- --check-proxy ;;
-    --pion) set -- --pion --check-proxy ;;
     --connect) set -- --connect --check-connection ;;
-    "--pion --connect") set -- --pion --connect --check-connection ;;
-    *) echo "usage: check-tunnel.sh [--pion] [--connect]" >&2; exit 2 ;;
+    *) echo "usage: check-tunnel.sh [--connect]" >&2; exit 2 ;;
 esac
 
 if [ "$(id -u)" = 0 ] || ! ip -4 route show default | grep -Eq '^default dev tun0( |$)'; then

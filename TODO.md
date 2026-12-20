@@ -16,9 +16,9 @@ Ordered by value. Completed milestones are kept briefly for context.
   `cua live`, `cua decide`, and `cua skydive`.
 - [x] Package internal helpers cleanly under `/usr/local/libexec/kmscua/` via
   `libexec::resolve_helper`.
-- [x] Reproducible Pion SSH exit (`--exit`) and direct fail-closed Cage L3 TUN
-  routing (`cua-skydive --netns-tun tun0`, `skydive/check-tunnel.sh` without
-  temporary Mihomo).
+- [x] Direct fail-closed Cage L3 TUN WebRTC routing in native single-binary
+  Rust `cua-skydive` (`--netns-tun tun0`, `skydive/check-tunnel.sh` without
+  temporary Mihomo, Pion, or SSH exit).
 - [ ] Preserve significant L0 dirty-grid transitions across long L2 inference
   gaps and evaluate how reliably the planner notices transient errors/toasts
   before the next action.

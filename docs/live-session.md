@@ -52,10 +52,9 @@ model credentials, prompts, or network sockets.
 
 ## Helper Resolution (`libexec`)
 
-Internal binaries (`cua-planner`, `cua-skydive`, `kmscua-overlay`, `cua-pion`,
-`cua-pion-ssh`, `cua-pion-exit-v1`) live outside `/usr/local/bin`. Rust
-resolves them via [`crates/cua/src/libexec.rs`](../crates/cua/src/libexec.rs)
-in order:
+Internal binaries (`cua-planner`, `cua-skydive`, `kmscua-overlay`) live outside
+`/usr/local/bin`. Rust resolves them via
+[`crates/cua/src/libexec.rs`](../crates/cua/src/libexec.rs) in order:
 
 1. `$KMSCUA_LIBEXEC_DIR/<name>`
 2. Sibling of `std::env::current_exe()` (for in-tree `target/release` runs)
@@ -157,11 +156,6 @@ video and typed events over WebRTC.
      IPv4 route, and per-candidate route pinning; binds UDP directly to the TUN
      IPv4 address and uses direct HTTPS (or `KMSCUA_SKYDIVE_PROXY` if set) with
      redirects disabled.
-   * **Relayed SSH Pion exit** (`--exit <SSH_ALIAS>`): runs `cua-pion` on a
-     pinned exit host over relayed SSH (`docs/skydive-exit.md`); credentials
-     and signaling remain local.
-3. **Optional Go Pion peer (`--pion`)**: `cua-pion` exchanges length-prefixed
-   SDP over private pipes (`KSP1` probe, `KSP2` H.264 + event preview).
 
 ## Hardware-in-the-Loop Verification (2026-12-20)
 
@@ -177,13 +171,12 @@ video and typed events over WebRTC.
     physical AT-SPI bus unavailable (`Connection refused`), typed the note and
     pressed Enter via `uinput`, and passed L1 completion verification in
     `30.7 s` (post-run `cua decide` confirmed `saved` at `p = 0.996`).
-* **Direct Cage L3 v2 TUN Skydive (`--netns-tun tun0`, native Rust `webrtc 0.21` / `rtc 0.21`, no `--pion`, no `--exit`, no inner proxy)**:
+* **Direct Cage L3 v2 TUN Skydive (`--netns-tun tun0`, native Rust `webrtc 0.21` / `rtc 0.21`, no inner proxy)**:
   * Unprivileged `cua-skydive --netns-tun tun0 --macos-compat --connect
     --check-connection` inside `caisson` / `cage-l3d` v2 (currently
     closed-source) namespaces passed **4/4** (`Session confirmed`, 0 unmatched
     datagrams) on both `ft` (`ft-egress`, MTU 1492, `4.65 s` & `4.45 s`) and
-    `irv` (`egress`, MTU 1420, `5.90 s` & `4.42 s`), deprecating both `--pion`
-    and `--exit` on Cage L3 `tun0`. See
+    `irv` (`egress`, MTU 1420, `5.90 s` & `4.42 s`). See
     [docs/field-notes-skydive.md](field-notes-skydive.md).
 
 ## Remaining Future Directions

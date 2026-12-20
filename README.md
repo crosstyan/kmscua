@@ -229,15 +229,13 @@ cua --private /tmp/priv-demo decide --model gemini/gemini-decision-2 \
 
 Streams CPU-encoded H.264 and typed instructions over WebRTC against a local
 simulator (default) or hosted Skydive (`--connect`, using Codex ChatGPT
-sign-in). Supports `--synthetic`, `--display`, `--private`, `--interactive`,
-`--overlay controls|ink`, `--execute`, and fail-closed direct L3 TUN routing
-(`cua-skydive --netns-tun tun0` / `KMSCUA_SKYDIVE_TUN` — **native
-single-binary Rust `webrtc 0.21` / `rtc 0.21`** verified 4/4 inside `caisson`
-/ `cage-l3d` v2 namespaces, currently closed-source, with zero remote SSH
-exit, zero inner `mihomo`, and zero `tun2socks`). Both `--pion` (local Go
-`cua-pion` helper) and `--exit SSH_ALIAS` (remote SSH exit peer;
-[docs/skydive-exit.md](docs/skydive-exit.md)) remain available as deprecated
-legacy fallbacks. See [docs/skydive-linux.md](docs/skydive-linux.md) and
+sign-in) using the single-binary native Rust `cua-skydive` helper
+(`webrtc 0.21` / `rtc 0.21`). Supports `--synthetic`, `--display`,
+`--private`, `--interactive`, `--overlay controls|ink`, `--execute`, and
+fail-closed direct L3 TUN routing (`--netns-tun tun0` /
+`KMSCUA_SKYDIVE_TUN` — verified 4/4 inside `caisson` / `cage-l3d` v2
+namespaces, currently closed-source, with zero inner `mihomo` and zero
+`tun2socks`). See [docs/skydive-linux.md](docs/skydive-linux.md) and
 [docs/field-notes-skydive.md](docs/field-notes-skydive.md).
 
 ```sh
@@ -254,8 +252,8 @@ cua skydive --synthetic 'Describe the moving shape'
 # Core (cuad + cua)
 packaging/install.sh
 
-# Include live planner/decider (Go 1.22+), Skydive WebRTC, and Pion exit helpers:
-KMSCUA_LIVE=1 KMSCUA_SKYDIVE=1 KMSCUA_PION=1 packaging/install.sh
+# Include live planner/decider (Go 1.22+) and Skydive WebRTC:
+KMSCUA_LIVE=1 KMSCUA_SKYDIVE=1 packaging/install.sh
 
 cua doctor                          # verify daemon, build stamps, and tools
 ```
@@ -268,7 +266,7 @@ builds):
 | Location | Binaries |
 |---|---|
 | `/usr/local/bin/` | `cua`, `cuad` |
-| `/usr/local/libexec/kmscua/` | `cua-planner`, `cua-skydive`, `kmscua-overlay`, `cua-pion`, `cua-pion-ssh`, `cua-pion-exit-v1` |
+| `/usr/local/libexec/kmscua/` | `cua-planner`, `cua-skydive`, `kmscua-overlay` |
 
 `cua --version` and `cuad --version` include git hash (`-dirty` when modified),
 build time, profile, and target; `cua doctor` warns if the running daemon is
@@ -278,8 +276,7 @@ Requirements: a DRM card with an active CRTC and kernel `uinput` for `cuad`;
 `wl-clipboard` or `xclip` for Wayland clipboard fallback; `ffmpeg` for contact
 sheets/frame extraction; GStreamer H.264 encoder for recording (or
 `--features cuad/jetson` on L4T); `sway` + `grim` + `wtype` + `dbus-daemon`
-for `private-desktop`; `Xvfb` for `xcua`; Go 1.22+ for `worker/` (Go 1.24+ for
-`skydive/pion`).
+for `private-desktop`; `Xvfb` for `xcua`; Go 1.22+ for `worker/`.
 
 ### Repository Map
 
@@ -302,7 +299,7 @@ crates/cua       client binary `cua` + library `kmscua_mcp`
   src/live/overlay.rs    shared GNOME Shell overlay client
   src/live/skydive.rs    Skydive WebRTC controller
 worker/          Go VLM planner (OpenAI/Anthropic/Gemini) + L1 decision engines
-skydive/         optional Rust WebRTC helper, Pion peer, SSH exit, Cage L3 check-tunnel.sh
+skydive/         optional single-binary Rust WebRTC helper and Cage L3 check-tunnel.sh
 overlay/         GNOME Shell 51 controls, drawing canvas, and D-Bus bridge
 private-desktop/ rootless headless Sway launcher, demo GTK app, and smoke tests
 packaging/       systemd unit, install.sh, and virtual KMS (vkms/weston) setup

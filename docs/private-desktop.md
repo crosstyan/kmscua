@@ -133,12 +133,12 @@ bwrap --unshare-all --die-with-parent \
 In the second terminal, confirm `cua --private "$session" focused` reports
 `Scanout Lab / output`, then drive it either with `cua live --private "$session" --execute`
 or with `cua skydive --private "$session" --interactive --execute --connect`
-(via direct Cage L3 `--netns-tun tun0` or an [SSH exit](skydive-exit.md)):
+(via direct Cage L3 `--netns-tun tun0` or `KMSCUA_SKYDIVE_PROXY`):
 
 ```sh
 cua --private "$session" focused
 cua skydive --private "$session" --interactive --execute \
-  --connect --exit "$alias_name" --macos-compat --max-actions 14 --fps 8 --seconds 60 \
+  --connect --netns-tun tun0 --macos-compat --max-actions 14 --fps 8 --seconds 60 \
   'Operate only the Scanout Lab GTK app in this private Linux Wayland session.
 Complete both calibration steps yourself. Click the Select output button whose
 landscape exactly matches the reference orientation. Wait for the row stride

@@ -203,14 +203,13 @@ WebRTC transport (`cua skydive`):
   - **Freefall** (`@WalidBou07`): MIT-licensed change-gated `ScreenCaptureKit` frame sender with a fast decision model + planner.
   - **Opensky**: cross-platform Electron open-source alternative (macOS, Windows, Linux).
   - **[OpenSkydive Ecosystem](https://openskydive.ai/ecosystem/)**: catalogs third-party Rust clients for Skydive (`opendyv`, `colonelpanic8/freefall`, `OpenDive`).
-- **Native Rust WebRTC (`webrtc 0.21` / `rtc 0.21`), legacy Pion (`pion/webrtc`), & Cage L3 (`caisson` / `cage-l3d` v2, currently closed-source)**:
+- **Native Rust WebRTC (`webrtc 0.21` / `rtc 0.21`) & Cage L3 (`caisson` / `cage-l3d` v2, currently closed-source)**:
   `cua-skydive` pairs `opendyv`'s protocol with fail-closed direct TUN mode
   (`--netns-tun tun0`). Running inside a `caisson` (`cage` / `cage-l3d` v2,
   currently closed-source) L3 egress namespace carries ICE/STUN/DTLS directly
-  over `tun0` with **native single-binary Rust `cua-skydive`** (4/4 verified
-  across `ft` MTU 1492 and `irv` MTU 1420), leveraging `cage-l3d`'s
-  protocol-split L3 design (RFC 8290 FQ-CoDel, RFC 8899 size-aware UDP
-  probing, and pure L3 transport motivated by *CalcuLatency* (USENIX Security
-  '24) and *Cross-layer RTTs* (NDSS '25)). Both `--exit` (remote SSH exit peer)
-  and `--pion` (local Go [Pion](https://github.com/pion/webrtc) helper) remain
-  available only as deprecated legacy fallbacks.
+  over `tun0` in a single Rust binary (4/4 verified across `ft` MTU 1492 and
+  `irv` MTU 1420), leveraging `cage-l3d`'s protocol-split L3 design (RFC 8290
+  FQ-CoDel, RFC 8899 size-aware UDP probing, and pure L3 transport motivated
+  by *CalcuLatency* (USENIX Security '24) and *Cross-layer RTTs* (NDSS '25)).
+  Earlier Pion (`pion/webrtc`) and remote SSH exit helpers were retired once
+  native Rust WebRTC connected cleanly over `tun0`.

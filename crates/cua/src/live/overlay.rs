@@ -28,7 +28,6 @@ pub(crate) struct Overlay {
     ack: Receiver<String>,
     mode: OverlayMode,
     closing: Arc<AtomicBool>,
-    exit: Option<String>,
 }
 
 /// A label has a text representation even on a desktop without a canvas.
@@ -78,7 +77,6 @@ impl Overlay {
         connector: &str,
         size: (u32, u32),
         ctl: Control,
-        exit: Option<String>,
     ) -> Result<Self> {
         let path = libexec::resolve_helper("kmscua-overlay")?;
         let mut child = Command::new(&path)
@@ -124,7 +122,6 @@ impl Overlay {
             ack,
             mode,
             closing,
-            exit,
         };
         this.send(
             json!({
@@ -162,10 +159,6 @@ impl Overlay {
             "Sharing · Input allowed"
         } else {
             "Sharing · View only"
-        };
-        let text = match &self.exit {
-            Some(alias) => format!("{text} via {alias}"),
-            None => text.to_owned(),
         };
         self.send(json!({"type": "clear"}), "ok")?;
         self.send(json!({"type": "status", "paused": paused, "text": text}), "ok")

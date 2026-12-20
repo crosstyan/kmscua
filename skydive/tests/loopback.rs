@@ -7,18 +7,7 @@ use std::{
 
 #[test]
 fn preview_rejects_a_gesture_over_webrtc() -> std::io::Result<()> {
-    preview(&[], "Loopback preview connected")
-}
-
-#[test]
-#[ignore = "build cua-pion beside the debug helper first"]
-fn pion_streams_video_and_rejects_a_gesture() -> std::io::Result<()> {
-    preview(&["--pion-preview"], "Pion confirmed session.created")
-}
-
-fn preview(args: &[&str], connected: &str) -> std::io::Result<()> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
-        .args(args)
         .env_clear()
         .args([
             "--width",
@@ -52,7 +41,7 @@ fn preview(args: &[&str], connected: &str) -> std::io::Result<()> {
     let log = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{log}");
     assert!(frames >= 3);
-    assert!(log.contains(connected), "{log}");
+    assert!(log.contains("Loopback preview connected"), "{log}");
     assert!(log.contains("Preview only  Click"), "{log}");
     assert!(
         log.contains("commands previewed = 1, no input injected"),
@@ -77,32 +66,6 @@ fn proxy_required_even_when_https_proxy_is_set() -> std::io::Result<()> {
         assert!(log.contains("local"), "{log}");
         assert!(output.stdout.is_empty());
     }
-    Ok(())
-}
-
-#[test]
-fn pion_refuses_live_preview_without_setup_flag() -> std::io::Result<()> {
-    let result = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
-        .env_clear()
-        .args(["--pion", "--connect"])
-        .output()?;
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("setup-only"));
-    Ok(())
-}
-
-#[test]
-#[ignore = "build cua-pion beside the debug helper first"]
-fn pion_confirms_a_rust_session_without_media() -> std::io::Result<()> {
-    let result = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
-        .env_clear()
-        .arg("--pion")
-        .output()?;
-    let log = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "{log}");
-    assert!(result.stdout.is_empty());
-    assert!(log.contains("Pion DTLS connected"), "{log}");
-    assert!(log.contains("Pion confirmed session.created"), "{log}");
     Ok(())
 }
 
@@ -196,13 +159,5 @@ fn netns_tun_rejects_non_tun_and_invalid_iface_via_cli_and_env() -> std::io::Res
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{log}");
     assert!(log.contains("invalid TUN interface name"), "{log}");
-
-    // Reject mutual exclusion with --exit even when set via env var.
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
-        .env_clear()
-        .env("KMSCUA_SKYDIVE_TUN", "tun0")
-        .args(["--exit", "ft", "--pion", "--check-proxy"])
-        .output()?;
-    assert!(!output.status.success());
     Ok(())
 }

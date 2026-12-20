@@ -58,6 +58,7 @@ pub(super) fn scenario(config: &crate::Config) -> Scenario {
 pub(super) enum Scenario {
     Interactive,
     Preview(u16),
+    #[cfg(test)]
     SetupOnly,
     #[cfg(test)]
     RejectPlatform,
@@ -191,6 +192,7 @@ async fn simulate(
             return Ok(());
         }
         Scenario::Preview(frames) => frames,
+        #[cfg(test)]
         Scenario::SetupOnly => 0,
         #[cfg(test)]
         Scenario::RejectPlatform => {

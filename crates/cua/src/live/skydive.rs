@@ -34,18 +34,15 @@ pub(crate) struct Options {
     /// GNOME Shell controls or visible annotations. Ink is captured in outgoing video.
     #[arg(long, conflicts_with_all = ["private","synthetic"])]
     overlay: Option<OverlayMode>,
-    /// Run Pion on a pinned exit through relayed SSH.
-    #[arg(long, requires = "connect", value_name = "SSH_ALIAS")]
-    exit: Option<String>,
+    /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
+    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN")]
+    netns_tun: Option<String>,
     /// Generate a moving shape without opening the desktop or daemon.
     #[arg(long)]
     synthetic: bool,
     /// Contact Skydive using the Codex ChatGPT sign-in. Shares video and consumes usage.
     #[arg(long)]
     connect: bool,
-    /// Use the optional cua-pion WebRTC peer for video and events.
-    #[arg(long)]
-    pion: bool,
     /// Declare macOS in the hosted computer protocol.
     #[arg(long, requires = "connect")]
     macos_compat: bool,
@@ -356,16 +353,8 @@ fn serve(
         eprintln!("Ink and controls will be visible in the shared video.");
         command.arg("--ink");
     }
-    if let Some(alias) = &opts.exit {
-        command.arg("--exit").arg(alias);
-        for name in ["KMSCUA_SKYDIVE_SSH_PROXY", "KMSCUA_SKYDIVE_EXIT_IP"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-    }
-    if opts.pion || opts.exit.is_some() {
-        command.arg("--pion-preview");
+    if let Some(iface) = &opts.netns_tun {
+        command.arg("--netns-tun").arg(iface);
     }
     if opts.macos_compat {
         command.arg("--macos-compat");
@@ -404,7 +393,6 @@ fn serve(
                     .context("overlay requires a physical display")?,
                 size,
                 ctl.clone(),
-                opts.exit.clone(),
             )
         })
         .transpose()?;
@@ -608,14 +596,20 @@ mod tests {
         .is_ok());
         assert!(parse(&["--display", "DP-1", "--execute", "--connect"]).is_err());
         assert!(parse(&["--display", "DP-1", "--execute", "--interactive"]).is_err());
-        assert!(parse(&["--display", "DP-1", "--exit", "ft"]).is_err());
         assert!(parse(&["--display", "DP-1", "--fps", "31"]).is_err());
         let crate::Cmd::Skydive(opts) = parse(&["--synthetic"]).unwrap().cmd else {
             unreachable!();
         };
-        assert!(!opts.connect && !opts.macos_compat && !opts.pion);
+        assert!(!opts.connect && !opts.macos_compat && opts.netns_tun.is_none());
         assert!(parse(&["--synthetic", "--macos-compat"]).is_err());
-        assert!(parse(&["--synthetic", "--pion", "--macos-compat", "--connect"]).is_ok());
+        let crate::Cmd::Skydive(opts) =
+            parse(&["--synthetic", "--netns-tun", "tun0", "--macos-compat", "--connect"])
+                .unwrap()
+                .cmd
+        else {
+            unreachable!();
+        };
+        assert_eq!(opts.netns_tun.as_deref(), Some("tun0"));
     }
 
     #[test]
