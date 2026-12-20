@@ -230,7 +230,11 @@ cua --private /tmp/priv-demo decide --model gemini/gemini-decision-2 \
 Streams CPU-encoded H.264 and typed instructions over WebRTC against a local
 simulator (default) or hosted Skydive (`--connect`, using Codex ChatGPT
 sign-in) using the single-binary native Rust `cua-skydive` helper
-(`webrtc 0.21` / `rtc 0.21`). Supports `--synthetic`, `--display`,
+(`webrtc 0.21` / `rtc 0.21`). Supports both one-shot invocations and an
+**idle-standby resident daemon** (`cua skydive serve`) controlled over a local
+JSONL Unix socket (`send`, `pause`, `resume`, `stop`, `status`, `shutdown`,
+with automatic `--idle-ttl` drop back to 0-FPS standby and unlimited session
+duration/actions by default). Works with `--synthetic`, `--display`,
 `--private`, `--interactive`, `--overlay controls|ink`, `--execute`, and
 fail-closed direct L3 TUN routing (`--netns-tun tun0` /
 `KMSCUA_SKYDIVE_TUN` — verified 4/4 inside `caisson` / `cage-l3d` v2
@@ -239,7 +243,16 @@ namespaces, currently closed-source, with zero inner `mihomo` and zero
 [docs/field-notes-skydive.md](docs/field-notes-skydive.md).
 
 ```sh
+# One-shot local simulator
 cua skydive --synthetic 'Describe the moving shape'
+
+# Idle-standby resident daemon (0 FPS until `send`, auto-standby after 180 s idle)
+cua skydive serve --synthetic --idle-ttl 180 &
+cua skydive send 'Describe the square'
+cua skydive send 'Now focus on the top-left corner'   # reuses the warm session
+cua skydive status --json
+cua skydive stop                                      # returns to 0-FPS standby
+cua skydive shutdown
 ```
 
 ---
@@ -297,12 +310,13 @@ crates/cua       client binary `cua` + library `kmscua_mcp`
   src/live/worker.rs     Go cua-planner JSONL bridge (plan + decide)
   src/live/control.rs    shared interactive stdin & physical seat0 takeover controller
   src/live/overlay.rs    shared GNOME Shell overlay client
-  src/live/skydive.rs    Skydive WebRTC controller
+  src/live/skydive.rs    Skydive WebRTC controller (one-shot + shared session loop)
+  src/live/skydive/daemon.rs idle-standby resident daemon and JSONL UDS control client
 worker/          Go VLM planner (OpenAI/Anthropic/Gemini) + L1 decision engines
 skydive/         optional single-binary Rust WebRTC helper and Cage L3 check-tunnel.sh
 overlay/         GNOME Shell 51 controls, drawing canvas, and D-Bus bridge
 private-desktop/ rootless headless Sway launcher, demo GTK app, and smoke tests
-packaging/       systemd unit, install.sh, and virtual KMS (vkms/weston) setup
+packaging/       systemd units (`cuad.service`, `kmscua-skydive.service`), install.sh, virtual KMS
 docs/            architecture, prior art, vendor tool shapes, and field notes
 ```
 

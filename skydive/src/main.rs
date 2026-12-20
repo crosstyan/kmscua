@@ -61,7 +61,8 @@ struct Config {
     height: usize,
     #[arg(long,default_value_t=12,value_parser=clap::value_parser!(u8).range(1..=30))]
     fps: u8,
-    #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u16).range(1..=300))]
+    /// Session duration in seconds (0 = unlimited; 1..=300 = fixed limit).
+    #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u16).range(0..=300))]
     seconds: u16,
 }
 
@@ -233,7 +234,13 @@ async fn stream(
     let mut frames = 0;
     let mut input = tokio::io::stdin();
     let mut output = tokio::io::stdout();
-    let deadline = tokio::time::sleep(Duration::from_secs(config.seconds.into()));
+    let deadline = async move {
+        if config.seconds > 0 {
+            tokio::time::sleep(Duration::from_secs(config.seconds.into())).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::pin!(deadline);
     let mut closed = peer.closed_watcher();
     let disconnected = async move {
@@ -370,10 +377,17 @@ async fn run(config: Config) -> Result<()> {
     };
     let mut peer = TransceiverPeer::create(peer_config()).await?;
     drop(peer.take_audio_receiver());
-    let limit = Duration::from_secs(60 + u64::from(config.seconds));
-    let result = tokio::select! {
-        r = timeout(limit, preview(&mut peer, &config, video, prompt)) => r.context("session timed out")?,
-        _ = tokio::signal::ctrl_c() => Ok(()),
+    let result = if config.seconds > 0 {
+        let limit = Duration::from_secs(60 + u64::from(config.seconds));
+        tokio::select! {
+            r = timeout(limit, preview(&mut peer, &config, video, prompt)) => r.context("session timed out")?,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
+    } else {
+        tokio::select! {
+            r = preview(&mut peer, &config, video, prompt) => r,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        }
     };
     let _ = timeout(Duration::from_secs(3), peer.close()).await;
     result
@@ -442,5 +456,14 @@ mod tests {
         let parsed =
             Config::try_parse_from(["probe", "--netns-tun", "tun0", "--check-proxy"]).unwrap();
         assert_eq!(parsed.netns_tun.as_deref(), Some("tun0"));
+    }
+
+    #[test]
+    fn seconds_zero_allows_unlimited_sessions_and_caps_above_300() {
+        let unlimited = Config::try_parse_from(["probe", "--seconds", "0"]).unwrap();
+        assert_eq!(unlimited.seconds, 0);
+        let bounded = Config::try_parse_from(["probe", "--seconds", "300"]).unwrap();
+        assert_eq!(bounded.seconds, 300);
+        assert!(Config::try_parse_from(["probe", "--seconds", "301"]).is_err());
     }
 }

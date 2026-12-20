@@ -24,15 +24,14 @@ use kmscua_proto::{Button, Client, ImageFormat, RecordInfo, Rect, Request, Scree
 #[command(name = "cua", version = env!("KMSCUA_BUILD"), about)]
 struct Args {
     /// cuad socket (or KMSCUA_SOCKET).
-    #[arg(long, global = true)]
+    #[arg(long, conflicts_with = "private")]
     socket: Option<PathBuf>,
     /// Use a private-desktop/start session directory (or KMSCUA_PRIVATE).
     #[arg(
         long,
         global = true,
         env = "KMSCUA_PRIVATE",
-        value_name = "DIR",
-        conflicts_with = "socket"
+        value_name = "DIR"
     )]
     private: Option<PathBuf>,
     #[command(subcommand)]

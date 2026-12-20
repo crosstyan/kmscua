@@ -19,6 +19,11 @@ Ordered by value. Completed milestones are kept briefly for context.
 - [x] Direct fail-closed Cage L3 TUN WebRTC routing in native single-binary
   Rust `cua-skydive` (`--netns-tun tun0`, `skydive/check-tunnel.sh` without
   temporary Mihomo, Pion, or SSH exit).
+- [x] Idle-standby resident `cua skydive serve` daemon with JSONL UDS control
+  commands (`send`, `pause`, `resume`, `stop`, `status`, `shutdown`),
+  `--idle-ttl` auto-standby, and unlimited `--seconds 0` / action sessions.
+- [ ] Optional voice-to-text / PipeWire push-to-talk frontend feeding the
+  `cua skydive serve` JSONL UDS socket (`{"op":"send","prompt":"..."}`).
 - [ ] Preserve significant L0 dirty-grid transitions across long L2 inference
   gaps and evaluate how reliably the planner notices transient errors/toasts
   before the next action.

@@ -1,4 +1,5 @@
 //! The helper gets downscaled video. Only this controller can authorize input.
+pub(crate) mod daemon;
 mod gesture;
 mod private;
 use super::control::Control;
@@ -10,15 +11,21 @@ use kmscua_mcp::libexec;
 use kmscua_proto::{Client, Rect};
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 #[derive(clap::Args, Debug)]
-#[command(group(clap::ArgGroup::new("source").required(true).args(["display","synthetic","private"])))]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    group(clap::ArgGroup::new("source").required(true).args(["display", "synthetic", "private"]))
+)]
 pub(crate) struct Options {
+    #[command(subcommand)]
+    cmd: Option<daemon::Subcmd>,
     /// Share the primary output by connector name. Requires a DMA-BUF grant.
     #[arg(long)]
     display: Option<String>,
@@ -26,13 +33,13 @@ pub(crate) struct Options {
     #[arg(long)]
     interactive: bool,
     /// Permit real input on the selected desktop. Physical input also requires seat monitoring.
-    #[arg(long, requires_all=["connect","interactive"],conflicts_with="synthetic")]
+    #[arg(long, requires_all = ["connect", "interactive"], conflicts_with = "synthetic")]
     execute: bool,
-    /// Limit gesture attempts for the whole session.
-    #[arg(long,default_value_t=40,value_parser=clap::value_parser!(u16).range(1..=500))]
-    max_actions: u16,
+    /// Optional attempt cap for the whole session (default: unlimited).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=5000))]
+    max_actions: Option<u16>,
     /// GNOME Shell controls or visible annotations. Ink is captured in outgoing video.
-    #[arg(long, conflicts_with_all = ["private","synthetic"])]
+    #[arg(long, conflicts_with_all = ["private", "synthetic"])]
     overlay: Option<OverlayMode>,
     /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
     #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN")]
@@ -47,19 +54,44 @@ pub(crate) struct Options {
     #[arg(long, requires = "connect")]
     macos_compat: bool,
     /// Tell Skydive this display uses GNOME on Linux, including the Super shortcut.
-    #[arg(long, requires = "connect", conflicts_with_all = ["private","synthetic"])]
+    #[arg(long, requires = "connect", conflicts_with_all = ["private", "synthetic"])]
     gnome: bool,
     /// Show the last label as a native notification after capture ends.
     #[arg(long)]
     notify: bool,
     /// Maximum video frame rate.
-    #[arg(long,default_value_t=12,value_parser=clap::value_parser!(u8).range(1..=30))]
+    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..=30))]
     fps: u8,
-    /// Connected seconds, up to 300. Defaults to 30 or 300 with --interactive.
-    #[arg(long,value_parser=clap::value_parser!(u16).range(1..=300))]
+    /// Connected seconds (0 = unlimited, 1..=300 = fixed limit). Defaults to 30 or 300 with --interactive.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=300))]
     seconds: Option<u16>,
     /// Text instruction. No microphone.
-    prompt: String,
+    #[arg(required = true)]
+    prompt: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SessionConfig {
+    pub display: Option<String>,
+    pub private_dir: Option<PathBuf>,
+    pub synthetic: bool,
+    pub interactive: bool,
+    pub execute: bool,
+    pub max_actions: Option<u16>,
+    pub overlay: Option<OverlayMode>,
+    pub netns_tun: Option<String>,
+    pub connect: bool,
+    pub macos_compat: bool,
+    pub gnome: bool,
+    pub notify: bool,
+    pub fps: u8,
+    pub seconds: u16,
+}
+
+pub(super) trait SessionObserver: Send + Sync {
+    fn on_control(&self, ctl: Control);
+    fn on_activity(&self);
+    fn on_action_dispatched(&self);
 }
 
 struct Panel(u32);
@@ -197,15 +229,15 @@ impl Source {
     fn next(
         &mut self,
         _client: &Client,
-        opts: &Options,
+        cfg: &SessionConfig,
         size: (u32, u32),
     ) -> Result<(RgbaImage, Instant)> {
         let now = Instant::now();
         match self {
             Self::Synthetic(p) => Ok((p.next(), now)),
-            Self::Private(d) => Ok((d.next(size, opts.execute)?, now)),
+            Self::Private(d) => Ok((d.next(size, cfg.execute)?, now)),
             #[cfg(feature = "live-stream")]
-            Self::Physical(d) => d.next(_client, opts.fps, size),
+            Self::Physical(d) => d.next(_client, cfg.fps, size),
         }
     }
 
@@ -258,29 +290,74 @@ impl Drop for Transport {
 }
 
 pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -> Result<()> {
+    if let Some(cmd) = &opts.cmd {
+        return daemon::run_subcmd(client, private_dir, cmd);
+    }
+    let prompt = opts
+        .prompt
+        .as_deref()
+        .context("supply a prompt or a skydive subcommand")?;
+    let cfg = SessionConfig {
+        display: opts.display.clone(),
+        private_dir: private_dir.map(Path::to_path_buf),
+        synthetic: opts.synthetic,
+        interactive: opts.interactive,
+        execute: opts.execute,
+        max_actions: opts.max_actions,
+        overlay: opts.overlay,
+        netns_tun: opts.netns_tun.clone(),
+        connect: opts.connect,
+        macos_compat: opts.macos_compat,
+        gnome: opts.gnome,
+        notify: opts.notify,
+        fps: opts.fps,
+        seconds: opts
+            .seconds
+            .unwrap_or(if opts.interactive { 300 } else { 30 }),
+    };
+    run_session(client, &cfg, prompt, cfg.interactive, None)
+}
+
+pub(super) fn run_session(
+    client: &Client,
+    cfg: &SessionConfig,
+    prompt: &str,
+    read_stdin: bool,
+    observer: Option<Arc<dyn SessionObserver>>,
+) -> Result<()> {
     ensure!(
-        !opts.prompt.trim().is_empty() && opts.prompt.len() <= 16384,
+        !prompt.trim().is_empty() && prompt.len() <= 16384,
         "expected 1–16384 bytes of text"
     );
-    if opts.synthetic {
-        return serve(client, private_dir, opts, Source::Synthetic(Panel(0)), None);
-    }
-    if let Some(dir) = private_dir {
+    if cfg.synthetic {
         return serve(
             client,
-            private_dir,
-            opts,
+            cfg,
+            prompt,
+            read_stdin,
+            observer,
+            Source::Synthetic(Panel(0)),
+            None,
+        );
+    }
+    if let Some(dir) = &cfg.private_dir {
+        return serve(
+            client,
+            cfg,
+            prompt,
+            read_stdin,
+            observer,
             Source::Private(private::Desktop::open(dir)?),
             None,
         );
     }
     #[cfg(feature = "live-stream")]
     {
-        let name = opts.display.as_deref().context("select a display")?;
-        let (session, revision, region) = super::frame::select_display(client, name, opts.execute)?;
-        let executor = opts
+        let name = cfg.display.as_deref().context("select a display")?;
+        let (session, revision, region) = super::frame::select_display(client, name, cfg.execute)?;
+        let executor = cfg
             .execute
-            .then(|| Executor::new(client, &session, revision, opts.gnome, region))
+            .then(|| Executor::new(client, &session, revision, cfg.gnome, region))
             .transpose()?;
         let display = Display {
             session,
@@ -289,7 +366,15 @@ pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -
             stream: None,
             discard_pending: false,
         };
-        serve(client, private_dir, opts, Source::Physical(display), executor)
+        serve(
+            client,
+            cfg,
+            prompt,
+            read_stdin,
+            observer,
+            Source::Physical(display),
+            executor,
+        )
     }
     #[cfg(not(feature = "live-stream"))]
     anyhow::bail!("physical desktop video requires the cua/live-stream feature")
@@ -310,16 +395,15 @@ fn message(reader: &mut impl Read, max: usize) -> Result<Vec<u8>> {
 
 fn serve(
     client: &Client,
-    private_dir: Option<&Path>,
-    opts: &Options,
+    cfg: &SessionConfig,
+    prompt: &str,
+    read_stdin: bool,
+    observer: Option<Arc<dyn SessionObserver>>,
     mut source: Source,
     mut executor: Option<Executor<'_>>,
 ) -> Result<()> {
     let region = source.region();
     let size = video_size(region.width, region.height)?;
-    let seconds = opts
-        .seconds
-        .unwrap_or(if opts.interactive { 300 } else { 30 });
     let path = libexec::resolve_helper("cua-skydive")?;
     let mut command = Command::new(&path);
     command
@@ -330,36 +414,36 @@ fn serve(
             "--height",
             &size.1.to_string(),
             "--fps",
-            &opts.fps.to_string(),
+            &cfg.fps.to_string(),
             "--seconds",
-            &seconds.to_string(),
+            &cfg.seconds.to_string(),
             "--managed",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    if opts.gnome {
+    if cfg.gnome {
         command.arg("--gnome");
     }
-    if opts.notify {
+    if cfg.notify {
         command.arg("--return-label");
     }
-    if opts.interactive {
+    if cfg.interactive {
         command.arg("--interactive");
     }
-    if private_dir.is_some() {
+    if cfg.private_dir.is_some() {
         command.arg("--private-desktop");
     }
-    if opts.overlay == Some(OverlayMode::Ink) {
+    if cfg.overlay == Some(OverlayMode::Ink) {
         eprintln!("Ink and controls will be visible in the shared video.");
         command.arg("--ink");
     }
-    if let Some(iface) = &opts.netns_tun {
+    if let Some(iface) = &cfg.netns_tun {
         command.arg("--netns-tun").arg(iface);
     }
-    if opts.macos_compat {
+    if cfg.macos_compat {
         command.arg("--macos-compat");
     }
-    if opts.connect {
+    if cfg.connect {
         command.arg("--connect");
         for name in [
             "HOME",
@@ -381,14 +465,14 @@ fn serve(
     let ctl = Control::new(
         Arc::downgrade(&transport.0),
         executor.as_ref().map(|_| client.clone()),
-        opts.execute,
+        cfg.execute,
     )?;
-    let mut overlay = opts
+    let mut overlay = cfg
         .overlay
         .map(|mode| {
             Overlay::start(
                 mode,
-                opts.display
+                cfg.display
                     .as_deref()
                     .context("overlay requires a physical display")?,
                 size,
@@ -396,14 +480,18 @@ fn serve(
             )
         })
         .transpose()?;
-    if opts.interactive {
+    if let Some(obs) = &observer {
+        obs.on_control(ctl.clone());
+    }
+    if read_stdin {
         ctl.interactive();
     }
     let mut exchange = || -> Result<Option<String>> {
-        input.write_all(&(opts.prompt.len() as u32).to_le_bytes())?;
-        input.write_all(opts.prompt.as_bytes())?;
+        input.write_all(&(prompt.len() as u32).to_le_bytes())?;
+        input.write_all(prompt.as_bytes())?;
         let mut credit = [0];
-        let mut remaining = opts.max_actions;
+        let mut remaining = cfg.max_actions;
+        let has_budget = |rem: Option<u16>| rem.is_none_or(|n| n > 0);
         let mut generation = 0;
         let mut instructed = false;
         let mut frame: Option<Instant> = None;
@@ -417,11 +505,11 @@ fn serve(
                 frame = None;
                 source.clear(&mut executor, paused);
                 if let Some(ui) = &mut overlay {
-                    ui.status(paused, opts.execute && instructed && remaining > 0)?;
+                    ui.status(paused, cfg.execute && instructed && has_budget(remaining))?;
                 }
             }
             match credit[0] {
-                b'L' if opts.notify => {
+                b'L' if cfg.notify => {
                     return Ok(Some(String::from_utf8(message(&mut output, 4096)?)?))
                 }
                 b'F' => {
@@ -429,14 +517,14 @@ fn serve(
                         input.write_all(b"P")?;
                         continue;
                     }
-                    if remaining > 0 {
+                    if has_budget(remaining) {
                         if let Some(e) = &mut executor {
                             e.observe();
                         }
                     }
-                    let (mut image, captured) = source.next(client, opts, size)?;
+                    let (mut image, captured) = source.next(client, cfg, size)?;
                     ensure!(image.dimensions() == size, "video dimensions changed");
-                    if opts.overlay == Some(OverlayMode::Controls) {
+                    if cfg.overlay == Some(OverlayMode::Controls) {
                         mask_bar(&mut image);
                     }
                     let Some(text) = ctl.take_prompt(epoch) else {
@@ -446,7 +534,7 @@ fn serve(
                     if text.is_some() {
                         instructed = true;
                         if let Some(ui) = &mut overlay {
-                            ui.status(false, opts.execute && remaining > 0)?;
+                            ui.status(false, cfg.execute && has_budget(remaining))?;
                         }
                         if ctl.cancelled(epoch) {
                             input.write_all(b"P")?;
@@ -467,6 +555,9 @@ fn serve(
                     output.read_exact(&mut serial)?;
                     let value: serde_json::Value =
                         serde_json::from_slice(&message(&mut output, 65536)?)?;
+                    if let Some(obs) = &observer {
+                        obs.on_activity();
+                    }
                     let current = u64::from_le_bytes(serial) == epoch && !ctl.cancelled(epoch);
                     let ok = if !current {
                         false
@@ -478,7 +569,7 @@ fn serve(
                             &mut last_text,
                             &mut std::io::stderr(),
                         )?
-                    } else if opts.execute && instructed && remaining > 0 {
+                    } else if cfg.execute && instructed && has_budget(remaining) {
                         let gesture = Gesture::parse(&value, size, region);
                         let fresh = match (frame.take(), &mut source, &gesture) {
                             (Some(t), _, _) => t.elapsed() < Duration::from_secs(1),
@@ -490,10 +581,12 @@ fn serve(
                             input.write_all(&[0])?;
                             continue;
                         }
-                        remaining -= 1;
+                        if let Some(rem) = &mut remaining {
+                            *rem -= 1;
+                        }
                         let result = gesture.and_then(|gesture| {
                             ensure!(
-                                opts.overlay.is_none() || avoids_bar(&gesture, region),
+                                cfg.overlay.is_none() || avoids_bar(&gesture, region),
                                 "reserved overlay area"
                             );
                             ensure!(!ctl.cancelled(epoch), "cancelled");
@@ -512,16 +605,28 @@ fn serve(
                         }
                         if result.is_err() {
                             source.clear(&mut executor, paused);
+                        } else if let Some(obs) = &observer {
+                            obs.on_action_dispatched();
                         }
-                        eprintln!(
-                            "Gesture {}. {remaining} attempts left.",
-                            if result.is_ok() {
-                                "dispatched"
-                            } else {
-                                "refused"
-                            }
-                        );
-                        if remaining == 0 {
+                        match remaining {
+                            Some(left) => eprintln!(
+                                "Gesture {}. {left} attempts left.",
+                                if result.is_ok() {
+                                    "dispatched"
+                                } else {
+                                    "refused"
+                                }
+                            ),
+                            None => eprintln!(
+                                "Gesture {}.",
+                                if result.is_ok() {
+                                    "dispatched"
+                                } else {
+                                    "refused"
+                                }
+                            ),
+                        }
+                        if remaining == Some(0) {
                             if let Some(ui) = &mut overlay {
                                 ui.status(false, false)?;
                             }
@@ -601,6 +706,7 @@ mod tests {
             unreachable!();
         };
         assert!(!opts.connect && !opts.macos_compat && opts.netns_tun.is_none());
+        assert!(opts.max_actions.is_none());
         assert!(parse(&["--synthetic", "--macos-compat"]).is_err());
         let crate::Cmd::Skydive(opts) =
             parse(&["--synthetic", "--netns-tun", "tun0", "--macos-compat", "--connect"])
@@ -610,6 +716,56 @@ mod tests {
             unreachable!();
         };
         assert_eq!(opts.netns_tun.as_deref(), Some("tun0"));
+    }
+
+    #[test]
+    fn parses_all_daemon_subcommands_without_conflicting_with_oneshot() {
+        use clap::Parser;
+        let parse_raw = |argv: &[&str]| crate::Args::try_parse_from(argv.iter().copied());
+
+        // serve requires one source
+        assert!(parse_raw(&["cua", "skydive", "serve"]).is_err());
+        assert!(parse_raw(&["cua", "skydive", "serve", "--synthetic", "--idle-ttl", "90"]).is_ok());
+        assert!(parse_raw(&[
+            "cua",
+            "skydive",
+            "serve",
+            "--private",
+            "/tmp/priv",
+            "--socket",
+            "/tmp/sky.sock",
+            "--connect",
+            "--execute",
+        ])
+        .is_ok());
+        assert!(parse_raw(&[
+            "cua",
+            "skydive",
+            "serve",
+            "--display",
+            "DP-1",
+            "--netns-tun",
+            "tun0",
+            "--connect",
+            "--execute",
+            "--macos-compat",
+            "--gnome",
+            "--overlay",
+            "controls",
+            "--fps",
+            "15",
+            "--notify",
+        ])
+        .is_ok());
+
+        // control client subcommands
+        assert!(parse_raw(&["cua", "skydive", "send", "--socket", "/tmp/s.sock", "hello"]).is_ok());
+        assert!(parse_raw(&["cua", "skydive", "pause", "--socket", "/tmp/s.sock"]).is_ok());
+        assert!(parse_raw(&["cua", "skydive", "resume"]).is_ok());
+        assert!(parse_raw(&["cua", "skydive", "resume", "--socket", "/tmp/s.sock", "next"]).is_ok());
+        assert!(parse_raw(&["cua", "skydive", "stop"]).is_ok());
+        assert!(parse_raw(&["cua", "skydive", "status", "--json"]).is_ok());
+        assert!(parse_raw(&["cua", "skydive", "shutdown", "--socket", "/tmp/s.sock"]).is_ok());
     }
 
     #[test]

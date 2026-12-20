@@ -6,7 +6,47 @@ type follow-ups. It can show guidance on GNOME, drive a dedicated test
 desktop, or handle a GUI task in the background on a private compositor.
 The model runs remotely. Audio devices are never opened.
 
-## Start locally
+## Idle-standby resident daemon (`cua skydive serve`)
+
+For low-latency follow-up prompts without paying a WebRTC cold-start each
+turn — or for wiring GNOME keyboard shortcuts, launchers, or a future
+voice-to-text / PipeWire push-to-talk daemon — run the resident idle-standby
+daemon:
+
+```sh
+# Starts in 0-FPS standby (no capture, no network sockets)
+cua skydive serve --display DP-1 --idle-ttl 180 --fps 12 \
+  --connect --netns-tun tun0 --macos-compat --gnome --execute
+
+# From another shell, hotkey, or voice-to-text hook:
+cua skydive send 'Open Settings and switch to Dark mode'
+cua skydive send 'Scroll down to Appearance'     # injects into the warm session (0 cold-start)
+cua skydive pause                                 # immediately suspends frames & input
+cua skydive resume 'Close the Settings window'    # resumes with a new prompt
+cua skydive status --json                         # state, idle_secs, session_secs, counters
+cua skydive stop                                  # stops WebRTC, returns to 0-FPS standby
+cua skydive shutdown                              # stops session and exits cleanly
+```
+
+* **Socket & permissions**: defaults to `$XDG_RUNTIME_DIR/kmscua/skydive.sock`
+  (fallback `/tmp/kmscua-<uid>/skydive.sock`), overridable via `--socket` or
+  `KMSCUA_SKYDIVE_SOCK`. The parent directory is `0700` and the socket is
+  `0600`. Stale sockets (`ECONNREFUSED`) are recovered automatically; a live
+  listener fails loudly.
+* **Idle TTL & unlimited sessions**: `serve` runs `cua-skydive --seconds 0`
+  (no arbitrary wall-clock cap) with unlimited actions by default (optional
+  `--max-actions N`). After `--idle-ttl` seconds without prompts, gestures, or
+  annotations (default `180 s`, `0` disables), the daemon stops the child
+  session and drops back to 0-FPS `standby`.
+* **JSONL UDS protocol**: each connection sends one newline-terminated JSON
+  object (≤ 32 KiB, e.g. `{"op":"send","prompt":"..."}`, `{"op":"pause"}`,
+  `{"op":"resume","prompt":...}`, `{"op":"stop"}`, `{"op":"status"}`,
+  `{"op":"shutdown"}`) and receives one JSON line (`{"ok":true,...}` or
+  `{"ok":false,"error":"..."}`), making external hotkey or voice-input hooks
+  trivial to integrate.
+* **Systemd user unit**: see [`packaging/kmscua-skydive.service`](../packaging/kmscua-skydive.service).
+
+## Start locally (one-shot)
 
 [Build or install the client and helper](../README.md#optional-skydive-webrtc-cua-skydive).
 System installs place internal helpers (`cua-skydive`, `kmscua-overlay`) under
@@ -108,9 +148,8 @@ terminal history.
 **`--execute` permits automatic desktop input without a prompt per action.**
 Use it only on a dedicated session with trusted apps. Instructions inside
 screen content can mislead a model. Run the controller in a separate terminal
-outside the shared display, preferably over SSH. For Skydive's streaming
-protocol, `--max-actions` sets an attempt limit for the session (default 40;
-for autonomous agent execution without an action cap, use `cua live --execute`).
+outside the shared display, preferably over SSH. Actions are unlimited by
+default; pass `--max-actions N` if you want an explicit per-session cap.
 
 ```sh
 cua skydive --display DP-1 --gnome --interactive --execute \

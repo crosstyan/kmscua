@@ -145,8 +145,18 @@ video and typed events over WebRTC.
    (`u64` generation + follow-up text + RGBA). Inbound gestures (`A`) and
    drawings (`D`) carry `u64` generation + length-prefixed JSON (≤ 64 KiB) and
    expect a 1-byte `0`/`1` acknowledgement. Optional final `L` carries a label
-   (≤ 4096 B) for `--notify`.
-2. **Network transports (all fail-closed, zero host IP leaks)**:
+   (≤ 4096 B) for `--notify`. Passing `--seconds 0` removes the fixed
+   wall-clock timer for resident sessions.
+2. **Idle-standby resident daemon (`crates/cua/src/live/skydive/daemon.rs`)**:
+   `cua skydive serve` listens on a `0600` JSONL Unix socket
+   (`$XDG_RUNTIME_DIR/kmscua/skydive.sock` / `KMSCUA_SKYDIVE_SOCK`) in 0-FPS
+   `standby`. `send` wakes a warm `--managed --interactive --seconds 0`
+   session (or injects a follow-up with zero WebRTC cold-start), while
+   `pause`/`resume`/`stop`/`status`/`shutdown` control the lifecycle over
+   single-line JSONL — a clean seam for GNOME shortcuts, launchers, or future
+   voice-to-text / PipeWire push-to-talk. After `--idle-ttl` seconds of
+   inactivity (default `180 s`), the daemon drops back to 0-FPS `standby`.
+3. **Network transports (all fail-closed, zero host IP leaks)**:
    * **Loopback simulator** (default without `--connect`): local WebRTC peer,
      no credentials or network.
    * **Mixed proxy** (`KMSCUA_SKYDIVE_PROXY=127.0.0.1:PORT`): HTTPS CONNECT for

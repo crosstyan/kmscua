@@ -1,0 +1,36 @@
+# Example systemd user service for the idle-standby `cua skydive serve` daemon.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/kmscua-skydive.service ~/.config/systemd/user/
+#   # Edit --display / --private / --netns-tun / --connect / --execute below.
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now kmscua-skydive.service
+#
+# Control from a shell, GNOME shortcut, launcher, or voice-to-text hook:
+#   cua skydive send "Click the Build button"
+#   cua skydive status
+#   cua skydive pause
+#   cua skydive resume "Actually open Settings instead"
+#   cua skydive stop
+
+[Unit]
+Description=kmscua Skydive idle-standby resident daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Default socket is $XDG_RUNTIME_DIR/kmscua/skydive.sock (override with KMSCUA_SKYDIVE_SOCK or --socket).
+# Uncomment and set for hosted WebRTC via local proxy or Cage L3 TUN:
+# Environment=KMSCUA_SKYDIVE_PROXY=127.0.0.1:36101
+# Environment=KMSCUA_SKYDIVE_TUN=tun0
+# Environment=KMSCUA_SKYDIVE_STUN=74.125.250.129:19302
+#
+# Starts in 0-FPS standby; wakes on `cua skydive send` and returns to standby after --idle-ttl seconds.
+# Add --connect --macos-compat --gnome [--execute] [--overlay controls|ink] for hosted sessions.
+ExecStart=/usr/local/bin/cua skydive serve --display DP-1 --idle-ttl 180 --fps 12
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
