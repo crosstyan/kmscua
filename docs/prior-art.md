@@ -162,7 +162,7 @@ kmscua uses the parallel box filter for the integer part of the reduction and
 Recorded in [vendor-tool-shapes.md](vendor-tool-shapes.md). kmscua's MCP surface copies the
 Claude family verbatim; the Codex family is in [TODO.md](../TODO.md).
 
-## Live planners, Decision APIs, and Cage L3 WebRTC (2026-12)
+## Live planners, Decision APIs, Skydive, and Cage L3 WebRTC (2026-12)
 
 Later work extended kmscua from a low-level MCP/CLI driver into a three-tier
 perception-and-control runner (`cua live`, `cua decide`) and an optional
@@ -181,13 +181,36 @@ WebRTC transport (`cua skydive`):
   zero-output-token structured probability APIs (`POST /v1beta/decisions` on
   Gemini, `POST /v1/decisions` on OpenAI), also exposed directly as
   `cua decide`.
-- **Pion WebRTC (`pion/webrtc`) & Cage L3 (`crosstyan/caisson` `cage-l3d` v2)**:
-  `cua-skydive` pairs `opendyv`'s protocol with an optional Go
-  [Pion](https://github.com/pion/webrtc) peer (`cua-pion`) and fail-closed
-  direct TUN mode (`--netns-tun tun0`). Running inside a
-  [caisson](https://github.com/crosstyan/caisson) `cage-l3d` v2 namespace
-  carries ICE/STUN/DTLS directly over `tun0` without an inner SOCKS proxy or
-  SSH exit, leveraging `cage-l3d`'s protocol-split L3 design (RFC 8290
-  FQ-CoDel, RFC 8899 size-aware UDP probing, and pure L3 transport motivated
-  by *CalcuLatency* (USENIX Security '24) and *Cross-layer RTTs* (NDSS '25);
-  see `caisson`'s [`docs/REFERENCES.md`](https://github.com/crosstyan/caisson/blob/main/docs/REFERENCES.md)).
+- **OpenAI Skydive** ([announcement, Dec 14, 2026](https://openai.com/index/meet-skydive/)):
+  showed that replacing screenshot-polling loops with continuous LiveKit WebRTC
+  video (H.264/H.265) + Opus audio and DataChannel batched JSON commands
+  (`move`, `click`, `drag`, `type`, `hotkey`, `launch`) cuts end-to-end OSWorld
+  latency dramatically (~11 min to ~2 min). Key architectural details documented
+  across public teardowns include multi-display frame packing with a frame
+  generation fence to drop stale coordinates, a 3-process client split
+  (Electron host, lightweight hotkey Helper, native Swift+Metal capture/input
+  app), immediate human takeover + double-Esc killswitch, and pure-video live
+  sessions alongside pruned incremental AXTree diffing paths in
+  `ComputerUseCore`:
+  - [ThallesP reverse-engineering gist](https://gist.github.com/ThallesP/4b3712cf25027ec93bdf7c942d3e6df8) ([X thread](https://x.com/thallescomumh/status/2132836197747642619))
+  - gaocegege / Gao Chenyan static analysis ([Huxiu write-up](https://www.huxiu.com/article/4914156.html) & [Folkbench deep dive](https://folkbench.com/en/research/openai-skydive-realtime-cua-architecture))
+  - skychx ([Architecture Breakdown](https://supercodepower.com/en/openai-skydive))
+  - Tahir Nazir ([How OpenAI Skydive Works](https://www.its-tahir.com/blog/how-openai-skydive-works))
+  - Boris Tseitlin ([Putting OpenAI Skydive in Context](https://borisagain.substack.com/p/the-future-is-real-time-action-putting))
+  - PastAGI ([Latency Budget Teardown](https://pastagi.com/engineering/openai-skydive-latency-teardown/))
+- **Open-source Skydive-era & dual-brain cousins**:
+  - **Open Skydive** (SJTU & Fudan Valen Team): [GitHub](https://github.com/Valen-Team/open-skydive) · [Paper PDF](https://github.com/Valen-Team/open-skydive/blob/main/assets/Open-Skydive.pdf) — dual-brain desktop agent pairing a 4B fast decision model (`Valen-CUA-Preview`) with a planner.
+  - **Freefall** (`@WalidBou07`): MIT-licensed change-gated `ScreenCaptureKit` frame sender with a fast decision model + planner.
+  - **Opensky**: cross-platform Electron open-source alternative (macOS, Windows, Linux).
+  - **[OpenSkydive Ecosystem](https://openskydive.ai/ecosystem/)**: catalogs third-party Rust clients for Skydive (`opendyv`, `colonelpanic8/freefall`, `OpenDive`).
+- **Native Rust WebRTC (`webrtc 0.21` / `rtc 0.21`), legacy Pion (`pion/webrtc`), & Cage L3 (`caisson` / `cage-l3d` v2, currently closed-source)**:
+  `cua-skydive` pairs `opendyv`'s protocol with fail-closed direct TUN mode
+  (`--netns-tun tun0`). Running inside a `caisson` (`cage` / `cage-l3d` v2,
+  currently closed-source) L3 egress namespace carries ICE/STUN/DTLS directly
+  over `tun0` with **native single-binary Rust `cua-skydive`** (4/4 verified
+  across `ft` MTU 1492 and `irv` MTU 1420), leveraging `cage-l3d`'s
+  protocol-split L3 design (RFC 8290 FQ-CoDel, RFC 8899 size-aware UDP
+  probing, and pure L3 transport motivated by *CalcuLatency* (USENIX Security
+  '24) and *Cross-layer RTTs* (NDSS '25)). Both `--exit` (remote SSH exit peer)
+  and `--pion` (local Go [Pion](https://github.com/pion/webrtc) helper) remain
+  available only as deprecated legacy fallbacks.

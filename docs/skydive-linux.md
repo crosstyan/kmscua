@@ -39,10 +39,13 @@ confirmation ends the session. The service may impose a shorter lifetime.
 
 ## Connect over direct Cage L3 TUN (recommended)
 
-Inside a fail-closed Cage L3 egress namespace (`cage-l3d` v2 on `ft-egress` or
-`egress`/`irv`), `cua-skydive` supports direct WebRTC UDP + HTTPS signaling
-over `tun0` with **zero `--exit` SSH relay, zero inner `mihomo`, and zero
-`tun2socks`**:
+Inside a fail-closed Cage L3 egress namespace (`caisson` / `cage-l3d` v2 —
+currently closed-source — on `ft-egress` or `egress`/`irv`), **native
+single-binary Rust `cua-skydive` (`webrtc 0.21` / `rtc 0.21`, without
+`--pion`)** supports direct WebRTC UDP + HTTPS signaling over `tun0`. Both
+`--exit` (remote SSH exit peer: `cua-pion-ssh` / `cua-pion-exit-v1`) and
+`--pion` (local Go `cua-pion` helper) are deprecated legacy fallbacks when
+running over `cage-l3d` v2 `tun0` (no inner `mihomo`, no `tun2socks`):
 
 ```sh
 # Offline STUN + offer check inside ft-egress (no ChatGPT sign-in)
@@ -52,12 +55,12 @@ sudo ip netns exec ft-egress /usr/bin/setpriv \
   KMSCUA_SKYDIVE_STUN=74.125.250.129:19302 \
   sh skydive/check-tunnel.sh
 
-# Hosted setup-only check directly over tun0 (stops at session.created; no media)
+# Hosted setup-only check directly over tun0 with native Rust WebRTC (stops at session.created; no media)
 sudo ip netns exec ft-egress /usr/bin/setpriv \
   --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
   /usr/bin/env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin \
   KMSCUA_SKYDIVE_STUN=74.125.250.129:19302 \
-  /usr/local/libexec/kmscua/cua-skydive --netns-tun tun0 --pion --macos-compat \
+  /usr/local/libexec/kmscua/cua-skydive --netns-tun tun0 --macos-compat \
   --connect --check-connection
 ```
 
@@ -66,13 +69,17 @@ packet: it validates interface name syntax, sysfs TUN type (`65534`), exclusive
 single `default dev <IFACE>` IPv4 route, binds UDP strictly to `<iface_ip>:0`,
 and verifies `ip -4 route get` per candidate stays on `<IFACE>`.
 
-## Fallback: connect through a trusted SSH exit
+## Deprecated legacy fallbacks (`--pion` & `--exit`)
 
-When a direct Cage L3 TUN namespace is not available and a local SOCKS5 UDP
-proxy cannot carry WebRTC, use `--exit <SSH_ALIAS>`. The [exit setup](skydive-exit.md)
-covers deployment and required environment variables. The workstation keeps
-ChatGPT sign-in and signaling local; the pinned exit handles WebRTC and sees
-the video, prompts, and events.
+Both `--pion` (local Go `cua-pion` helper) and `--exit <SSH_ALIAS>` (remote
+SSH exit peer: `cua-pion-ssh` / `cua-pion-exit-v1`) are **deprecated legacy
+fallbacks** now that native Rust `cua-skydive` (`webrtc 0.21` / `rtc 0.21`)
+connects reliably over `caisson` / `cage-l3d` v2 `tun0`. Keep `--exit` only
+when a direct L3 TUN namespace is unavailable and a local SOCKS5 UDP proxy
+cannot carry WebRTC. The [exit setup](skydive-exit.md) covers deployment and
+required environment variables; the workstation keeps ChatGPT sign-in and
+signaling local while the pinned exit handles WebRTC and sees the video,
+prompts, and events.
 
 ```sh
 /usr/local/libexec/kmscua/cua-skydive --pion --exit "$alias_name" --check-proxy
@@ -162,12 +169,14 @@ private seat; use stdin (`:stop`) to stop it.
 
 ## What has been tested
 
-* **Direct Cage L3 TUN hosted setup checks (2026-12-20)**:
-  `cua-skydive --netns-tun tun0 --pion --macos-compat --connect --check-connection`
-  reached `ICE connected → DTLS connected → data channel open → session.created`
-  directly over `cage-l3d` v2 on both `ft` (`4.36 s`, MTU 1492) and `irv`
-  (`4.73 s`, MTU 1420), with 0 unmatched datagrams and no SSH exit or inner
-  proxy ([field notes](field-notes-skydive.md#testing-through-cage-openvpn-and-direct-tun-2026-12-19-to-2026-12-20)).
+* **Direct Cage L3 v2 TUN hosted setup checks (2026-12-20)**:
+  **native single-binary Rust `cua-skydive`** (`webrtc 0.21` / `rtc 0.21`,
+  **without `--pion`**) passed **4/4** (`data channel open → Skydive connected
+  → Session confirmed`, zero stream-0 stalls, zero unmatched datagrams)
+  directly over `caisson` / `cage-l3d` v2 `tun0` on both `ft` (`4.65 s` &
+  `4.45 s`, MTU 1492) and `irv` (`5.90 s` & `4.42 s`, MTU 1420), alongside
+  legacy `--pion` (`4.36 s` `ft`, `4.73 s` `irv`)
+  ([field notes](field-notes-skydive.md#testing-through-cage-openvpn-and-direct-tun-2026-12-19-to-2026-12-20)).
 * **Hosted Scanout Lab (2026-12-20)**: two full runs on isolated Sway desktops
   matched orientations, identified intact row strides, typed answers, and read
   back run IDs ([field notes](field-notes-skydive.md#hosted-scanout-lab-2026-12-20)).

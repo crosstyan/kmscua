@@ -110,6 +110,7 @@ See [docs/virtual-desktop.md](docs/virtual-desktop.md).
 
 ```sh
 cua [--private DIR | --socket PATH] doctor | status | displays | cursor | focused
+cua providers [--config PATH] [--json]
 cua screenshot [-o shot.png] [--max-side 1280] [--jpeg] [--no-cursor] [--region x,y,w,h]
 cua click X Y [--button primary|secondary|left|right|middle] [--count 2]
 cua move X Y | drag X1 Y1 X2 Y2 | scroll X Y --dy 3
@@ -159,12 +160,21 @@ the primary button.
 desktop control over a physical monitor (`--display`), private desktop
 (`--private`), or static reference image (`--image`, guidance only):
 
-* **Providers**: `--provider openai-compat | responses | anthropic | gemini`
-  with sensible default endpoints (`--endpoint` is optional). API keys map
-  automatically from `KMSCUA_API_KEY`, or provider env vars
-  (`GOOGLE_AI_API_KEY` / `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `OPENAI_KEY_KMSCUA` / `OPENAI_API_KEY`). Proxy variables
-  (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) are forwarded cleanly.
+* **Providers & Config (`~/.config/kmscua/providers.toml`)**: configure custom
+  or built-in providers (`gemini`, `openai`, `responses`, `openai-compat`,
+  `anthropic`) and default `[roles]` in `~/.config/kmscua/providers.toml`
+  (overridable via `--config <PATH>` or `KMSCUA_CONFIG`; template at
+  [docs/providers.example.toml](docs/providers.example.toml)). Inspect active
+  roles, endpoints, and key status without printing secrets via `cua providers`
+  (or `cua providers --json`). Select models with `--model provider/model`
+  (splitting on the first `/` only when the prefix matches a configured or
+  built-in provider, so slashed IDs like `redpill/org/model` work) or omit
+  `--model` to use `[roles].planner`. Key precedence: `KMSCUA_API_KEY` (or
+  `KMSCUA_DECISION_API_KEY` for deciders) → provider `api_key` / `api_key_env`
+  → standard protocol env vars (`GEMINI_API_KEY` / `GOOGLE_AI_API_KEY`,
+  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`). Proxy variables
+  (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) are forwarded cleanly; the worker
+  runs with a cleared environment and receives only the single resolved key.
 * **L0 64×36 Rec.601 Luma Grid**: post-action settling polls up to 6×150 ms
   and exits early once pixels stabilize (≤ 1 changed cell). Quiet screens do
   *not* abort — `cua live` records `submitted_screen_unchanged` (with a stall
@@ -187,16 +197,16 @@ desktop control over a physical monitor (`--display`), private desktop
   protocol.
 
 ```sh
-# Guidance on a static image
-cua live --image panel.png --provider gemini --model gemini-3.8-flash \
+# Guidance on a static image using a provider/model selector
+cua live --image panel.png --model gemini/gemini-3.8-flash \
   'Where is the Apply button?'
 
 # Autonomous execution on a private Sway desktop with L1 completion verification
 cua live --private /tmp/priv-demo --execute \
-  --provider gemini --model gemini-3.8-flash --decider gemini \
+  --model gemini/gemini-3.8-flash --decider gemini \
   'Type Hello in the notes field and press Enter'
 
-# Wait for a visual condition, then exit 0
+# Wait for a visual condition (uses [roles].decider or defaults to gemini), then exit 0
 cua live --display DP-1 --decider openai \
   --watch 'The build progress bar has disappeared and Passed is visible' --watch-only
 ```
@@ -204,11 +214,12 @@ cua live --display DP-1 --decider openai \
 ### Visual & Text Decision Queries (`cua decide`)
 
 Zero-output-token structured probability judgments using Gemini
-(`gemini-decision-2`) or OpenAI (`gpt-6-luna`) decision APIs:
+(`gemini-decision-2`) or OpenAI (`gpt-6-luna`) decision APIs (defaults from
+`[roles].decider` in `providers.toml`, or `gemini` when unset):
 
 ```sh
 # Screenshot active desktop (or --private DIR / --display DP-1 / --image file.png / --no-image)
-cua --private /tmp/priv-demo decide --provider gemini \
+cua --private /tmp/priv-demo decide --model gemini/gemini-decision-2 \
   -q ready='Is the login form visible and ready for input?' \
   -c state:idle,loading,error='What is the current application state?' \
   --json
@@ -219,12 +230,14 @@ cua --private /tmp/priv-demo decide --provider gemini \
 Streams CPU-encoded H.264 and typed instructions over WebRTC against a local
 simulator (default) or hosted Skydive (`--connect`, using Codex ChatGPT
 sign-in). Supports `--synthetic`, `--display`, `--private`, `--interactive`,
-`--overlay controls|ink`, `--execute`, `--pion` (Go Pion peer), fail-closed
-direct Cage L3 v2 TUN routing (`cua-skydive --netns-tun tun0` /
-`KMSCUA_SKYDIVE_TUN`, verified end-to-end on both `ft` and `irv` with zero
-inner `mihomo`, zero `tun2socks`, and zero SSH exit), and `--exit SSH_ALIAS`
-as an SSH fallback ([docs/skydive-exit.md](docs/skydive-exit.md)). See
-[docs/skydive-linux.md](docs/skydive-linux.md) and
+`--overlay controls|ink`, `--execute`, and fail-closed direct L3 TUN routing
+(`cua-skydive --netns-tun tun0` / `KMSCUA_SKYDIVE_TUN` — **native
+single-binary Rust `webrtc 0.21` / `rtc 0.21`** verified 4/4 inside `caisson`
+/ `cage-l3d` v2 namespaces, currently closed-source, with zero remote SSH
+exit, zero inner `mihomo`, and zero `tun2socks`). Both `--pion` (local Go
+`cua-pion` helper) and `--exit SSH_ALIAS` (remote SSH exit peer;
+[docs/skydive-exit.md](docs/skydive-exit.md)) remain available as deprecated
+legacy fallbacks. See [docs/skydive-linux.md](docs/skydive-linux.md) and
 [docs/field-notes-skydive.md](docs/field-notes-skydive.md).
 
 ```sh
@@ -281,6 +294,7 @@ crates/cua       client binary `cua` + library `kmscua_mcp`
   src/libexec.rs         helper resolver (KMSCUA_LIBEXEC_DIR -> sibling -> libexec)
   src/mcp.rs             MCP stdio server (rmcp), coordinate mapping, wait/record extras
   src/live.rs            autonomous vision-action loop (--execute, --decider, --watch)
+  src/live/config.rs     providers.toml loader, provider/model resolver, `cua providers`
   src/live/luma.rs       L0 64×36 Rec.601 luma dirty-grid
   src/live/decide.rs     standalone `cua decide` CLI
   src/live/worker.rs     Go cua-planner JSONL bridge (plan + decide)

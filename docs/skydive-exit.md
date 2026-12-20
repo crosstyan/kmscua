@@ -1,12 +1,20 @@
-# Run the Skydive WebRTC peer on a trusted SSH exit
+# Run the Skydive WebRTC peer on a trusted SSH exit (deprecated legacy fallback)
 
-Use this optional fallback transport when a direct Cage L3 TUN namespace
-(`--netns-tun tun0`, see [docs/skydive-linux.md](skydive-linux.md#connect-over-direct-cage-l3-tun-recommended))
-is not available and the local SOCKS5 UDP path cannot carry WebRTC. The
-workstation keeps sign-in, signaling, capture, encoding, and input decisions.
-The [exit peer](../skydive/pion/network_exit.go) terminates WebRTC. **Its
-operator can see the shared screen, prompt, events, and SDP.** Choose an exit
-you trust with all of them.
+> **Deprecated legacy fallback:** Now that **native single-binary Rust
+> `cua-skydive` (`webrtc 0.21` / `rtc 0.21`, without `--pion`)** connects
+> reliably (`4/4` verified) over direct L3 TUN (`--netns-tun tun0` inside
+> `caisson` / `cage-l3d` v2, currently closed-source; see
+> [docs/skydive-linux.md](skydive-linux.md#connect-over-direct-cage-l3-tun-recommended)),
+> **both** `--exit` (remote SSH exit peer: `cua-pion-ssh` /
+> `cua-pion-exit-v1`) **and** `--pion` (local Go `cua-pion` helper) are
+> deprecated legacy fallbacks.
+
+Use this fallback only when a direct L3 TUN namespace is unavailable and a
+local SOCKS5 UDP proxy cannot carry WebRTC. With `--exit`, the workstation
+keeps sign-in, signaling, capture, encoding, and input decisions; the
+[exit peer](../skydive/pion/network_exit.go) terminates WebRTC. **Its operator
+can see the shared screen, prompt, events, and SDP.** Choose an exit you trust
+with all of them.
 
 The normal Go build stays on loopback. Only the `kmscua_exit` build can bind
 a public socket. It runs for one session over SSH with the same KSP1 setup and

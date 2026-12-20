@@ -78,19 +78,26 @@ tunnel and received a scripted `session.created`.
 added fail-closed `--netns-tun <IFACE>` (env `KMSCUA_SKYDIVE_TUN`), validating
 sysfs TUN type (`65534`), exclusive `default dev <IFACE>` IPv4 route, and
 per-candidate route pinning without needing a temporary inner Mihomo proxy.
-Running unprivileged via `setpriv` inside `cage-l3d` v2 egress namespaces
-(`ft-egress` and `egress`/`irv`), with zero `--exit` SSH relay, zero inner
-Mihomo, and zero `tun2socks`:
+Running unprivileged via `setpriv` inside `caisson` / `cage-l3d` v2 (currently
+closed-source) egress namespaces (`ft-egress` and `egress`/`irv`), with zero
+remote `--exit` SSH relay, zero inner Mihomo, and zero `tun2socks`:
 
-| Instance / namespace | `tun0` MTU | Check | Result | Time | Datagrams sent / recv | Unmatched |
+| Instance / namespace | `tun0` MTU | Stack & command | Result | Time | Datagrams sent / recv | Unmatched |
 |---|---:|---|---|---:|---|---:|
 | `ft` (`ft-egress`) | 1492 | `skydive/check-tunnel.sh` | STUN + clean `srflx` offer | — | — | 0 |
-| `ft` (`ft-egress`) | 1492 | `--netns-tun tun0 --pion --macos-compat --connect --check-connection` | `EXIT=0`, `session.created` | 4.36 s | 23 / 24 (last ICE RTT 366 ms) | 0 |
-| `irv` (`egress`) | 1420 | `--netns-tun tun0 --pion --macos-compat --connect --check-connection` | `EXIT=0`, `session.created` | 4.73 s | 25 / 25 | 0 |
+| `ft` (`ft-egress`) | 1492 | Native Rust `cua-skydive` (no `--pion`), run 1 | `EXIT=0`, `Session confirmed` | 4.65 s | 17 / 22 | 0 |
+| `ft` (`ft-egress`) | 1492 | Native Rust `cua-skydive` (no `--pion`), run 2 | `EXIT=0`, `Session confirmed` | 4.45 s | 19 / 26 | 0 |
+| `irv` (`egress`) | 1420 | Native Rust `cua-skydive` (no `--pion`), run 1 | `EXIT=0`, `Session confirmed` | 5.90 s | 22 / 27 | 0 |
+| `irv` (`egress`) | 1420 | Native Rust `cua-skydive` (no `--pion`), run 2 | `EXIT=0`, `Session confirmed` | 4.42 s | 18 / 24 | 0 |
+| `ft` (`ft-egress`) | 1492 | Legacy Go Pion (`--pion`) | `EXIT=0`, `session.created` | 4.36 s | 23 / 24 (last ICE RTT 366 ms) | 0 |
+| `irv` (`egress`) | 1420 | Legacy Go Pion (`--pion`) | `EXIT=0`, `session.created` | 4.73 s | 25 / 25 | 0 |
 
-Both hosted checks completed `ICE connected → DTLS connected → data channel
-open → Pion confirmed session.created` (setup-only, no media or prompt)
-directly over `tun0`.
+Native single-binary Rust `cua-skydive` (`webrtc 0.21` / `rtc 0.21`, without
+`--pion`) passed **4/4** (`data channel open → Skydive connected → Session
+confirmed`, setup-only, no media or prompt, zero stream-0 stalls, zero
+unmatched datagrams) directly over `tun0`. Both `--exit` (remote SSH exit
+peer) and `--pion` (`cua-pion` Go helper) are now deprecated legacy fallbacks
+when running over `cage-l3d` v2 `tun0`.
 
 ## Isolating the platform rejection (2026-12-19)
 
