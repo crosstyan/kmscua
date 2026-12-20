@@ -2,6 +2,7 @@
 //! A worker proposes operations over JSONL and has no protocol for issuing daemon requests.
 
 mod action;
+pub(crate) mod config;
 mod control;
 pub(crate) mod decide;
 #[cfg(feature = "live-stream")]
@@ -26,6 +27,7 @@ use serde_json::json;
 use tokio::runtime::Runtime;
 
 use action::Prepared;
+use config::LoadedConfig;
 use control::Control;
 use frame::Source;
 use luma::LumaGrid;
@@ -41,19 +43,18 @@ const MAX_VERIFIER_OVERRIDES: u32 = 2;
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
-    /// Full provider URL (optional; defaults to the provider's standard API endpoint).
+    /// Path to providers.toml (or KMSCUA_CONFIG).
+    #[arg(long, env = "KMSCUA_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Full provider URL (optional; defaults to provider config or protocol standard URL).
     #[arg(long)]
     endpoint: Option<String>,
-    /// Vision model served by this provider (required unless --watch-only).
+    /// Vision model or `provider/model` selector (defaults from [roles].planner when omitted).
     #[arg(long)]
     model: Option<String>,
-    /// Planner provider protocol.
-    #[arg(
-        long,
-        default_value = "openai-compat",
-        value_parser = ["openai-compat", "responses", "anthropic", "gemini"]
-    )]
-    provider: String,
+    /// Provider name (from providers.toml or built-in openai-compat|responses|anthropic|gemini|openai).
+    #[arg(long)]
+    provider: Option<String>,
     /// Trusted planner executable (defaults to resolved cua-planner).
     #[arg(long)]
     worker: Option<PathBuf>,
@@ -81,14 +82,14 @@ pub(crate) struct Options {
     /// Maximum planner turns, including inspections and observation requests.
     #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..=256))]
     max_steps: u32,
-    /// L1 decision provider for --watch triggers and done verification.
-    #[arg(long, value_parser = ["gemini", "openai"])]
+    /// L1 decision provider name or `provider/model` for --watch triggers and done verification.
+    #[arg(long)]
     decider: Option<String>,
     /// Override the L1 decider model.
-    #[arg(long, requires = "decider")]
+    #[arg(long)]
     decider_model: Option<String>,
     /// Override the L1 decider endpoint URL.
-    #[arg(long, requires = "decider")]
+    #[arg(long)]
     decider_endpoint: Option<String>,
     /// Wait until this visual condition is met (via L1 decider) before proceeding.
     #[arg(long, value_name = "CONDITION")]
@@ -356,12 +357,6 @@ fn run_watch(
 }
 
 pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -> Result<()> {
-    if opts.watch.is_some() {
-        ensure!(
-            opts.decider.is_some(),
-            "--watch requires --decider <gemini|openai>"
-        );
-    }
     if private_dir.is_some() {
         ensure!(
             opts.overlay.is_none(),
@@ -378,37 +373,62 @@ pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -
     if opts.takeover {
         ensure!(opts.display.is_some(), "--takeover requires --display");
     }
-    if opts.lookback.is_some() {
-        ensure!(
-            opts.provider == "responses" && opts.model.as_deref() == Some("gpt-6.3-astra"),
-            "--lookback requires --provider responses --model gpt-6.3-astra"
-        );
-    }
+
+    let providers_cfg = LoadedConfig::load(opts.config.as_deref())?;
     let mut prompt = if opts.watch_only {
         opts.prompt.clone().unwrap_or_default()
     } else {
-        let p = opts
-            .prompt
+        opts.prompt
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("supply a goal")?;
+            .context("supply a goal")?
+            .to_owned()
+    };
+
+    let planner = if opts.watch_only {
+        None
+    } else {
+        Some(providers_cfg.resolve_planner(
+            opts.provider.as_deref(),
+            opts.model.as_deref(),
+            opts.endpoint.as_deref(),
+        )?)
+    };
+    if opts.lookback.is_some() {
+        let p = planner
+            .as_ref()
+            .context("--lookback requires a planner session")?;
         ensure!(
-            opts.model.as_deref().is_some_and(|m| !m.trim().is_empty()),
-            "--model is required unless --watch-only"
+            p.api == "responses" && p.model == "gpt-6.3-astra",
+            "--lookback requires --provider responses --model gpt-6.3-astra"
         );
-        p.to_owned()
+    }
+    let want_decider = opts.decider.is_some()
+        || opts.decider_model.is_some()
+        || opts.decider_endpoint.is_some()
+        || opts.watch.is_some();
+    let decider = if want_decider {
+        Some(providers_cfg.resolve_decider(
+            opts.decider.as_deref(),
+            opts.decider_model.as_deref(),
+            opts.decider_endpoint.as_deref(),
+        )?)
+    } else {
+        None
     };
 
     let source = Source::open(client, private_dir, opts)?;
     let worker_cfg = WorkerConfig {
         worker: opts.worker.clone(),
-        provider: (!opts.watch_only).then(|| opts.provider.clone()),
-        model: (!opts.watch_only).then(|| opts.model.clone()).flatten(),
-        endpoint: (!opts.watch_only).then(|| opts.endpoint.clone()).flatten(),
-        decider_provider: opts.decider.clone(),
-        decider_model: opts.decider_model.clone(),
-        decider_endpoint: opts.decider_endpoint.clone(),
+        provider: planner.as_ref().map(|p| p.api.clone()),
+        model: planner.as_ref().map(|p| p.model.clone()),
+        endpoint: planner.as_ref().and_then(|p| p.endpoint.clone()),
+        api_key: planner.as_ref().and_then(|p| p.api_key.clone()),
+        decider_provider: decider.as_ref().map(|d| d.decision_api.clone()),
+        decider_model: decider.as_ref().and_then(|d| d.model.clone()),
+        decider_endpoint: decider.as_ref().and_then(|d| d.endpoint.clone()),
+        decision_api_key: decider.as_ref().and_then(|d| d.api_key.clone()),
     };
     let mut worker = Worker::start(&worker_cfg)?;
 
@@ -551,7 +571,7 @@ pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -
         }
 
         if d.done {
-            if opts.execute && opts.decider.is_some() && verifier_overrides < MAX_VERIFIER_OVERRIDES {
+            if opts.execute && decider.is_some() && verifier_overrides < MAX_VERIFIER_OVERRIDES {
                 let latest = source.grab(source.full)?;
                 let q = [Question {
                     name: "goal_completed".into(),

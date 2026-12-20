@@ -8,11 +8,15 @@ use anyhow::{ensure, Context, Result};
 use kmscua_mcp::Backend;
 use kmscua_proto::{ImageFormat, Request, Status};
 
+use super::config::LoadedConfig;
 use super::frame;
 use super::worker::{ChoiceOption, Question, Worker, WorkerConfig};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Options {
+    /// Path to providers.toml (or KMSCUA_CONFIG).
+    #[arg(long, env = "KMSCUA_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
     /// Capture one display connector by name (from `cua displays`).
     #[arg(long, conflicts_with_all = ["image", "no_image"])]
     display: Option<String>,
@@ -22,13 +26,13 @@ pub(crate) struct Options {
     /// Send a text-only decision request without capturing a screenshot.
     #[arg(long, conflicts_with_all = ["display", "image"])]
     no_image: bool,
-    /// Decision API provider.
-    #[arg(long, default_value = "gemini", value_parser = ["gemini", "openai"])]
-    provider: String,
-    /// Override the provider's default decision model.
+    /// Decision provider name (from providers.toml or built-in gemini|openai).
+    #[arg(long)]
+    provider: Option<String>,
+    /// Decision model (or `provider/model` selector; defaults from providers.toml).
     #[arg(long)]
     model: Option<String>,
-    /// Override the provider's default decision endpoint URL.
+    /// Override the provider's decision endpoint URL.
     #[arg(long)]
     endpoint: Option<String>,
     /// Trusted planner/decider executable (defaults to resolved cua-planner).
@@ -178,6 +182,13 @@ fn capture_image(backend: Option<&dyn Backend>, opts: &Options) -> Result<Option
 
 pub(crate) fn run(backend: Option<&dyn Backend>, opts: &Options) -> Result<()> {
     let questions = parse_questions(&opts.predicates, &opts.choices)?;
+    let providers_cfg = LoadedConfig::load(opts.config.as_deref())?;
+    let resolved = providers_cfg.resolve_decider(
+        opts.provider.as_deref(),
+        opts.model.as_deref(),
+        opts.endpoint.as_deref(),
+    )?;
+
     let jpeg = capture_image(backend, opts)?;
     let context = if opts.context.trim().is_empty() {
         ensure!(
@@ -194,9 +205,11 @@ pub(crate) fn run(backend: Option<&dyn Backend>, opts: &Options) -> Result<()> {
         provider: None,
         model: None,
         endpoint: None,
-        decider_provider: Some(opts.provider.clone()),
-        decider_model: opts.model.clone(),
-        decider_endpoint: opts.endpoint.clone(),
+        api_key: None,
+        decider_provider: Some(resolved.decision_api),
+        decider_model: resolved.model,
+        decider_endpoint: resolved.endpoint,
+        decision_api_key: resolved.api_key,
     };
     let mut worker = Worker::start(&cfg)?;
     let result = worker.decide(context, jpeg.as_deref(), &questions)?;

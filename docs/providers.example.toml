@@ -1,0 +1,45 @@
+# Example kmscua provider configuration.
+# Copy to ~/.config/kmscua/providers.toml (or pass --config / KMSCUA_CONFIG).
+# Inspect resolved entries and key status with: cua providers [--json]
+#
+# Use `chmod 600 ~/.config/kmscua/providers.toml` if storing literal api_key
+# values, or prefer `api_key_env` so secrets stay out of the file.
+
+[roles]
+# Default `provider/model` selectors when --model / --provider are omitted.
+planner = "gemini/gemini-3.8-flash"
+decider = "gemini/gemini-decision-2"
+
+[providers.gemini]
+api = "gemini"
+decision_api = "gemini"
+default_model = "gemini-3.8-flash"
+decision_model = "gemini-decision-2"
+api_key_env = "GEMINI_API_KEY"
+
+[providers.openai]
+api = "responses"
+decision_api = "openai"
+default_model = "gpt-5.4-mini"
+decision_model = "gpt-6-luna"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.anthropic]
+api = "anthropic"
+default_model = "claude-sonnet-4-6"
+api_key_env = "ANTHROPIC_API_KEY"
+
+# Custom OpenAI-compatible remote provider
+[providers.deepseek]
+api = "openai-compat"
+base_url = "https://api.deepseek.com/v1/chat/completions"
+default_model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"
+
+# Local unauthenticated OpenAI-compatible server (Ollama)
+[providers.ollama]
+api = "openai-compat"
+base_url = "http://127.0.0.1:11434/v1/chat/completions"
+default_model = "qwen2.5-vl:7b"
+# Empty literal disables fallback to OPENAI_API_KEY
+api_key = ""

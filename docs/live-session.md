@@ -41,9 +41,14 @@ model credentials, prompts, or network sockets.
   (`live/overlay.rs`).
 * **Go worker (`worker/`, installed to `libexec/kmscua/cua-planner`)**: one
   child process per session over stdin/stdout JSONL with a cleared environment
-  (only explicit proxy vars and mapped `KMSCUA_API_KEY` /
-  `KMSCUA_DECISION_API_KEY`). Immediately unsets key env vars on startup and
-  zeroes key byte slices on shutdown.
+  (only explicit proxy vars and the single resolved `KMSCUA_API_KEY` /
+  `KMSCUA_DECISION_API_KEY` from `crates/cua/src/live/config.rs` via
+  `~/.config/kmscua/providers.toml`, `--config`/`KMSCUA_CONFIG`, or standard
+  provider env vars `GEMINI_API_KEY`/`GOOGLE_AI_API_KEY`, `OPENAI_API_KEY`,
+  `ANTHROPIC_API_KEY`). Immediately unsets key env vars on startup and zeroes
+  key byte slices on shutdown. Inspect active roles and key status without
+  printing secrets via `cua providers [--json]`; see
+  [docs/providers.example.toml](providers.example.toml).
 
 ## Helper Resolution (`libexec`)
 
@@ -172,12 +177,13 @@ video and typed events over WebRTC.
     physical AT-SPI bus unavailable (`Connection refused`), typed the note and
     pressed Enter via `uinput`, and passed L1 completion verification in
     `30.7 s` (post-run `cua decide` confirmed `saved` at `p = 0.996`).
-* **Direct Cage L3 v2 TUN Skydive (`--netns-tun tun0`, no `--exit` / no inner proxy)**:
-  * Unprivileged `cua-skydive --netns-tun tun0 --pion --macos-compat --connect
-    --check-connection` completed ICE + DTLS + DataChannel and confirmed
-    `session.created` directly over `tun0` on both `ft` (`ft-egress`, MTU 1492,
-    `4.36 s`, 23 sent / 24 recv, 0 unmatched) and `irv` (`egress`, MTU 1420,
-    `4.73 s`, 25 sent / 25 recv, 0 unmatched). See
+* **Direct Cage L3 v2 TUN Skydive (`--netns-tun tun0`, native Rust `webrtc 0.21` / `rtc 0.21`, no `--pion`, no `--exit`, no inner proxy)**:
+  * Unprivileged `cua-skydive --netns-tun tun0 --macos-compat --connect
+    --check-connection` inside `caisson` / `cage-l3d` v2 (currently
+    closed-source) namespaces passed **4/4** (`Session confirmed`, 0 unmatched
+    datagrams) on both `ft` (`ft-egress`, MTU 1492, `4.65 s` & `4.45 s`) and
+    `irv` (`egress`, MTU 1420, `5.90 s` & `4.42 s`), deprecating both `--pion`
+    and `--exit` on Cage L3 `tun0`. See
     [docs/field-notes-skydive.md](field-notes-skydive.md).
 
 ## Remaining Future Directions

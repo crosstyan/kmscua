@@ -45,6 +45,8 @@ enum Cmd {
     Live(live::Options),
     /// Run L1 structured predicate/choice decisions over text or a screenshot.
     Decide(live::decide::Options),
+    /// Inspect configured providers, roles, endpoints, and API key status.
+    Providers(live::config::ProvidersOptions),
     /// Start a Skydive WebRTC session. Loopback unless --connect.
     Skydive(live::skydive::Options),
     /// Check the daemon (or private desktop), the session, and helper tools.
@@ -322,6 +324,7 @@ fn main() -> Result<()> {
             };
             live::decide::run(backend.as_deref(), options)
         }
+        Cmd::Providers(options) => live::config::run_providers(options),
         Cmd::Doctor => {
             let backend = open_backend(&args)?;
             let hand = match backend.handedness() {

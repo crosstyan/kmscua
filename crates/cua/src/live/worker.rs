@@ -17,14 +17,25 @@ use serde_json::{json, Value};
 
 use super::{action::Action, frame::Crop};
 
+const PROXY_ENV_VARS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
 pub(crate) struct WorkerConfig {
     pub worker: Option<PathBuf>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub endpoint: Option<String>,
+    pub api_key: Option<OsString>,
     pub decider_provider: Option<String>,
     pub decider_model: Option<String>,
     pub decider_endpoint: Option<String>,
+    pub decision_api_key: Option<OsString>,
 }
 
 pub(crate) struct Worker {
@@ -101,44 +112,52 @@ struct DecideReply {
     error: Option<String>,
 }
 
-fn first_nonempty_env(
-    names: &[&str],
-    lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Option<OsString> {
-    names
-        .iter()
-        .find_map(|name| lookup(name).filter(|v| !v.is_empty()))
-}
-
-fn resolve_planner_key(
-    provider: Option<&str>,
-    lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Option<OsString> {
-    if let Some(v) = first_nonempty_env(&["KMSCUA_API_KEY"], lookup) {
-        return Some(v);
+fn build_worker_command(
+    path: &std::path::Path,
+    cfg: &WorkerConfig,
+    proxy_lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Command {
+    let mut cmd = Command::new(path);
+    cmd.env_clear();
+    for &name in PROXY_ENV_VARS {
+        if let Some(value) = proxy_lookup(name) {
+            cmd.env(name, value);
+        }
     }
-    let candidates: &[&str] = match provider.unwrap_or("openai-compat") {
-        "gemini" => &["GOOGLE_AI_API_KEY", "GEMINI_API_KEY"],
-        "anthropic" => &["ANTHROPIC_API_KEY"],
-        "responses" | "openai-compat" => &["OPENAI_KEY_KMSCUA", "OPENAI_API_KEY"],
-        _ => &[],
-    };
-    first_nonempty_env(candidates, lookup)
-}
-
-fn resolve_decider_key(
-    provider: Option<&str>,
-    lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Option<OsString> {
-    if let Some(v) = first_nonempty_env(&["KMSCUA_DECISION_API_KEY"], lookup) {
-        return Some(v);
+    if cfg.model.as_deref().is_some_and(|m| !m.is_empty()) {
+        if let Some(key) = cfg.api_key.as_ref().filter(|v| !v.is_empty()) {
+            cmd.env("KMSCUA_API_KEY", key);
+        }
     }
-    let candidates: &[&str] = match provider {
-        Some("gemini") => &["GOOGLE_AI_API_KEY", "GEMINI_API_KEY"],
-        Some("openai") => &["OPENAI_KEY_KMSCUA", "OPENAI_API_KEY"],
-        _ => &[],
-    };
-    first_nonempty_env(candidates, lookup)
+    if cfg
+        .decider_provider
+        .as_deref()
+        .is_some_and(|p| !p.is_empty())
+    {
+        if let Some(key) = cfg.decision_api_key.as_ref().filter(|v| !v.is_empty()) {
+            cmd.env("KMSCUA_DECISION_API_KEY", key);
+        }
+    }
+
+    if let Some(provider) = cfg.provider.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--provider", provider]);
+    }
+    if let Some(model) = cfg.model.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--model", model]);
+    }
+    if let Some(endpoint) = cfg.endpoint.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--endpoint", endpoint]);
+    }
+    if let Some(dp) = cfg.decider_provider.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--decider-provider", dp]);
+    }
+    if let Some(dm) = cfg.decider_model.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--decider-model", dm]);
+    }
+    if let Some(de) = cfg.decider_endpoint.as_deref().filter(|s| !s.is_empty()) {
+        cmd.args(["--decider-endpoint", de]);
+    }
+    cmd
 }
 
 impl Worker {
@@ -147,55 +166,7 @@ impl Worker {
             Some(p) => p.clone(),
             None => libexec::resolve_helper("cua-planner")?,
         };
-        let mut cmd = Command::new(&path);
-        cmd.env_clear();
-        for name in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                cmd.env(name, value);
-            }
-        }
-        let lookup = |name: &str| std::env::var_os(name);
-        if cfg.model.as_deref().is_some_and(|m| !m.is_empty()) {
-            if let Some(key) = resolve_planner_key(cfg.provider.as_deref(), &lookup) {
-                cmd.env("KMSCUA_API_KEY", key);
-            }
-        }
-        if cfg
-            .decider_provider
-            .as_deref()
-            .is_some_and(|p| !p.is_empty())
-        {
-            if let Some(key) = resolve_decider_key(cfg.decider_provider.as_deref(), &lookup) {
-                cmd.env("KMSCUA_DECISION_API_KEY", key);
-            }
-        }
-
-        if let Some(provider) = cfg.provider.as_deref().filter(|s| !s.is_empty()) {
-            cmd.args(["--provider", provider]);
-        }
-        if let Some(model) = cfg.model.as_deref().filter(|s| !s.is_empty()) {
-            cmd.args(["--model", model]);
-        }
-        if let Some(endpoint) = cfg.endpoint.as_deref().filter(|s| !s.is_empty()) {
-            cmd.args(["--endpoint", endpoint]);
-        }
-        if let Some(dp) = cfg.decider_provider.as_deref().filter(|s| !s.is_empty()) {
-            cmd.args(["--decider-provider", dp]);
-        }
-        if let Some(dm) = cfg.decider_model.as_deref().filter(|s| !s.is_empty()) {
-            cmd.args(["--decider-model", dm]);
-        }
-        if let Some(de) = cfg.decider_endpoint.as_deref().filter(|s| !s.is_empty()) {
-            cmd.args(["--decider-endpoint", de]);
-        }
-
+        let mut cmd = build_worker_command(&path, cfg, &|name| std::env::var_os(name));
         let mut process = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -371,60 +342,38 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::path::Path;
 
     #[test]
-    fn maps_provider_keys_with_explicit_override_precedence() {
-        let env: HashMap<&str, &str> = [
-            ("GOOGLE_AI_API_KEY", "g-main"),
-            ("GEMINI_API_KEY", "g-alt"),
-            ("ANTHROPIC_API_KEY", "a-key"),
-            ("OPENAI_KEY_KMSCUA", "o-kmscua"),
-            ("OPENAI_API_KEY", "o-default"),
-        ]
-        .into();
-        let lookup = |k: &str| env.get(k).map(OsString::from);
-
+    fn worker_command_clears_env_and_passes_only_resolved_keys_and_proxies() {
+        let cfg = WorkerConfig {
+            worker: None,
+            provider: Some("gemini".into()),
+            model: Some("gemini-3.8-flash".into()),
+            endpoint: None,
+            api_key: Some(OsString::from("plan-key")),
+            decider_provider: Some("openai".into()),
+            decider_model: Some("gpt-6-luna".into()),
+            decider_endpoint: None,
+            decision_api_key: Some(OsString::from("dec-key")),
+        };
+        let cmd = build_worker_command(Path::new("/bin/cua-planner"), &cfg, &|k| {
+            (k == "HTTPS_PROXY").then(|| OsString::from("http://127.0.0.1:36000"))
+        });
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(envs.len(), 3);
         assert_eq!(
-            resolve_planner_key(Some("gemini"), &lookup),
-            Some(OsString::from("g-main"))
+            envs.get(OsStr::new("HTTPS_PROXY")),
+            Some(&Some(OsStr::new("http://127.0.0.1:36000")))
         );
         assert_eq!(
-            resolve_planner_key(Some("anthropic"), &lookup),
-            Some(OsString::from("a-key"))
+            envs.get(OsStr::new("KMSCUA_API_KEY")),
+            Some(&Some(OsStr::new("plan-key")))
         );
         assert_eq!(
-            resolve_planner_key(Some("responses"), &lookup),
-            Some(OsString::from("o-kmscua"))
-        );
-        assert_eq!(
-            resolve_planner_key(Some("openai-compat"), &lookup),
-            Some(OsString::from("o-kmscua"))
-        );
-        assert_eq!(
-            resolve_decider_key(Some("gemini"), &lookup),
-            Some(OsString::from("g-main"))
-        );
-        assert_eq!(
-            resolve_decider_key(Some("openai"), &lookup),
-            Some(OsString::from("o-kmscua"))
-        );
-
-        let override_env: HashMap<&str, &str> = [
-            ("KMSCUA_API_KEY", "explicit-plan"),
-            ("KMSCUA_DECISION_API_KEY", "explicit-decide"),
-            ("GOOGLE_AI_API_KEY", "g-main"),
-            ("OPENAI_API_KEY", "o-default"),
-        ]
-        .into();
-        let lookup2 = |k: &str| override_env.get(k).map(OsString::from);
-        assert_eq!(
-            resolve_planner_key(Some("gemini"), &lookup2),
-            Some(OsString::from("explicit-plan"))
-        );
-        assert_eq!(
-            resolve_decider_key(Some("openai"), &lookup2),
-            Some(OsString::from("explicit-decide"))
+            envs.get(OsStr::new("KMSCUA_DECISION_API_KEY")),
+            Some(&Some(OsStr::new("dec-key")))
         );
     }
 }

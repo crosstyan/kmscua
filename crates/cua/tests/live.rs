@@ -536,25 +536,49 @@ fn decider_overrides_premature_done_and_cua_decide_works_end_to_end() {
         return;
     }
 
-    // Part 1: `cua decide --no-image` against real Go cua-planner + loopback OpenAI decisions server.
+    // Part 1: `cua providers --json` + `cua decide --no-image` with a custom providers.toml entry.
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1/decisions", listener.local_addr().unwrap());
+
+        let cfg_path = dir.0.join("providers.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[roles]\ndecider = \"myopenai/gpt-6-luna\"\n\n[providers.myopenai]\ndecision_api = \"openai\"\ndecision_endpoint = \"{endpoint}\"\napi_key_env = \"MY_CUSTOM_OPENAI_KEY\"\n\n[providers.secretlit]\napi = \"openai-compat\"\nbase_url = \"http://127.0.0.1:1/v1/chat/completions\"\napi_key = \"never-leak-this-token\"\n"
+            ),
+        )
+        .unwrap();
+
+        // Verify `cua providers --json` reports key status and never leaks secrets.
+        let prov_out = Command::new(env!("CARGO_BIN_EXE_cua"))
+            .env_clear()
+            .env("MY_CUSTOM_OPENAI_KEY", "test-key-should-not-leak")
+            .args(["providers", "--config"])
+            .arg(&cfg_path)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(prov_out.status.success(), "{prov_out:?}");
+        let prov_str = String::from_utf8(prov_out.stdout).unwrap();
+        assert!(!prov_str.contains("test-key-should-not-leak"));
+        assert!(!prov_str.contains("never-leak-this-token"));
+        assert!(prov_str.contains("env:MY_CUSTOM_OPENAI_KEY (set)"));
+        assert!(prov_str.contains("literal (set)"));
+
         let stdout = dir.0.join("decide-stdout");
         let stderr = dir.0.join("decide-stderr");
         let mut child = Process(
             Command::new(env!("CARGO_BIN_EXE_cua"))
                 .env_clear()
-                .env("OPENAI_KEY_KMSCUA", "test-key")
-                .args(["decide", "--worker"])
+                .env("MY_CUSTOM_OPENAI_KEY", "test-key")
+                .args(["decide", "--config"])
+                .arg(&cfg_path)
+                .args(["--worker"])
                 .arg(&planner_bin)
                 .args([
                     "--no-image",
-                    "--provider",
-                    "openai",
-                    "--endpoint",
-                    &endpoint,
                     "--context",
                     "All 42 unit tests passed.",
                     "-q",

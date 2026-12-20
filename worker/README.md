@@ -53,13 +53,20 @@ To enable structured decisions alongside planning, add `--decider-provider`
 
 Set `KMSCUA_API_KEY` for planner authentication and optionally
 `KMSCUA_DECISION_API_KEY` for the decider (falls back to `KMSCUA_API_KEY` when
-unset or empty). The worker reads both variables at startup, immediately unsets
-them from the environment, and zeroes the key buffers after initializing the
-engines (and on shutdown). Keys are sent to your chosen endpoint, including
-loopback when set. Remote endpoints require HTTPS; plain HTTP is allowed only
-on loopback (`127.0.0.1`, `::1`, `localhost`). The worker rejects redirects,
-URL credentials, queries and fragments. Standard Go HTTP proxy settings apply,
-including `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms.
+unset or empty). When invoked through `cua live` or `cua decide`, the Rust
+controller resolves providers and keys from `~/.config/kmscua/providers.toml`
+(see [`docs/providers.example.toml`](../docs/providers.example.toml) and
+`cua providers`) or standard env vars (`GEMINI_API_KEY` / `GOOGLE_AI_API_KEY`,
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`), clears the child environment, and
+passes only the single resolved key via `KMSCUA_API_KEY` /
+`KMSCUA_DECISION_API_KEY` plus proxy vars. The worker reads both variables at
+startup, immediately unsets them from the environment, and zeroes the key
+buffers after initializing the engines (and on shutdown). Keys are sent to your
+chosen endpoint, including loopback when set. Remote endpoints require HTTPS;
+plain HTTP is allowed only on loopback (`127.0.0.1`, `::1`, `localhost`). The
+worker rejects redirects, URL credentials, queries and fragments. Standard Go
+HTTP proxy settings apply, including `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`
+and their lowercase forms.
 
 ## Protocol
 
