@@ -41,7 +41,7 @@ report separate platform and audio negotiation restrictions. The helper
 declares the actual OS by default; a successful signaling response alone does
 not establish platform support.
 
-## Testing through Cage OpenVPN & migration to direct TUN (2026-12-19 – 2026-12-20)
+## Testing through Cage OpenVPN and direct TUN (2026-12-19 to 2026-12-20)
 
 On 2026-12-19, `skydive/check-tunnel.sh` ran inside a Cage OpenVPN network
 namespace (`ft-egress`) via a temporary loopback Mihomo listener bound to
@@ -74,21 +74,23 @@ channel between two local peers at 440 ms simulated round-trip time. Both full
 ICE and ICE Lite also passed a separate datagram-echo experiment on the private
 tunnel and received a scripted `session.created`.
 
-**2026-12-20 update (direct Cage L3 TUN & hosted WebRTC HIL):** `cua-skydive`
+**2026-12-20 update (direct Cage L3 v2 TUN & hosted WebRTC HIL):** `cua-skydive`
 added fail-closed `--netns-tun <IFACE>` (env `KMSCUA_SKYDIVE_TUN`), validating
 sysfs TUN type (`65534`), exclusive `default dev <IFACE>` IPv4 route, and
 per-candidate route pinning without needing a temporary inner Mihomo proxy.
-Running unprivileged via `setpriv` inside `ft-egress` over `cage-l3d` `tun0`:
+Running unprivileged via `setpriv` inside `cage-l3d` v2 egress namespaces
+(`ft-egress` and `egress`/`irv`), with zero `--exit` SSH relay, zero inner
+Mihomo, and zero `tun2socks`:
 
-* `skydive/check-tunnel.sh`: STUN mapped cleanly over `tun0`, producing an
-  offer containing only the TUN STUN `srflx` mapping and unspecified addresses.
-* Hosted setup check (`cua-skydive --netns-tun tun0 --pion --macos-compat
-  --connect --check-connection`, zero `--exit` SSH relay, zero inner Mihomo,
-  zero media/prompt): **PASS in 4.36 s** (`ICE connected` → `DTLS connected` →
-  `data channel open` → `Pion confirmed session.created`). Counters: 23 sent
-  (12 STUN, 4 DTLS control, 4 DTLS data, max 624 B), 24 received (12 STUN, 7
-  DTLS control, 5 DTLS data, max 1200 B), 0 unmatched datagrams, last ICE RTT
-  366 ms.
+| Instance / namespace | `tun0` MTU | Check | Result | Time | Datagrams sent / recv | Unmatched |
+|---|---:|---|---|---:|---|---:|
+| `ft` (`ft-egress`) | 1492 | `skydive/check-tunnel.sh` | STUN + clean `srflx` offer | — | — | 0 |
+| `ft` (`ft-egress`) | 1492 | `--netns-tun tun0 --pion --macos-compat --connect --check-connection` | `EXIT=0`, `session.created` | 4.36 s | 23 / 24 (last ICE RTT 366 ms) | 0 |
+| `irv` (`egress`) | 1420 | `--netns-tun tun0 --pion --macos-compat --connect --check-connection` | `EXIT=0`, `session.created` | 4.73 s | 25 / 25 | 0 |
+
+Both hosted checks completed `ICE connected → DTLS connected → data channel
+open → Pion confirmed session.created` (setup-only, no media or prompt)
+directly over `tun0`.
 
 ## Isolating the platform rejection (2026-12-19)
 

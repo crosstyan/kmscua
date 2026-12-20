@@ -161,3 +161,33 @@ kmscua uses the parallel box filter for the integer part of the reduction and
 
 Recorded in [vendor-tool-shapes.md](vendor-tool-shapes.md). kmscua's MCP surface copies the
 Claude family verbatim; the Codex family is in [TODO.md](../TODO.md).
+
+## Live planners, Decision APIs, and Cage L3 WebRTC (2026-12)
+
+Later work extended kmscua from a low-level MCP/CLI driver into a three-tier
+perception-and-control runner (`cua live`, `cua decide`) and an optional
+WebRTC transport (`cua skydive`):
+
+- **Dive Makeup Classic planners & native Gemini VLM**: `worker/` adapts
+  [Dive Makeup](https://github.com/web-casa/divemakeup) Classic planners
+  (Apache-2.0; see [`worker/NOTICE.md`](../worker/NOTICE.md)) for
+  `openai-compat`, `responses` (including GPT-6.3 Astra client-side
+  `video_read`), and `anthropic`, alongside a native Google Gemini
+  `generateContent` planner (`--provider gemini`).
+- **Multimodal Decision APIs (`gemini-decision-2`, `gpt-6-luna`)**: instead
+  of burning full VLM generation tokens on binary checks (`--watch`) or
+  completion verification (`--decider`), kmscua pairs a local L0 64×36
+  Rec.601 luma dirty-grid (`crates/cua/src/live/luma.rs`) with L1
+  zero-output-token structured probability APIs (`POST /v1beta/decisions` on
+  Gemini, `POST /v1/decisions` on OpenAI), also exposed directly as
+  `cua decide`.
+- **Pion WebRTC (`pion/webrtc`) & Cage L3 (`crosstyan/caisson` `cage-l3d` v2)**:
+  `cua-skydive` pairs `opendyv`'s protocol with an optional Go
+  [Pion](https://github.com/pion/webrtc) peer (`cua-pion`) and fail-closed
+  direct TUN mode (`--netns-tun tun0`). Running inside a
+  [caisson](https://github.com/crosstyan/caisson) `cage-l3d` v2 namespace
+  carries ICE/STUN/DTLS directly over `tun0` without an inner SOCKS proxy or
+  SSH exit, leveraging `cage-l3d`'s protocol-split L3 design (RFC 8290
+  FQ-CoDel, RFC 8899 size-aware UDP probing, and pure L3 transport motivated
+  by *CalcuLatency* (USENIX Security '24) and *Cross-layer RTTs* (NDSS '25);
+  see `caisson`'s [`docs/REFERENCES.md`](https://github.com/crosstyan/caisson/blob/main/docs/REFERENCES.md)).

@@ -17,6 +17,12 @@ CGO_ENABLED=0 go build -o ../target/release/cua-planner .
 CGO_ENABLED=0 go test ./...
 ```
 
+For system installs, `KMSCUA_LIVE=1 packaging/install.sh` installs
+`cua-planner` to `/usr/local/libexec/kmscua/cua-planner`. `cua live` and
+`cua decide` resolve it automatically via `KMSCUA_LIBEXEC_DIR` → sibling of
+`cua` → `/usr/local/libexec/kmscua/cua-planner` →
+`/usr/libexec/kmscua/cua-planner` (or an explicit `--worker PATH`).
+
 The tests use synthetic images and local HTTP servers. No API key is needed.
 
 ## Run

@@ -176,12 +176,15 @@ desktop control over a physical monitor (`--display`), private desktop
     claims with L1 `goal_completed < 0.50` are rejected and fed back into
     planner history (up to 2 overrides).
 * **Controls & Ergonomics**: `--execute` runs autonomously without `/dev/tty`
-  prompts or AT-SPI keyboard hard-blocks (best-effort Sway/AT-SPI focus is
-  passed as context). Add `--interactive` (`:pause`, `:resume [prompt]`,
-  `:stop`, follow-ups), `--overlay controls|ink` (GNOME Shell), `--takeover`
-  (pause on physical seat0 input), or `--stream --fps 12 --lookback 2`
-  (DMA-BUF rolling video history for `gpt-6.3-astra`). `--max-steps` defaults
-  to `32` (range `1..=256`).
+  prompts, action budgets, AT-SPI keyboard hard-blocks, or 1-pixel caret-blink
+  aborts (best-effort Sway/AT-SPI focus is passed as context). Add
+  `--interactive` (`:pause`, `:resume [prompt]`, `:stop`, follow-ups),
+  `--overlay controls|ink` ([GNOME Shell overlay](docs/gnome-overlay.md)),
+  `--takeover` (pause on physical seat0 input), or `--stream --fps 12
+  --lookback 2` (DMA-BUF rolling video history for `gpt-6.3-astra`).
+  `--max-steps` defaults to `32` (range `1..=256`). See
+  [docs/live-session.md](docs/live-session.md) for the full architecture and
+  protocol.
 
 ```sh
 # Guidance on a static image
@@ -216,11 +219,12 @@ cua --private /tmp/priv-demo decide --provider gemini \
 Streams CPU-encoded H.264 and typed instructions over WebRTC against a local
 simulator (default) or hosted Skydive (`--connect`, using Codex ChatGPT
 sign-in). Supports `--synthetic`, `--display`, `--private`, `--interactive`,
-`--overlay controls|ink`, `--execute`, `--pion` (Go Pion peer), `--exit
-SSH_ALIAS` (pinned relayed SSH exit; [docs/skydive-exit.md](docs/skydive-exit.md)),
-and fail-closed direct Cage L3 TUN routing (`cua-skydive --netns-tun tun0` /
-`KMSCUA_SKYDIVE_TUN`, used directly by `skydive/check-tunnel.sh` with no inner
-proxy). See [docs/skydive-linux.md](docs/skydive-linux.md) and
+`--overlay controls|ink`, `--execute`, `--pion` (Go Pion peer), fail-closed
+direct Cage L3 v2 TUN routing (`cua-skydive --netns-tun tun0` /
+`KMSCUA_SKYDIVE_TUN`, verified end-to-end on both `ft` and `irv` with zero
+inner `mihomo`, zero `tun2socks`, and zero SSH exit), and `--exit SSH_ALIAS`
+as an SSH fallback ([docs/skydive-exit.md](docs/skydive-exit.md)). See
+[docs/skydive-linux.md](docs/skydive-linux.md) and
 [docs/field-notes-skydive.md](docs/field-notes-skydive.md).
 
 ```sh

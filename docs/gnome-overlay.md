@@ -1,16 +1,24 @@
 # GNOME Wayland overlay
 
-The [Shell extension](../overlay/kmscua@kmscua.local) draws guidance on one
-monitor and adds Pause, Resume and Stop controls. An unprivileged
-[bridge](../overlay/kmscua-overlay) connects the controller to GNOME Shell
-over the user's session bus. Neither component reads the desktop or injects
-input. Only the buttons accept pointer events.
+The [Shell extension](../overlay/kmscua@kmscua.local) draws guidance and
+action highlights on one physical monitor and adds Pause, Resume, and Stop
+controls. An unprivileged [bridge](../overlay/kmscua-overlay) connects the
+shared controller (`crates/cua/src/live/overlay.rs`) to GNOME Shell over the
+user's session bus for both `cua live --overlay controls|ink` and
+`cua skydive --overlay controls|ink`. Neither component reads the desktop or
+injects input; only the bar buttons accept pointer events.
 
-**KMS can capture everything GNOME draws.** Full mode can send guidance,
-subtitles and controls back to the model. For controls alone, set
-`controls_only` and mask the top 12% of the selected monitor in the video
-sender. The extension itself does no masking. A button event can come from
-a virtual input device. Keep control authorization independent of the UI.
+`packaging/install.sh` (with `KMSCUA_LIVE=1` or `KMSCUA_SKYDIVE=1`) installs
+the bridge to `/usr/local/libexec/kmscua/kmscua-overlay`. `cua` resolves it
+via `KMSCUA_LIBEXEC_DIR` → sibling of `cua` → `/usr/local/libexec/kmscua/kmscua-overlay`
+→ `/usr/libexec/kmscua/kmscua-overlay`.
+
+**KMS can capture everything GNOME draws.** Full `ink` mode can send guidance,
+subtitles, and controls back to the model. For controls alone, set
+`--overlay controls` (`controls_only: true`), which omits the canvas and (in
+`cua skydive`) masks the top 12% of the selected monitor in the video sender.
+The extension itself does no masking. A button event can come from a virtual
+input device; keep control authorization independent of the UI.
 
 ## Install for GNOME Shell 51
 
@@ -49,8 +57,10 @@ to match your aspect ratio. Closing stdin removes the overlay.
   sleep 5
   echo '{"type":"clear","id":"box"}'
   sleep 2
-} | overlay/kmscua-overlay --ack
+} | /usr/local/libexec/kmscua/kmscua-overlay --ack
 ```
+
+(From a repository checkout, run `overlay/kmscua-overlay --ack`.)
 
 ## Controller protocol
 
@@ -60,12 +70,12 @@ or `primary`. Include integer video dimensions up to 16384. The extension
 looks up the connector in Mutter and scales the whole frame into that
 monitor's logical rectangle. It rejects missing monitors, logical sizes
 below 320 × 360, and aspect ratio differences of 2% or more. Cropped,
-letterboxed or independently rotated video needs its own mapping.
+letterboxed, or independently rotated video needs its own mapping.
 
 * Wait for `ready` before sending anything else. With `--ack`, the bridge
   also prints `ok` once per subsequent update accepted by Shell. Repaint
   can occur later.
-* Read stdout concurrently for `pause`, `resume` and `stop` lines.
+* Read stdout concurrently for `pause`, `resume`, and `stop` lines.
   Confirm pause state with a `status` update containing `text` and a
   boolean `paused`. The controller owns the actual state transition.
 * `"controls_only":true` on the first line omits the canvas and allows
@@ -79,10 +89,10 @@ letterboxed or independently rotated video needs its own mapping.
   removes that ID or, without an ID, all annotations. The canvas retains
   up to 64 shapes, evicting the oldest first.
 
-Treat Stop, unexpected EOF and bridge errors as reasons to end the
+Treat Stop, unexpected EOF, and bridge errors as reasons to end the
 session. The extension accepts one session-bus sender at a time. Any
 local peer with session-bus access can claim an idle overlay. A client
-disconnect clears the UI. Locking, disabling the extension or changing the
+disconnect clears the UI. Locking, disabling the extension, or changing the
 monitor layout ends the current connection. Revalidate display consent
 before reconnecting.
 
@@ -93,9 +103,9 @@ gjs -m overlay/tests/scene.js
 overlay/tests/headless.sh
 ```
 
-The second test uses bubblewrap, private D-Bus daemons, a temporary home
+The second test uses bubblewrap, private D-Bus daemons, a temporary home,
 and a headless GNOME Shell 51 with a software-rendered virtual monitor.
 It requires user namespaces and a merged `/usr` layout. It checks both
-bridge modes, connector selection, ownership, cleanup, bar geometry and
+bridge modes, connector selection, ownership, cleanup, bar geometry, and
 the button signals without touching the host session or generating
 input events. Missing system services can produce warnings in the sandbox.

@@ -172,11 +172,13 @@ video and typed events over WebRTC.
     physical AT-SPI bus unavailable (`Connection refused`), typed the note and
     pressed Enter via `uinput`, and passed L1 completion verification in
     `30.7 s` (post-run `cua decide` confirmed `saved` at `p = 0.996`).
-* **Direct Cage L3 TUN Skydive (`--netns-tun tun0`, no `--exit` / no inner proxy)**:
+* **Direct Cage L3 v2 TUN Skydive (`--netns-tun tun0`, no `--exit` / no inner proxy)**:
   * Unprivileged `cua-skydive --netns-tun tun0 --pion --macos-compat --connect
-    --check-connection` inside `ft-egress` completed ICE + DTLS + DataChannel
-    and confirmed `session.created` in `4.36 s` (366 ms last ICE RTT, 0
-    unmatched datagrams). See [docs/field-notes-skydive.md](field-notes-skydive.md).
+    --check-connection` completed ICE + DTLS + DataChannel and confirmed
+    `session.created` directly over `tun0` on both `ft` (`ft-egress`, MTU 1492,
+    `4.36 s`, 23 sent / 24 recv, 0 unmatched) and `irv` (`egress`, MTU 1420,
+    `4.73 s`, 25 sent / 25 recv, 0 unmatched). See
+    [docs/field-notes-skydive.md](field-notes-skydive.md).
 
 ## Remaining Future Directions
 
