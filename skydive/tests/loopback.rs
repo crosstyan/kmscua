@@ -172,3 +172,37 @@ fn managed_followup_survives_pause_and_closes_on_deadline() -> std::io::Result<(
     assert_eq!(labels, vec![1, 3]);
     Ok(())
 }
+
+#[test]
+fn netns_tun_rejects_non_tun_and_invalid_iface_via_cli_and_env() -> std::io::Result<()> {
+    // Reject loopback interface via CLI flag before binding any external socket.
+    let output = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
+        .env_clear()
+        .env("KMSCUA_SKYDIVE_STUN", "1.1.1.1:3478")
+        .args(["--netns-tun", "lo", "--check-proxy"])
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{log}");
+    assert!(log.contains("non-TUN") || log.contains("65534"), "{log}");
+    assert!(output.stdout.is_empty());
+
+    // Reject invalid interface name supplied via KMSCUA_SKYDIVE_TUN env var.
+    let output = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
+        .env_clear()
+        .env("KMSCUA_SKYDIVE_TUN", "../eth0")
+        .env("KMSCUA_SKYDIVE_STUN", "1.1.1.1:3478")
+        .arg("--check-proxy")
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{log}");
+    assert!(log.contains("invalid TUN interface name"), "{log}");
+
+    // Reject mutual exclusion with --exit even when set via env var.
+    let output = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
+        .env_clear()
+        .env("KMSCUA_SKYDIVE_TUN", "tun0")
+        .args(["--exit", "ft", "--pion", "--check-proxy"])
+        .output()?;
+    assert!(!output.status.success());
+    Ok(())
+}

@@ -56,7 +56,7 @@ impl Exit {
     }
 
     pub fn launcher(&self) -> Result<Command> {
-        let mut cmd = Command::new(std::env::current_exe()?.with_file_name("cua-pion-ssh"));
+        let mut cmd = Command::new(crate::pion::resolve_helper("cua-pion-ssh")?);
         cmd.arg(&self.alias)
             .arg(self.proxy.to_string())
             .arg(self.pin.to_string())

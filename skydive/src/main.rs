@@ -5,6 +5,7 @@ mod diagnostics;
 mod events;
 mod exit;
 mod loopback;
+mod netns;
 mod pion;
 mod relay;
 mod signaling;
@@ -35,7 +36,15 @@ struct Config {
     /// Use a pinned remote Pion peer via relayed SSH. Never falls back to local UDP.
     #[arg(long, value_name = "SSH_ALIAS")]
     exit: Option<String>,
-    /// Test proxied STUN and offer privacy without accessing sign-in or Skydive.
+    /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
+    #[arg(
+        long,
+        value_name = "IFACE",
+        env = "KMSCUA_SKYDIVE_TUN",
+        conflicts_with = "exit"
+    )]
+    netns_tun: Option<String>,
+    /// Test proxied or TUN STUN and offer privacy without accessing sign-in or Skydive.
     #[arg(long, conflicts_with = "connect")]
     check_proxy: bool,
     /// Connect and stop at session.created. No prompt or frames.
@@ -117,13 +126,30 @@ async fn preview(
     let rx = peer.take_event_receiver().context("missing data channel")?;
     let offer = peer.create_offer_sdp(Duration::from_secs(4)).await?;
     if config.connect || config.check_proxy {
-        let proxy = relay::proxy()?;
-        let (mut relay, offer) = relay::Relay::start(proxy, relay::stun()?, &offer).await?;
+        let (mut relay, offer, transport) = if let Some(iface) = config.netns_tun.as_deref() {
+            let stun = relay::stun()?
+                .context("set KMSCUA_SKYDIVE_STUN to a public IPv4:port for --netns-tun")?;
+            let (relay, offer, iface_ip) =
+                relay::Relay::start_netns_tun(iface, stun, &offer).await?;
+            let transport = match relay::optional_proxy()? {
+                Some(proxy) => signaling::Transport::Proxy(proxy),
+                None => signaling::Transport::Direct(iface_ip),
+            };
+            (relay, offer, transport)
+        } else {
+            let proxy = relay::proxy()?;
+            let (relay, offer) = relay::Relay::start(proxy, relay::stun()?, &offer).await?;
+            (relay, offer, signaling::Transport::Proxy(proxy))
+        };
         if config.check_proxy {
-            eprintln!("Offer contains only the proxy mapping and unspecified addresses.");
+            if config.netns_tun.is_some() {
+                eprintln!("Offer contains only the TUN STUN mapping and unspecified addresses.");
+            } else {
+                eprintln!("Offer contains only the proxy mapping and unspecified addresses.");
+            }
             return Ok(());
         }
-        let answer = signaling::exchange(offer, proxy, config).await?;
+        let answer = signaling::exchange(offer, transport, config).await?;
         eprintln!("Skydive returned a WebRTC answer. Waiting for the data channel.");
         let answer_sdp = relay.route(&answer.transport.sdp).await?;
         tokio::select! {
@@ -478,5 +504,24 @@ mod tests {
         )
         .unwrap();
         assert!(created(&mut rx, "expected", &mut 0).await.is_err());
+    }
+
+    #[test]
+    fn netns_tun_flag_conflicts_with_exit() {
+        let parsed = Config::try_parse_from(["probe", "--netns-tun", "tun0", "--check-proxy"])
+            .unwrap();
+        assert_eq!(parsed.netns_tun.as_deref(), Some("tun0"));
+        assert!(
+            Config::try_parse_from([
+                "probe",
+                "--netns-tun",
+                "tun0",
+                "--exit",
+                "ft",
+                "--pion",
+                "--check-proxy",
+            ])
+            .is_err()
+        );
     }
 }

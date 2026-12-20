@@ -89,7 +89,7 @@ async fn check(lite: bool, scenario: Scenario) -> Result<()> {
     udp.connect(socks.local_addr()?).await?;
     socks.connect(udp.local_addr()?).await?;
     let mut relay = Relay {
-        association: Association { control, udp },
+        transport: Transport::Socks5(Association { control, udp }),
         local,
         tasks: JoinSet::new(),
         sent: Arc::default(),

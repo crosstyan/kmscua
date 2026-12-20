@@ -1,7 +1,9 @@
-//! SOCKS5 UDP ASSOCIATE for a bundled IPv4 WebRTC peer. The peer binds
-//! exclusively to loopback. Each remote candidate gets a connected local
-//! socket, and all candidates share one SOCKS mapping, including STUN.
-//! The relay forwards opaque datagrams. ICE, DTLS and SRTP stay end-to-end.
+//! SOCKS5 UDP ASSOCIATE or direct Cage L3 TUN UDP relay for a bundled IPv4
+//! WebRTC peer. The peer binds exclusively to loopback. Each remote candidate
+//! gets a connected local socket, and all candidates share one outbound UDP
+//! socket, including STUN. The relay forwards opaque datagrams. ICE, DTLS and
+//! SRTP stay end-to-end.
+use crate::netns;
 use anyhow::{Context, Result, bail, ensure};
 use rtc::stun::{
     message::{BINDING_REQUEST, BINDING_SUCCESS, Getter, Message, TransactionId},
@@ -9,7 +11,7 @@ use rtc::stun::{
 };
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -20,7 +22,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     task::JoinSet,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -233,8 +235,60 @@ impl std::fmt::Display for Counts {
     }
 }
 
+fn single_loopback_candidate(offer: &str) -> Result<SocketAddrV4> {
+    let mut candidates = offer.lines().filter_map(candidate);
+    let local = candidates.next().context("no local ICE candidate")?;
+    ensure!(
+        *local.ip() == LOCAL && candidates.all(|a| a == local),
+        "expected one bundled loopback transport"
+    );
+    Ok(local)
+}
+
+async fn direct_mapped(udp: &UdpSocket, stun: SocketAddrV4) -> Result<SocketAddrV4> {
+    let mut request = Message::new();
+    request.build(&[Box::new(TransactionId::new()), Box::new(BINDING_REQUEST)])?;
+    let mut buf = [0; 2048];
+    for _ in 0..2 {
+        udp.send_to(&request.raw, stun).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let Ok(recv) = timeout_at(deadline, udp.recv_from(&mut buf)).await else {
+                break;
+            };
+            let (n, from) = recv?;
+            if from != SocketAddr::V4(stun) {
+                continue;
+            }
+            let mut reply = Message::new();
+            reply.unmarshal_binary(&buf[..n])?;
+            ensure!(
+                reply.typ == BINDING_SUCCESS && request.transaction_id == reply.transaction_id,
+                "invalid STUN reply"
+            );
+            let mut mapped = XorMappedAddress::default();
+            mapped.get_from(&reply)?;
+            let IpAddr::V4(ip) = mapped.ip else {
+                bail!("expected IPv4 STUN mapping")
+            };
+            let addr = SocketAddrV4::new(ip, mapped.port);
+            ensure!(public(addr), "no public UDP mapping from TUN interface");
+            return Ok(addr);
+        }
+    }
+    bail!("STUN over TUN timed out. Check KMSCUA_SKYDIVE_STUN and TUN connectivity")
+}
+
+enum Transport {
+    Socks5(Association),
+    Direct {
+        udp: Arc<UdpSocket>,
+        iface: Option<String>,
+    },
+}
+
 pub struct Relay {
-    association: Association,
+    transport: Transport,
     local: SocketAddrV4,
     tasks: JoinSet<Result<()>>,
     sent: Arc<Counts>,
@@ -248,12 +302,7 @@ impl Relay {
         stun: Option<SocketAddrV4>,
         offer: &str,
     ) -> Result<(Self, String)> {
-        let mut candidates = offer.lines().filter_map(candidate);
-        let local = candidates.next().context("no local ICE candidate")?;
-        ensure!(
-            *local.ip() == LOCAL && candidates.all(|a| a == local),
-            "expected one bundled loopback transport"
-        );
+        let local = single_loopback_candidate(offer)?;
         let association = timeout(Duration::from_secs(4), Association::open(proxy))
             .await
             .context("SOCKS5 handshake timed out")??;
@@ -263,7 +312,49 @@ impl Relay {
         eprintln!("SOCKS5 UDP association and STUN mapping ready.");
         Ok((
             Self {
-                association,
+                transport: Transport::Socks5(association),
+                local,
+                tasks: JoinSet::new(),
+                sent: Arc::default(),
+                received: Arc::default(),
+                ignored: Arc::default(),
+            },
+            offer,
+        ))
+    }
+
+    pub async fn start_netns_tun(
+        iface: &str,
+        stun: SocketAddrV4,
+        offer: &str,
+    ) -> Result<(Self, String, Ipv4Addr)> {
+        let _ = single_loopback_candidate(offer)?;
+        ensure!(public(stun), "expected a public STUN server");
+        let iface_ip = netns::validate_tun_egress(iface, *stun.ip()).await?;
+        let udp = Arc::new(
+            UdpSocket::bind(SocketAddrV4::new(iface_ip, 0))
+                .await
+                .with_context(|| format!("bind UDP socket on {iface}"))?,
+        );
+        let (relay, offer) =
+            Self::start_direct_with_socket(udp, Some(iface.to_owned()), stun, offer).await?;
+        eprintln!("Direct TUN UDP socket on {iface} and STUN mapping ready.");
+        Ok((relay, offer, iface_ip))
+    }
+
+    async fn start_direct_with_socket(
+        udp: Arc<UdpSocket>,
+        iface: Option<String>,
+        stun: SocketAddrV4,
+        offer: &str,
+    ) -> Result<(Self, String)> {
+        let local = single_loopback_candidate(offer)?;
+        let mapped = direct_mapped(&udp, stun).await?;
+        let offer = rewrite(offer, &HashMap::from([(local, mapped)]), true);
+        check_offer(&offer, mapped)?;
+        Ok((
+            Self {
+                transport: Transport::Direct { udp, iface },
                 local,
                 tasks: JoinSet::new(),
                 sent: Arc::default(),
@@ -275,59 +366,124 @@ impl Relay {
     }
 
     pub async fn route(&mut self, answer: &str) -> Result<String> {
+        self.route_with(answer, public).await
+    }
+
+    async fn route_with(
+        &mut self,
+        answer: &str,
+        allow_remote: fn(SocketAddrV4) -> bool,
+    ) -> Result<String> {
         let mut routes = HashMap::new();
         let mut sockets = HashMap::new();
-        for addr in answer.lines().filter_map(candidate).filter(|a| public(*a)) {
+        let is_socks = matches!(self.transport, Transport::Socks5(_));
+        let tun_iface = match &self.transport {
+            Transport::Direct { iface, .. } => iface.clone(),
+            Transport::Socks5(_) => None,
+        };
+        let udp = match &self.transport {
+            Transport::Socks5(assoc) => Arc::clone(&assoc.udp),
+            Transport::Direct { udp, .. } => Arc::clone(udp),
+        };
+        for addr in answer
+            .lines()
+            .filter_map(candidate)
+            .filter(|a| allow_remote(*a))
+        {
             if routes.contains_key(&addr) {
                 continue;
             }
             ensure!(routes.len() < 16, "too many remote ICE candidates");
+            if let Some(iface) = tun_iface.as_deref() {
+                netns::verify_route_get(iface, *addr.ip()).await?;
+            }
             let socket = Arc::new(UdpSocket::bind((LOCAL, 0)).await?);
             socket.connect(self.local).await?;
             routes.insert(addr, SocketAddrV4::new(LOCAL, socket.local_addr()?.port()));
             sockets.insert(addr, Arc::clone(&socket));
-            let udp = Arc::clone(&self.association.udp);
+            let udp = Arc::clone(&udp);
             let sent = Arc::clone(&self.sent);
-            self.tasks.spawn(async move {
-                let mut pkt = vec![0; 65536];
-                pkt[..PREFIX].copy_from_slice(&header(addr));
-                loop {
-                    let n = socket.recv(&mut pkt[PREFIX..]).await?;
-                    udp.send(&pkt[..PREFIX + n]).await?;
-                    sent.observe(&pkt[PREFIX..PREFIX + n]);
-                }
-            });
+            if is_socks {
+                self.tasks.spawn(async move {
+                    let mut pkt = vec![0; 65536];
+                    pkt[..PREFIX].copy_from_slice(&header(addr));
+                    loop {
+                        let n = socket.recv(&mut pkt[PREFIX..]).await?;
+                        udp.send(&pkt[..PREFIX + n]).await?;
+                        sent.observe(&pkt[PREFIX..PREFIX + n]);
+                    }
+                });
+            } else {
+                self.tasks.spawn(async move {
+                    let mut pkt = vec![0; 65536];
+                    loop {
+                        let n = socket.recv(&mut pkt).await?;
+                        udp.send_to(&pkt[..n], addr).await?;
+                        sent.observe(&pkt[..n]);
+                    }
+                });
+            }
         }
         ensure!(
             !routes.is_empty(),
             "no public UDP/IPv4 candidates in WebRTC answer"
         );
-        eprintln!(
-            "Routing {} WebRTC destination(s) through SOCKS5.",
-            routes.len()
-        );
-        let udp = Arc::clone(&self.association.udp);
+        if is_socks {
+            eprintln!(
+                "Routing {} WebRTC destination(s) through SOCKS5.",
+                routes.len()
+            );
+        } else {
+            eprintln!(
+                "Routing {} WebRTC destination(s) directly over TUN.",
+                routes.len()
+            );
+        }
         let received = Arc::clone(&self.received);
         let ignored = Arc::clone(&self.ignored);
-        self.tasks.spawn(async move {
-            let mut pkt = vec![0; 65536];
-            loop {
-                let n = udp.recv(&mut pkt).await?;
-                if let Some(socket) = source(&pkt[..n]).and_then(|a| sockets.get(&a)) {
-                    socket.send(&pkt[PREFIX..n]).await?;
-                    received.observe(&pkt[PREFIX..n]);
-                } else {
-                    ignored.fetch_add(1, Relaxed);
+        if is_socks {
+            self.tasks.spawn(async move {
+                let mut pkt = vec![0; 65536];
+                loop {
+                    let n = udp.recv(&mut pkt).await?;
+                    if let Some(socket) = source(&pkt[..n]).and_then(|a| sockets.get(&a)) {
+                        socket.send(&pkt[PREFIX..n]).await?;
+                        received.observe(&pkt[PREFIX..n]);
+                    } else {
+                        ignored.fetch_add(1, Relaxed);
+                    }
                 }
-            }
-        });
+            });
+        } else {
+            self.tasks.spawn(async move {
+                let mut pkt = vec![0; 65536];
+                loop {
+                    let (n, from) = udp.recv_from(&mut pkt).await?;
+                    if let SocketAddr::V4(from_v4) = from
+                        && let Some(socket) = sockets.get(&from_v4)
+                    {
+                        socket.send(&pkt[..n]).await?;
+                        received.observe(&pkt[..n]);
+                    } else {
+                        ignored.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+        }
         Ok(rewrite(answer, &routes, false))
     }
 
     pub async fn failure(&mut self) -> Result<()> {
-        tokio::select! {
-            _ = self.association.control.read_u8() => bail!("SOCKS5 control connection closed"),
-            task = self.tasks.join_next() => {
+        match &mut self.transport {
+            Transport::Socks5(assoc) => tokio::select! {
+                _ = assoc.control.read_u8() => bail!("SOCKS5 control connection closed"),
+                task = self.tasks.join_next() => {
+                    task.context("relay stopped")???;
+                    bail!("UDP forwarding stopped")
+                }
+            },
+            Transport::Direct { .. } => {
+                let task = self.tasks.join_next().await;
                 task.context("relay stopped")???;
                 bail!("UDP forwarding stopped")
             }
@@ -348,16 +504,27 @@ impl Drop for Relay {
     }
 }
 
-pub fn proxy() -> Result<SocketAddrV4> {
-    let addr = std::env::var("KMSCUA_SKYDIVE_PROXY")
-        .context("set KMSCUA_SKYDIVE_PROXY to a local mixed HTTP/SOCKS5 listener")?
-        .parse::<SocketAddrV4>()
-        .context("expected IPv4:port")?;
+fn parse_proxy(raw: &str) -> Result<SocketAddrV4> {
+    let addr = raw.parse::<SocketAddrV4>().context("expected IPv4:port")?;
     ensure!(
         addr.ip().is_loopback() && addr.port() != 0,
         "proxy must be a local listener"
     );
     Ok(addr)
+}
+
+pub fn proxy() -> Result<SocketAddrV4> {
+    let raw = std::env::var("KMSCUA_SKYDIVE_PROXY")
+        .context("set KMSCUA_SKYDIVE_PROXY to a local mixed HTTP/SOCKS5 listener")?;
+    parse_proxy(&raw)
+}
+
+pub fn optional_proxy() -> Result<Option<SocketAddrV4>> {
+    match std::env::var("KMSCUA_SKYDIVE_PROXY") {
+        Ok(raw) => Ok(Some(parse_proxy(&raw)?)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(err).context("invalid KMSCUA_SKYDIVE_PROXY"),
+    }
 }
 
 pub fn stun() -> Result<Option<SocketAddrV4>> {
@@ -483,6 +650,109 @@ mod tests {
             server.await??;
             assert_eq!(relay.ignored.load(Relaxed), 1);
             assert_eq!(relay.received.total.load(Relaxed), 1);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[test]
+    fn parse_proxy_requires_loopback_non_zero_port() {
+        assert_eq!(
+            parse_proxy("127.0.0.1:36000").unwrap(),
+            "127.0.0.1:36000".parse::<SocketAddrV4>().unwrap()
+        );
+        for bad in ["", "127.0.0.1:0", "192.0.2.1:8000", "10.0.0.1:8000", "bad"] {
+            assert!(parse_proxy(bad).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_relay_roundtrip_on_loopback() -> Result<()> {
+        timeout(Duration::from_secs(4), async {
+            let stun_sock = UdpSocket::bind((LOCAL, 0)).await?;
+            let stun_addr = v4(stun_sock.local_addr()?);
+            let remote_peer = UdpSocket::bind((LOCAL, 0)).await?;
+            let remote_addr = v4(remote_peer.local_addr()?);
+            let direct_udp = Arc::new(UdpSocket::bind((LOCAL, 0)).await?);
+            let direct_addr = v4(direct_udp.local_addr()?);
+
+            let stun_task = tokio::spawn(async move {
+                let mut buf = [0; 1024];
+                let (n, client) = stun_sock.recv_from(&mut buf).await?;
+                assert_eq!(v4(client), direct_addr);
+                let mut req = Message::new();
+                req.unmarshal_binary(&buf[..n])?;
+                let mut reply = Message::new();
+                reply.build(&[
+                    Box::new(req.transaction_id),
+                    Box::new(BINDING_SUCCESS),
+                    Box::new(XorMappedAddress {
+                        ip: "1.1.1.2".parse()?,
+                        port: 5000,
+                    }),
+                ])?;
+                stun_sock.send_to(&reply.raw, client).await?;
+                Ok::<_, anyhow::Error>(stun_sock)
+            });
+
+            let local = UdpSocket::bind((LOCAL, 0)).await?;
+            let offer = format!(
+                "v=0\r\nc=IN IP4 0.0.0.0\r\na=candidate:1 1 udp 1 127.0.0.1 {} typ host\r\n",
+                local.local_addr()?.port()
+            );
+            let (mut relay, rewritten_offer) =
+                Relay::start_direct_with_socket(direct_udp, None, stun_addr, &offer).await?;
+            let stun_sock = stun_task.await??;
+
+            // Offer must contain only the public STUN srflx mapping and zero local/private IPs.
+            let expected_mapped: SocketAddrV4 = "1.1.1.2:5000".parse()?;
+            check_offer(&rewritten_offer, expected_mapped)?;
+            assert!(!rewritten_offer.contains("127.0.0.1"));
+            assert!(rewritten_offer.contains("typ srflx raddr 0.0.0.0 rport 0"));
+
+            // Production route() must reject non-public remote candidates in direct mode too.
+            assert!(
+                relay
+                    .route("a=candidate:2 1 udp 1 127.0.0.1 4000 typ host\r\n")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                relay
+                    .route("a=candidate:2 1 udp 1 10.254.11.1 4000 typ host\r\n")
+                    .await
+                    .is_err()
+            );
+
+            // Exercise full bidirectional direct UDP forwarding strictly on loopback.
+            let answer_sdp = format!(
+                "a=candidate:2 1 udp 77 {} {} typ host\r\n",
+                remote_addr.ip(),
+                remote_addr.port()
+            );
+            let rewritten_answer = relay
+                .route_with(&answer_sdp, |a| a.ip().is_loopback())
+                .await?;
+            assert_eq!(rewritten_answer.split_whitespace().nth(3), Some("77"));
+            let local_alias = candidate(&rewritten_answer).unwrap();
+            assert!(local_alias.ip().is_loopback());
+
+            local.send_to(b"hello-tun", local_alias).await?;
+            let mut buf = [0; 256];
+            let (n, from) = remote_peer.recv_from(&mut buf).await?;
+            assert_eq!(v4(from), direct_addr);
+            assert_eq!(&buf[..n], b"hello-tun");
+
+            // Stray datagram from an unknown peer must be ignored, not forwarded.
+            stun_sock.send_to(b"unmatched", direct_addr).await?;
+            remote_peer.send_to(b"reply-tun", direct_addr).await?;
+
+            let (n, from) = local.recv_from(&mut buf).await?;
+            assert_eq!(v4(from), local_alias);
+            assert_eq!(&buf[..n], b"reply-tun");
+            assert_eq!(relay.sent.total.load(Relaxed), 1);
+            assert_eq!(relay.received.total.load(Relaxed), 1);
+            assert_eq!(relay.ignored.load(Relaxed), 1);
             Ok::<_, anyhow::Error>(())
         })
         .await?

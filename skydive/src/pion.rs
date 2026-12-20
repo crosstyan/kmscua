@@ -3,12 +3,55 @@
 use crate::{Config, exit::Exit, loopback, relay, session_created, signaling};
 use anyhow::{Context, Result, ensure};
 use opendyv_protocol::{MAX_EVENT_BYTES, MAX_OFFER_BYTES, ServerEvent};
-use std::{process::Stdio, time::Duration};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout, Command},
     time::timeout,
 };
+
+const SYSTEM_LIBEXEC_DIRS: &[&str] = &["/usr/local/libexec/kmscua", "/usr/libexec/kmscua"];
+
+pub(crate) fn resolve_helper(name: &str) -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("locate current executable")?;
+    let env_dir = std::env::var_os("KMSCUA_LIBEXEC_DIR").filter(|dir| !dir.is_empty());
+    Ok(resolve_helper_with(
+        name,
+        env_dir.as_deref(),
+        &exe,
+        SYSTEM_LIBEXEC_DIRS,
+    ))
+}
+
+fn resolve_helper_with(
+    name: &str,
+    env_dir: Option<&OsStr>,
+    current_exe: &Path,
+    system_dirs: &[&str],
+) -> PathBuf {
+    if let Some(dir) = env_dir {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let sibling = current_exe.with_file_name(name);
+    if sibling.is_file() {
+        return sibling;
+    }
+    for dir in system_dirs {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    sibling
+}
 
 async fn read_frame(output: &mut ChildStdout, limit: usize) -> Result<Vec<u8>> {
     let size = output.read_u32_le().await.context("Pion peer stopped")? as usize;
@@ -92,7 +135,7 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
             relay::proxy()?;
             remote.launcher()?
         }
-        None => Command::new(std::env::current_exe()?.with_file_name("cua-pion")),
+        None => Command::new(resolve_helper("cua-pion")?),
     };
     let mut child = cmd
         .env_clear()
@@ -100,7 +143,9 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("start Pion peer (install cua-pion or cua-pion-ssh beside cua-skydive)")?;
+        .context(
+            "start Pion peer (install cua-pion or cua-pion-ssh in KMSCUA_LIBEXEC_DIR, beside cua-skydive, or in /usr/local/libexec/kmscua)",
+        )?;
     let mut input = child.stdin.take().context("missing Pion input")?;
     let mut output = child.stdout.take().context("missing Pion output")?;
     input
@@ -114,7 +159,12 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
         if config.check_proxy {
             Ok(())
         } else {
-            let response = signaling::exchange(offer, relay::proxy()?, config).await?;
+            let response = signaling::exchange(
+                offer,
+                signaling::Transport::Proxy(relay::proxy()?),
+                config,
+            )
+            .await?;
             let answer = Exit::answer(&response.transport.sdp)?;
             session(
                 &mut input,
@@ -127,13 +177,30 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
             .await
         }
     } else if config.connect || config.check_proxy {
-        let proxy = relay::proxy()?;
-        let (mut relay, offer) = relay::Relay::start(proxy, relay::stun()?, &offer).await?;
+        let (mut relay, offer, transport) = if let Some(iface) = config.netns_tun.as_deref() {
+            let stun = relay::stun()?
+                .context("set KMSCUA_SKYDIVE_STUN to a public IPv4:port for --netns-tun")?;
+            let (relay, offer, iface_ip) =
+                relay::Relay::start_netns_tun(iface, stun, &offer).await?;
+            let transport = match relay::optional_proxy()? {
+                Some(proxy) => signaling::Transport::Proxy(proxy),
+                None => signaling::Transport::Direct(iface_ip),
+            };
+            (relay, offer, transport)
+        } else {
+            let proxy = relay::proxy()?;
+            let (relay, offer) = relay::Relay::start(proxy, relay::stun()?, &offer).await?;
+            (relay, offer, signaling::Transport::Proxy(proxy))
+        };
         if config.check_proxy {
-            eprintln!("Pion offer passed proxy and address checks.");
+            if config.netns_tun.is_some() {
+                eprintln!("Pion offer passed TUN and address checks.");
+            } else {
+                eprintln!("Pion offer passed proxy and address checks.");
+            }
             Ok(())
         } else {
-            let response = signaling::exchange(offer, proxy, config).await?;
+            let response = signaling::exchange(offer, transport, config).await?;
             let answer = relay.route(&response.transport.sdp).await?;
             tokio::select! {
                 result = session(&mut input,&mut output,&answer,&response.session.id,config,preview) => result,
@@ -167,4 +234,76 @@ pub async fn run(config: &Config, preview: Option<Preview>) -> Result<()> {
             .context("loopback close timed out")???;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cua-skydive-libexec-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_helper_follows_libexec_precedence() {
+        let root = temp_dir("order");
+        let env_dir = root.join("env");
+        let exe_dir = root.join("bin");
+        let local_libexec = root.join("usr-local-libexec");
+        let sys_libexec = root.join("usr-libexec");
+        for dir in [&env_dir, &exe_dir, &local_libexec, &sys_libexec] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let exe = exe_dir.join("cua-skydive");
+        let sys_dirs = [
+            local_libexec.to_str().unwrap(),
+            sys_libexec.to_str().unwrap(),
+        ];
+
+        // Fallback to sibling when nothing exists yet.
+        assert_eq!(
+            resolve_helper_with("cua-pion", Some(env_dir.as_os_str()), &exe, &sys_dirs),
+            exe_dir.join("cua-pion")
+        );
+
+        // /usr/libexec fallback when only that exists.
+        std::fs::write(sys_libexec.join("cua-pion"), b"sys").unwrap();
+        assert_eq!(
+            resolve_helper_with("cua-pion", Some(env_dir.as_os_str()), &exe, &sys_dirs),
+            sys_libexec.join("cua-pion")
+        );
+
+        // /usr/local/libexec beats /usr/libexec.
+        std::fs::write(local_libexec.join("cua-pion"), b"local").unwrap();
+        assert_eq!(
+            resolve_helper_with("cua-pion", Some(env_dir.as_os_str()), &exe, &sys_dirs),
+            local_libexec.join("cua-pion")
+        );
+
+        // Sibling of current_exe beats system libexec dirs.
+        std::fs::write(exe_dir.join("cua-pion"), b"sibling").unwrap();
+        assert_eq!(
+            resolve_helper_with("cua-pion", Some(env_dir.as_os_str()), &exe, &sys_dirs),
+            exe_dir.join("cua-pion")
+        );
+
+        // KMSCUA_LIBEXEC_DIR beats everything else.
+        std::fs::write(env_dir.join("cua-pion"), b"env").unwrap();
+        assert_eq!(
+            resolve_helper_with("cua-pion", Some(env_dir.as_os_str()), &exe, &sys_dirs),
+            env_dir.join("cua-pion")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

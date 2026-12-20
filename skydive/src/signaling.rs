@@ -87,9 +87,42 @@ pub fn service_error(code: Option<String>, message: Option<String>) -> anyhow::E
     anyhow::anyhow!("Skydive service error ({category})")
 }
 
+pub enum Transport {
+    Proxy(std::net::SocketAddrV4),
+    Direct(std::net::Ipv4Addr),
+}
+
+fn build_client(transport: Transport) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15));
+    match transport {
+        Transport::Proxy(proxy) => {
+            // Pin the same listener as UDP. Ignore NO_PROXY and system proxy fallbacks.
+            ensure!(
+                proxy.ip().is_loopback() && proxy.port() != 0,
+                "expected local proxy"
+            );
+            builder = builder.proxy(reqwest::Proxy::all(format!("http://{proxy}"))?);
+        }
+        Transport::Direct(local_ip) => {
+            // Direct HTTPS over the verified Cage L3 TUN interface. Ignore ambient proxy
+            // env vars and pin outbound TCP to the TUN IPv4 address.
+            ensure!(
+                !local_ip.is_loopback() && !local_ip.is_unspecified(),
+                "expected non-loopback TUN IPv4 address"
+            );
+            builder = builder
+                .no_proxy()
+                .local_address(std::net::IpAddr::V4(local_ip));
+        }
+    }
+    Ok(builder.build()?)
+}
+
 pub async fn exchange(
     sdp: String,
-    proxy: std::net::SocketAddrV4,
+    transport: Transport,
     config: &crate::Config,
 ) -> Result<AnswerResponse> {
     let target = normalize_signaling_url(DEFAULT_SIGNALING_URL)?;
@@ -117,13 +150,7 @@ pub async fn exchange(
     }
     let payload = serde_json::to_vec(&packet)?;
     ensure!(payload.len() <= MAX_OFFER_BYTES, "session offer too large");
-    // Pin the same listener as UDP. Ignore NO_PROXY and system proxy fallbacks.
-    ensure!(proxy.ip().is_loopback(), "expected local proxy");
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .proxy(reqwest::Proxy::all(format!("http://{proxy}"))?)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
+    let client = build_client(transport)?;
     let mut request = client
         .post(target)
         .header("User-Agent", "kmscua/0.1 (Linux) SkydiveEvents/1")
@@ -204,5 +231,15 @@ mod tests {
             serde_json::to_value(offer("sdp".into(), true, false)).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn signaling_transport_rejects_invalid_endpoints() {
+        assert!(build_client(Transport::Proxy("127.0.0.1:36000".parse().unwrap())).is_ok());
+        assert!(build_client(Transport::Proxy("192.0.2.1:36000".parse().unwrap())).is_err());
+        assert!(build_client(Transport::Proxy("127.0.0.1:0".parse().unwrap())).is_err());
+        assert!(build_client(Transport::Direct("10.254.11.2".parse().unwrap())).is_ok());
+        assert!(build_client(Transport::Direct("127.0.0.1".parse().unwrap())).is_err());
+        assert!(build_client(Transport::Direct("0.0.0.0".parse().unwrap())).is_err());
     }
 }
