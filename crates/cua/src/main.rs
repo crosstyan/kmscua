@@ -1,9 +1,10 @@
 //! cua: the unprivileged half of kmscua.
 //!
 //! A CLI for humans and scripts, and an MCP stdio server for agents. Pixels
-//! and input go to cuad over its socket. Anything that needs the user's
-//! session (keyboard layout, clipboard paste, AT-SPI) finds the
-//! session environment itself, so it also works from an SSH shell.
+//! and input go to cuad over its socket, or to an isolated `private-desktop`
+//! Sway session via `--private`. Anything that needs the user's session
+//! (keyboard layout, clipboard paste, AT-SPI) finds the session environment
+//! itself, so it also works from an SSH shell.
 
 mod live;
 
@@ -14,7 +15,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 #[cfg(feature = "dbus")]
 use kmscua_mcp::layout;
-use kmscua_mcp::{doctor, handedness, type_text, video, ServeOptions};
+use kmscua_mcp::{
+    handedness, private_desktop::PrivateDesktop, type_text, video, Backend, ServeOptions,
+};
 use kmscua_proto::{Button, Client, ImageFormat, RecordInfo, Rect, Request, ScreenshotInfo};
 
 #[derive(Parser, Debug)]
@@ -23,19 +26,30 @@ struct Args {
     /// cuad socket (or KMSCUA_SOCKET).
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
+    /// Use a private-desktop/start session directory (or KMSCUA_PRIVATE).
+    #[arg(
+        long,
+        global = true,
+        env = "KMSCUA_PRIVATE",
+        value_name = "DIR",
+        conflicts_with = "socket"
+    )]
+    private: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Ask a vision planner about one monitor or image. Guide only unless --execute.
+    /// Ask a vision planner about one monitor, private desktop, or image. Guide only unless --execute.
     Live(live::Options),
+    /// Run L1 structured predicate/choice decisions over text or a screenshot.
+    Decide(live::decide::Options),
     /// Start a Skydive WebRTC session. Loopback unless --connect.
     Skydive(live::skydive::Options),
-    /// Check the daemon, the session, and helper tools.
+    /// Check the daemon (or private desktop), the session, and helper tools.
     Doctor,
-    /// Daemon status JSON.
+    /// Daemon or private desktop status JSON.
     Status,
     /// Connected displays.
     Displays,
@@ -104,7 +118,7 @@ enum Cmd {
     Type { text: String },
     /// Wake a blanked display.
     Wake,
-    /// Which app, window and element have focus, with the element's text (AT-SPI).
+    /// Which app, window and element have focus, with the element's text (AT-SPI or Sway).
     Focused,
     /// Screen recording (H.264 MP4, hardware encoder when available).
     #[command(subcommand)]
@@ -198,16 +212,29 @@ enum RecordCmd {
 
 fn cli_crop(path: &Path, region: &Option<String>) -> Result<Option<video::Crop>> {
     let Some(r) = region else { return Ok(None) };
-    let v: Vec<i32> = r.split(',').map(|x| x.trim().parse::<i32>()).collect::<std::result::Result<_, _>>().context("region is x,y,w,h")?;
-    let [x, y, w, h] = v[..] else { bail!("region is x,y,w,h") };
+    let v: Vec<i32> = r
+        .split(',')
+        .map(|x| x.trim().parse::<i32>())
+        .collect::<std::result::Result<_, _>>()
+        .context("region is x,y,w,h")?;
+    let [x, y, w, h] = v[..] else {
+        bail!("region is x,y,w,h")
+    };
     let crop = match video::read_manifest(path) {
         Ok(m) if m.scale > 0.0 => video::crop_from_scanout(&m, x, y, w, h),
         _ => {
             let (vw, vh, _) = video::probe(path)?;
-            video::Crop { x: x.max(0) as u32, y: y.max(0) as u32, w: w.max(2) as u32, h: h.max(2) as u32 }.clamp_to(vw, vh)
+            video::Crop {
+                x: x.max(0) as u32,
+                y: y.max(0) as u32,
+                w: w.max(2) as u32,
+                h: h.max(2) as u32,
+            }
+            .clamp_to(vw, vh)
         }
     };
-    crop.map(Some).ok_or_else(|| anyhow::anyhow!("region lies outside the video"))
+    crop.map(Some)
+        .ok_or_else(|| anyhow::anyhow!("region lies outside the video"))
 }
 
 /// A button as the CLI names it: a physical one, or a role the desktop's
@@ -220,13 +247,16 @@ enum CliButton {
 }
 
 impl CliButton {
-    fn resolve(self) -> Result<Button> {
+    fn resolve(self, backend: &dyn Backend) -> Result<Button> {
         let logical = match self {
             CliButton::Physical(b) => return Ok(b),
             CliButton::Primary => Button::Left,
             CliButton::Secondary => Button::Right,
         };
-        let h = tokio::runtime::Runtime::new()?.block_on(handedness::detect());
+        let h = match backend.handedness() {
+            Some(h) => h,
+            None => tokio::runtime::Runtime::new()?.block_on(handedness::detect()),
+        };
         Ok(h.physical(logical))
     }
 }
@@ -238,7 +268,9 @@ fn parse_button(s: &str) -> Result<CliButton, String> {
         "middle" => Ok(CliButton::Physical(Button::Middle)),
         "primary" => Ok(CliButton::Primary),
         "secondary" => Ok(CliButton::Secondary),
-        _ => Err(format!("unknown button {s}: want primary, secondary, left, right or middle")),
+        _ => Err(format!(
+            "unknown button {s}: want primary, secondary, left, right or middle"
+        )),
     }
 }
 
@@ -265,27 +297,58 @@ fn client(args: &Args) -> Client {
     }
 }
 
+fn open_backend(args: &Args) -> Result<Arc<dyn Backend>> {
+    if let Some(dir) = &args.private {
+        return Ok(Arc::new(PrivateDesktop::open(dir)?));
+    }
+    Ok(Arc::new(client(args)))
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .target(env_logger::Target::Stderr)
         .init();
     let args = Args::parse();
-    let c = client(&args);
     match &args.cmd {
-        Cmd::Live(options) => live::run(&c, options),
-        Cmd::Skydive(options) => live::skydive::run(&c, options),
+        Cmd::Live(options) => live::run(&client(&args), args.private.as_deref(), options),
+        Cmd::Skydive(options) => {
+            live::skydive::run(&client(&args), args.private.as_deref(), options)
+        }
+        Cmd::Decide(options) => {
+            let backend = if options.needs_backend() {
+                Some(open_backend(&args)?)
+            } else {
+                None
+            };
+            live::decide::run(backend.as_deref(), options)
+        }
         Cmd::Doctor => {
-            let mut report = doctor(&c);
-            report.buttons = Some(tokio::runtime::Runtime::new()?.block_on(handedness::detect()));
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let backend = open_backend(&args)?;
+            let hand = match backend.handedness() {
+                Some(h) => h,
+                None => tokio::runtime::Runtime::new()?.block_on(handedness::detect()),
+            };
+            println!("{}", backend.doctor(Some(hand)));
             Ok(())
         }
-        Cmd::Status => print_json(&c.call(&Request::Status)?.header.data),
-        Cmd::Displays => print_json(&c.call(&Request::Displays)?.header.data),
+        Cmd::Status => {
+            let backend = open_backend(&args)?;
+            print_json(&backend.call(&Request::Status)?.header.data)
+        }
+        Cmd::Displays => {
+            let backend = open_backend(&args)?;
+            print_json(&backend.call(&Request::Displays)?.header.data)
+        }
+        Cmd::Layout { .. } if args.private.is_some() => {
+            bail!("`cua layout` is only supported with the physical cuad daemon, not --private")
+        }
         #[cfg(not(feature = "dbus"))]
-        Cmd::Layout { .. } => bail!("layout is unavailable: cua was built without the dbus feature"),
+        Cmd::Layout { .. } => {
+            bail!("layout is unavailable: cua was built without the dbus feature")
+        }
         #[cfg(feature = "dbus")]
         Cmd::Layout { clear, dry_run } => {
+            let c = client(&args);
             let rt = tokio::runtime::Runtime::new()?;
             if *dry_run {
                 let monitors = rt.block_on(layout::query_mutter())?;
@@ -306,9 +369,14 @@ fn main() -> Result<()> {
             no_cursor,
             region,
         } => {
-            let reply = c.call(&Request::Screenshot {
+            let backend = open_backend(&args)?;
+            let reply = backend.call(&Request::Screenshot {
                 max_side: *max_side,
-                format: if *jpeg { ImageFormat::Jpeg } else { ImageFormat::Png },
+                format: if *jpeg {
+                    ImageFormat::Jpeg
+                } else {
+                    ImageFormat::Png
+                },
                 quality: None,
                 cursor: Some(!*no_cursor),
                 region: *region,
@@ -329,85 +397,138 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Cursor => print_json(&c.call(&Request::Cursor)?.header.data),
-        Cmd::Move { x, y } => c.call(&Request::PointerMove { x: *x, y: *y }).map(|_| ()),
+        Cmd::Cursor => {
+            let backend = open_backend(&args)?;
+            print_json(&backend.call(&Request::Cursor)?.header.data)
+        }
+        Cmd::Move { x, y } => {
+            let backend = open_backend(&args)?;
+            backend.call(&Request::PointerMove { x: *x, y: *y }).map(|_| ())
+        }
         Cmd::Click {
             x,
             y,
             button,
             count,
-        } => c
-            .call(&Request::Click {
-                x: *x,
-                y: *y,
-                button: button.resolve()?,
-                count: *count,
-                modifiers: vec![],
-            })
-            .map(|_| ()),
+        } => {
+            let backend = open_backend(&args)?;
+            backend
+                .call(&Request::Click {
+                    x: *x,
+                    y: *y,
+                    button: button.resolve(backend.as_ref())?,
+                    count: *count,
+                    modifiers: vec![],
+                })
+                .map(|_| ())
+        }
         Cmd::Drag {
             from_x,
             from_y,
             to_x,
             to_y,
             button,
-        } => c
-            .call(&Request::Drag {
-                from_x: *from_x,
-                from_y: *from_y,
-                to_x: *to_x,
-                to_y: *to_y,
-                button: button.resolve()?,
-                steps: 12,
-                modifiers: vec![],
-            })
-            .map(|_| ()),
-        Cmd::Scroll { x, y, dx, dy } => c
-            .call(&Request::Scroll {
-                x: *x,
-                y: *y,
-                dx: *dx,
-                dy: *dy,
-                modifiers: vec![],
-            })
-            .map(|_| ()),
-        Cmd::Key { combo } => c
-            .call(&Request::KeyCombo {
-                keys: vec![combo.clone()],
-            })
-            .map(|_| ()),
-        Cmd::Type { text } => type_text(&c, text),
-        Cmd::Wake => c.call(&Request::Wake).map(|_| ()),
-        #[cfg(feature = "atspi")]
-        Cmd::Focused => {
-            let rt = tokio::runtime::Runtime::new()?;
-            let text = rt.block_on(async { kmscua_mcp::atspi::Ui::connect().await?.get_focused().await })?;
-            print!("{text}");
-            Ok(())
+        } => {
+            let backend = open_backend(&args)?;
+            backend
+                .call(&Request::Drag {
+                    from_x: *from_x,
+                    from_y: *from_y,
+                    to_x: *to_x,
+                    to_y: *to_y,
+                    button: button.resolve(backend.as_ref())?,
+                    steps: 12,
+                    modifiers: vec![],
+                })
+                .map(|_| ())
         }
-        #[cfg(not(feature = "atspi"))]
-        Cmd::Focused => bail!("focused is unavailable: cua was built without the atspi feature"),
-        Cmd::Record(rc) => record_cmd(&c, rc),
+        Cmd::Scroll { x, y, dx, dy } => {
+            let backend = open_backend(&args)?;
+            backend
+                .call(&Request::Scroll {
+                    x: *x,
+                    y: *y,
+                    dx: *dx,
+                    dy: *dy,
+                    modifiers: vec![],
+                })
+                .map(|_| ())
+        }
+        Cmd::Key { combo } => {
+            let backend = open_backend(&args)?;
+            backend
+                .call(&Request::KeyCombo {
+                    keys: vec![combo.clone()],
+                })
+                .map(|_| ())
+        }
+        Cmd::Type { text } => {
+            let backend = open_backend(&args)?;
+            type_text(backend.as_ref(), text)
+        }
+        Cmd::Wake => {
+            if args.private.is_some() {
+                bail!("`cua wake` is only supported with the physical cuad daemon, not --private");
+            }
+            client(&args).call(&Request::Wake).map(|_| ())
+        }
+        Cmd::Focused => {
+            let backend = open_backend(&args)?;
+            if let Some(res) = backend.focused() {
+                print!("{}", res?);
+                return Ok(());
+            }
+            #[cfg(feature = "atspi")]
+            {
+                let rt = tokio::runtime::Runtime::new()?;
+                let text =
+                    rt.block_on(async { kmscua_mcp::atspi::Ui::connect().await?.get_focused().await })?;
+                print!("{text}");
+                Ok(())
+            }
+            #[cfg(not(feature = "atspi"))]
+            bail!("focused is unavailable: cua was built without the atspi feature")
+        }
+        Cmd::Record(rc) => {
+            if args.private.is_some() {
+                bail!("`cua record` is only supported with the physical cuad daemon, not --private");
+            }
+            record_cmd(&client(&args), rc)
+        }
         Cmd::Mcp { max_side, tools } => {
             let core = match tools.as_str() {
                 "all" => false,
                 "core" => true,
                 other => bail!("--tools must be all or core, not {other}"),
             };
+            let backend = open_backend(&args)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
-                // The daemon cannot see how the monitors are arranged; tell it
-                // before the model's first screenshot. Best effort: with one
-                // monitor, or on a compositor we cannot ask yet, the
-                // single-display default still works.
-                #[cfg(feature = "dbus")]
-                match layout::push(&c).await {
-                    Ok(s) => log::info!("layout pushed:\n{}", layout::describe(&s)),
-                    Err(e) => log::warn!("layout not pushed ({e:#}); capturing the first display only"),
+                if args.private.is_none() {
+                    let c = client(&args);
+                    // The daemon cannot see how the monitors are arranged; tell it
+                    // before the model's first screenshot. Best effort: with one
+                    // monitor, or on a compositor we cannot ask yet, the
+                    // single-display default still works.
+                    #[cfg(feature = "dbus")]
+                    match layout::push(&c).await {
+                        Ok(s) => log::info!("layout pushed:\n{}", layout::describe(&s)),
+                        Err(e) => log::warn!(
+                            "layout not pushed ({e:#}); capturing the first display only"
+                        ),
+                    }
+                    #[cfg(not(feature = "dbus"))]
+                    log::warn!("layout not pushed (built without the dbus feature); capturing the first display only");
                 }
-                #[cfg(not(feature = "dbus"))]
-                log::warn!("layout not pushed (built without the dbus feature); capturing the first display only");
-                kmscua_mcp::serve_stdio(Arc::new(c), ServeOptions { max_side: *max_side, core_only: core, ..Default::default() }).await
+                kmscua_mcp::serve_stdio(
+                    backend,
+                    ServeOptions {
+                        max_side: *max_side,
+                        core_only: core,
+                        ..Default::default()
+                    },
+                )
+                .await
             })
         }
     }
@@ -415,7 +536,12 @@ fn main() -> Result<()> {
 
 fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
     match rc {
-        RecordCmd::Start { name, fps, max_side, max_seconds } => {
+        RecordCmd::Start {
+            name,
+            fps,
+            max_side,
+            max_seconds,
+        } => {
             let r = c.call(&Request::RecordStart {
                 name: name.clone(),
                 fps: Some(*fps),
@@ -447,7 +573,8 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
                 info.finalized.unwrap_or(false),
                 info.error.clone().unwrap_or_default()
             );
-            let started = std::time::SystemTime::now() - std::time::Duration::from_secs_f32(info.seconds.max(0.0));
+            let started = std::time::SystemTime::now()
+                - std::time::Duration::from_secs_f32(info.seconds.max(0.0));
             let source = c
                 .call(&Request::Status)
                 .ok()
@@ -469,11 +596,28 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
             let dur = video::duration(path)?;
             let (png, times) = video::contact_sheet(path, dur, *tiles, 480)?;
             std::fs::write(out, png)?;
-            eprintln!("tiles at seconds: {}", times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(", "));
+            eprintln!(
+                "tiles at seconds: {}",
+                times
+                    .iter()
+                    .map(|t| format!("{t:.1}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             println!("{}", out.display());
             Ok(())
         }
-        RecordCmd::Frames { path, at, every, scene, region, max, max_side, sheet, out_dir } => {
+        RecordCmd::Frames {
+            path,
+            at,
+            every,
+            scene,
+            region,
+            max,
+            max_side,
+            sheet,
+            out_dir,
+        } => {
             let dur = video::duration(path)?;
             let crop = cli_crop(path, region)?;
             let times: Vec<f32> = if let Some(at) = at {
@@ -481,7 +625,22 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
             } else if let Some(th) = scene {
                 let (_, _, fps) = video::probe(path)?;
                 let (runs, n) = video::changes(path, 0.0, dur, crop, th.clamp(0.0, 1.0))?;
-                eprintln!("{}", video::describe_runs(&runs, n, fps, 0.0, dur, *th, if crop.is_some() { "region" } else { "whole frame" }));
+                eprintln!(
+                    "{}",
+                    video::describe_runs(
+                        &runs,
+                        n,
+                        fps,
+                        0.0,
+                        dur,
+                        *th,
+                        if crop.is_some() {
+                            "region"
+                        } else {
+                            "whole frame"
+                        }
+                    )
+                );
                 if runs.is_empty() {
                     vec![0.0, dur]
                 } else {
@@ -501,11 +660,27 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
             std::fs::create_dir_all(out_dir)?;
             if *sheet {
                 let cols = (times.len() as f32).sqrt().ceil().clamp(1.0, 6.0) as u32;
-                let frames = video::frames_at(path, &times, (*max_side).min((1920 / cols).max(160)), crop)?;
-                let png = video::tile(&frames.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(), cols)?;
+                let frames = video::frames_at(
+                    path,
+                    &times,
+                    (*max_side).min((1920 / cols).max(160)),
+                    crop,
+                )?;
+                let png = video::tile(
+                    &frames.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+                    cols,
+                )?;
                 let f = out_dir.join("sheet.png");
                 std::fs::write(&f, png)?;
-                eprintln!("{} tiles, {cols} across, at seconds: {}", frames.len(), frames.iter().map(|(t, _)| format!("{t:.2}")).collect::<Vec<_>>().join(", "));
+                eprintln!(
+                    "{} tiles, {cols} across, at seconds: {}",
+                    frames.len(),
+                    frames
+                        .iter()
+                        .map(|(t, _)| format!("{t:.2}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
                 println!("{}", f.display());
                 return Ok(());
             }
@@ -516,7 +691,14 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
             }
             Ok(())
         }
-        RecordCmd::Changes { path, region, threshold, from, to, json } => {
+        RecordCmd::Changes {
+            path,
+            region,
+            threshold,
+            from,
+            to,
+            json,
+        } => {
             let dur = video::duration(path)?;
             let (_, _, fps) = video::probe(path)?;
             let crop = cli_crop(path, region)?;
@@ -525,11 +707,35 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
             if *json {
                 let v: Vec<serde_json::Value> = runs
                     .iter()
-                    .map(|r| serde_json::json!({"start": r.start, "end": r.end, "frames": r.frames, "peak": r.peak}))
+                    .map(|r| {
+                        serde_json::json!({"start": r.start, "end": r.end, "frames": r.frames, "peak": r.peak})
+                    })
                     .collect();
-                print_json(&serde_json::json!({"frames": n, "fps": fps, "from": from, "to": to, "threshold": threshold, "runs": v}))
+                print_json(&serde_json::json!({
+                    "frames": n,
+                    "fps": fps,
+                    "from": from,
+                    "to": to,
+                    "threshold": threshold,
+                    "runs": v
+                }))
             } else {
-                println!("{}", video::describe_runs(&runs, n, fps, *from, to, *threshold, if crop.is_some() { "region" } else { "whole frame" }));
+                println!(
+                    "{}",
+                    video::describe_runs(
+                        &runs,
+                        n,
+                        fps,
+                        *from,
+                        to,
+                        *threshold,
+                        if crop.is_some() {
+                            "region"
+                        } else {
+                            "whole frame"
+                        }
+                    )
+                );
                 Ok(())
             }
         }

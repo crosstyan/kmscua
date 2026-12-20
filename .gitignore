@@ -1,3 +1,7 @@
-target/
+**/target/
+**/__pycache__/
+*.pyc
+*.shell-extension.zip
+private-desktop/.deps/
 *.png
 *.ppm

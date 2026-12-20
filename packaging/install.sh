@@ -40,15 +40,23 @@ if [ "$live" = 1 ]; then
     (cd "$here/worker" && CGO_ENABLED=0 go build -o "$here/target/release/cua-planner" .)
 fi
 
+# Public entry points in /usr/local/bin; internal helpers in /usr/local/libexec/kmscua.
+libexec=/usr/local/libexec/kmscua
 sudo install -m755 "$here/target/release/cuad" /usr/local/bin/cuad
 sudo install -m755 "$here/target/release/cua" /usr/local/bin/cua
+if [ "$skydive" = 1 ] || [ "$live" = 1 ]; then
+    sudo install -d "$libexec"
+    sudo install -m755 "$here/overlay/kmscua-overlay" "$libexec/kmscua-overlay"
+    sudo rm -f /usr/local/bin/kmscua-overlay
+fi
 if [ "$skydive" = 1 ]; then
-    sudo install -m755 "$here/skydive/target/release/cua-skydive" /usr/local/bin/cua-skydive
-    sudo install -m755 "$here/overlay/kmscua-overlay" /usr/local/bin/kmscua-overlay
+    sudo install -m755 "$here/skydive/target/release/cua-skydive" "$libexec/cua-skydive"
+    sudo rm -f /usr/local/bin/cua-skydive /usr/local/bin/kmscua-overlay
     if [ "$pion" = 1 ]; then
         for name in cua-pion cua-pion-ssh cua-pion-exit-v1; do
-            sudo install -m755 "$here/target/release/$name" "/usr/local/bin/$name"
+            sudo install -m755 "$here/target/release/$name" "$libexec/$name"
         done
+        sudo rm -f /usr/local/bin/cua-pion /usr/local/bin/cua-pion-ssh /usr/local/bin/cua-pion-exit-v1
     fi
     sudo install -d /usr/local/share/doc/kmscua
     sudo install -m644 "$here/LICENSE" "$here/skydive/LICENSE.opendyv" \
@@ -56,7 +64,8 @@ if [ "$skydive" = 1 ]; then
         /usr/local/share/doc/kmscua/
 fi
 if [ "$live" = 1 ]; then
-    sudo install -m755 "$here/target/release/cua-planner" /usr/local/bin/cua-planner
+    sudo install -m755 "$here/target/release/cua-planner" "$libexec/cua-planner"
+    sudo rm -f /usr/local/bin/cua-planner
     sudo install -d /usr/local/share/doc/kmscua
     sudo install -m644 "$here/LICENSE" "$here/worker/LICENSE.divemakeup" \
         "$here/worker/NOTICE.md" /usr/local/share/doc/kmscua/

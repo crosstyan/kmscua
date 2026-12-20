@@ -1,14 +1,18 @@
 //! The source owns the display selection for a whole task. All crops stay
 //! inside that selection, even when the planner asks to inspect a crop again.
+
+use std::path::Path;
+
 use anyhow::{ensure, Context, Result};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage};
+use kmscua_mcp::{private_desktop::PrivateDesktop, Backend};
 use kmscua_proto::{Client, ImageFormat, Rect, Request, ScreenshotInfo, Status};
 use serde::Deserialize;
 
 use super::{seat, Options};
 
 #[derive(Deserialize)]
-pub(super) struct Crop {
+pub(crate) struct Crop {
     x: f64,
     y: f64,
     width: f64,
@@ -53,12 +57,12 @@ impl Crop {
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(super) struct Clip {
+pub(crate) struct Clip {
     pub fps: u8,
     pub frames: Vec<String>,
 }
 
-pub(super) struct Frame {
+pub(crate) struct Frame {
     pub clip: Option<Clip>,
     pub info: ScreenshotInfo,
     pub jpeg: Vec<u8>,
@@ -66,12 +70,13 @@ pub(super) struct Frame {
 
 enum Capture<'a> {
     File(DynamicImage),
+    Private(PrivateDesktop),
     Snapshot(&'a Client),
     #[cfg(feature = "live-stream")]
     Stream(super::feed::Feed),
 }
 
-pub(super) struct Source<'a> {
+pub(crate) struct Source<'a> {
     pub full: Rect,
     pub revision: u64,
     pub session: Option<String>,
@@ -79,7 +84,7 @@ pub(super) struct Source<'a> {
     max_side: u32,
 }
 
-pub(super) fn select_display(
+pub(crate) fn select_display(
     client: &Client,
     name: &str,
     execute: bool,
@@ -133,10 +138,14 @@ pub(super) fn select_display(
 }
 
 impl<'a> Source<'a> {
-    pub fn open(client: &'a Client, opts: &Options) -> Result<Self> {
+    pub fn open(client: &'a Client, private_dir: Option<&Path>, opts: &Options) -> Result<Self> {
         let max_side = opts.max_side;
         if let Some(path) = &opts.image {
             ensure!(!opts.execute && !opts.stream, "files are for guidance only");
+            ensure!(
+                private_dir.is_none(),
+                "--image cannot be combined with --private"
+            );
             let image = image::open(path).context("open reference image")?;
             return Ok(Self {
                 full: Rect {
@@ -151,10 +160,29 @@ impl<'a> Source<'a> {
                 max_side,
             });
         }
+        if let Some(dir) = private_dir {
+            ensure!(
+                opts.display.is_none(),
+                "--private cannot be combined with --display"
+            );
+            ensure!(
+                !opts.stream,
+                "--stream is only supported on physical displays, not --private"
+            );
+            let desktop = PrivateDesktop::open(dir)?;
+            let full = desktop.region();
+            return Ok(Self {
+                full,
+                revision: 1,
+                session: None,
+                capture: Capture::Private(desktop),
+                max_side,
+            });
+        }
         let name = opts
             .display
             .as_ref()
-            .context("specify --display from cua displays")?;
+            .context("specify --display, --private, or --image")?;
         let (session, revision, full) = select_display(client, name, opts.execute)?;
         let capture = if opts.stream {
             #[cfg(feature = "live-stream")]
@@ -180,6 +208,17 @@ impl<'a> Source<'a> {
         })
     }
 
+    pub fn is_static_file(&self) -> bool {
+        matches!(self.capture, Capture::File(_))
+    }
+
+    pub fn private_desktop(&self) -> Option<&PrivateDesktop> {
+        match &self.capture {
+            Capture::Private(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         if let Some(id) = &self.session {
             ensure!(seat::active()? == *id, "active session changed");
@@ -202,6 +241,21 @@ impl<'a> Source<'a> {
         self.check()?;
         let frame = match &self.capture {
             Capture::File(image) => encode(image, x, y, region, self.max_side)?,
+            Capture::Private(desktop) => {
+                let reply = desktop.call(&Request::Screenshot {
+                    region: Some(region),
+                    max_side: Some(self.max_side),
+                    quality: Some(85),
+                    format: ImageFormat::Jpeg,
+                    cursor: Some(false),
+                })?;
+                let info: ScreenshotInfo = reply.data()?;
+                Frame {
+                    clip: None,
+                    info,
+                    jpeg: reply.payload,
+                }
+            }
             #[cfg(feature = "live-stream")]
             Capture::Stream(feed) => {
                 let (rev, image, clip) = feed.fresh()?;
@@ -251,6 +305,16 @@ impl<'a> Source<'a> {
         self.check()?;
         Ok(frame)
     }
+}
+
+pub(crate) fn encode_jpeg(image: &DynamicImage, max_side: u32) -> Result<Vec<u8>> {
+    let region = Rect {
+        x: 0,
+        y: 0,
+        width: image.width(),
+        height: image.height(),
+    };
+    Ok(encode(image, 0, 0, region, max_side)?.jpeg)
 }
 
 fn encode(image: &DynamicImage, x: u32, y: u32, region: Rect, max_side: u32) -> Result<Frame> {

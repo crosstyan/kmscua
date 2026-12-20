@@ -1,27 +1,20 @@
 //! The helper gets downscaled video. Only this controller can authorize input.
-mod control;
 mod gesture;
-mod overlay;
 mod private;
+use super::control::Control;
+use super::overlay::{self, Overlay, OverlayMode};
 use anyhow::{ensure, Context, Result};
-use control::Control;
 use gesture::{Executor, Gesture};
 use image::{Rgba, RgbaImage};
+use kmscua_mcp::libexec;
 use kmscua_proto::{Client, Rect};
-use overlay::Overlay;
 use std::{
     io::{Read, Write},
-    path::PathBuf,
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, clap::ValueEnum)]
-enum OverlayMode {
-    Controls,
-    Ink,
-}
 
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("source").required(true).args(["display","synthetic","private"])))]
@@ -29,9 +22,6 @@ pub(crate) struct Options {
     /// Share the primary output by connector name. Requires a DMA-BUF grant.
     #[arg(long)]
     display: Option<String>,
-    /// Use a private-desktop/start session directory. Never touches the physical seat.
-    #[arg(long, value_name = "DIR")]
-    private: Option<PathBuf>,
     /// Accept follow-ups, :pause, :resume [instruction] and :stop on stdin.
     #[arg(long)]
     interactive: bool,
@@ -270,17 +260,18 @@ impl Drop for Transport {
     }
 }
 
-pub(crate) fn run(client: &Client, opts: &Options) -> Result<()> {
+pub(crate) fn run(client: &Client, private_dir: Option<&Path>, opts: &Options) -> Result<()> {
     ensure!(
         !opts.prompt.trim().is_empty() && opts.prompt.len() <= 16384,
         "expected 1–16384 bytes of text"
     );
     if opts.synthetic {
-        return serve(client, opts, Source::Synthetic(Panel(0)), None);
+        return serve(client, private_dir, opts, Source::Synthetic(Panel(0)), None);
     }
-    if let Some(dir) = &opts.private {
+    if let Some(dir) = private_dir {
         return serve(
             client,
+            private_dir,
             opts,
             Source::Private(private::Desktop::open(dir)?),
             None,
@@ -301,7 +292,7 @@ pub(crate) fn run(client: &Client, opts: &Options) -> Result<()> {
             stream: None,
             discard_pending: false,
         };
-        serve(client, opts, Source::Physical(display), executor)
+        serve(client, private_dir, opts, Source::Physical(display), executor)
     }
     #[cfg(not(feature = "live-stream"))]
     anyhow::bail!("physical desktop video requires the cua/live-stream feature")
@@ -322,6 +313,7 @@ fn message(reader: &mut impl Read, max: usize) -> Result<Vec<u8>> {
 
 fn serve(
     client: &Client,
+    private_dir: Option<&Path>,
     opts: &Options,
     mut source: Source,
     mut executor: Option<Executor<'_>>,
@@ -331,7 +323,7 @@ fn serve(
     let seconds = opts
         .seconds
         .unwrap_or(if opts.interactive { 300 } else { 30 });
-    let path = std::env::current_exe()?.with_file_name("cua-skydive");
+    let path = libexec::resolve_helper("cua-skydive")?;
     let mut command = Command::new(&path);
     command
         .env_clear()
@@ -357,7 +349,7 @@ fn serve(
     if opts.interactive {
         command.arg("--interactive");
     }
-    if opts.private.is_some() {
+    if private_dir.is_some() {
         command.arg("--private-desktop");
     }
     if opts.overlay == Some(OverlayMode::Ink) {
@@ -494,6 +486,7 @@ fn serve(
                         overlay::present(
                             overlay.as_mut(),
                             value,
+                            "Skydive",
                             &mut last_text,
                             &mut std::io::stderr(),
                         )?

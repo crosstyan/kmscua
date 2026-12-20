@@ -1,5 +1,8 @@
-use super::{control::Control, OverlayMode};
+//! Shared GNOME Shell overlay bridge for `cua live` and `cua skydive`.
+
+use super::control::Control;
 use anyhow::{ensure, Context, Result};
+use kmscua_mcp::libexec;
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -13,7 +16,13 @@ use std::{
     time::Duration,
 };
 
-pub(super) struct Overlay {
+#[derive(Copy, Clone, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum OverlayMode {
+    Controls,
+    Ink,
+}
+
+pub(crate) struct Overlay {
     child: Child,
     input: ChildStdin,
     ack: Receiver<String>,
@@ -24,9 +33,10 @@ pub(super) struct Overlay {
 
 /// A label has a text representation even on a desktop without a canvas.
 /// Report delivery only after the enabled outputs have accepted it.
-pub(super) fn present(
+pub(crate) fn present(
     ui: Option<&mut Overlay>,
     data: Value,
+    speaker: &str,
     last_text: &mut Option<String>,
     terminal: &mut impl Write,
 ) -> Result<bool> {
@@ -49,7 +59,7 @@ pub(super) fn present(
         // Repeated labels can have different positions or IDs. Still
         // deliver those to Shell, but print the escaped text only once.
         if last_text.as_ref() != Some(&text) {
-            writeln!(terminal, "Skydive  {text:?}")?;
+            writeln!(terminal, "{speaker}  {text:?}")?;
             *last_text = Some(text);
         }
         return Ok(true);
@@ -70,13 +80,18 @@ impl Overlay {
         ctl: Control,
         exit: Option<String>,
     ) -> Result<Self> {
-        let path = std::env::current_exe()?.with_file_name("kmscua-overlay");
-        let mut child = Command::new(path)
+        let path = libexec::resolve_helper("kmscua-overlay")?;
+        let mut child = Command::new(&path)
             .arg("--ack")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .context("install kmscua-overlay beside cua and enable the GNOME extension")?;
+            .with_context(|| {
+                format!(
+                    "start {} (install kmscua-overlay and enable the GNOME extension)",
+                    path.display()
+                )
+            })?;
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
         let (tx, ack) = mpsc::sync_channel(1);
@@ -111,9 +126,19 @@ impl Overlay {
             closing,
             exit,
         };
-        this.send(json!({"type":"monitor","connector":connector,"width":size.0,"height":size.1,"controls_only":mode==OverlayMode::Controls}),"ready")?;
+        this.send(
+            json!({
+                "type": "monitor",
+                "connector": connector,
+                "width": size.0,
+                "height": size.1,
+                "controls_only": mode == OverlayMode::Controls
+            }),
+            "ready",
+        )?;
         Ok(this)
     }
+
     fn send(&mut self, data: Value, expect: &str) -> Result<()> {
         let bytes = serde_json::to_vec(&data)?;
         ensure!(bytes.len() <= 16384, "overlay update too large");
@@ -129,6 +154,7 @@ impl Overlay {
         );
         Ok(())
     }
+
     pub fn status(&mut self, paused: bool, armed: bool) -> Result<()> {
         let text = if paused {
             "Paused"
@@ -141,9 +167,10 @@ impl Overlay {
             Some(alias) => format!("{text} via {alias}"),
             None => text.to_owned(),
         };
-        self.send(json!({"type":"clear"}), "ok")?;
-        self.send(json!({"type":"status","paused":paused,"text":text}), "ok")
+        self.send(json!({"type": "clear"}), "ok")?;
+        self.send(json!({"type": "status", "paused": paused, "text": text}), "ok")
     }
+
     pub fn draw(&mut self, data: Value) -> Result<bool> {
         ensure!(
             matches!(
@@ -159,6 +186,7 @@ impl Overlay {
         Ok(true)
     }
 }
+
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
@@ -176,16 +204,23 @@ mod tests {
         let mut out = vec![];
         let mut last = None;
         let label = json!({"type":"label","x":0,"y":10,"text":"Result\n\u{1b}[31m"});
-        assert!(present(None, label.clone(), &mut last, &mut out)?);
-        assert!(present(None, label.clone(), &mut last, &mut out)?);
+        assert!(present(None, label.clone(), "Skydive", &mut last, &mut out)?);
+        assert!(present(None, label.clone(), "Skydive", &mut last, &mut out)?);
         assert_eq!(
             String::from_utf8(out.clone())?,
             "Skydive  \"Result\\n\\u{1b}[31m\"\n"
         );
-        assert!(!present(None, json!({"type":"rect"}), &mut last, &mut out)?);
-        assert!(present(None, json!({"type":"clear"}), &mut last, &mut out)?);
+        assert!(!present(None, json!({"type":"rect"}), "Skydive", &mut last, &mut out)?);
+        assert!(present(None, json!({"type":"clear"}), "Skydive", &mut last, &mut out)?);
         assert!(last.is_none());
-        assert!(present(None, label, &mut last, &mut [0; 1].as_mut_slice()).is_err());
+        let mut live_out = vec![];
+        assert!(present(None, label.clone(), "Live", &mut last, &mut live_out)?);
+        assert_eq!(
+            String::from_utf8(live_out)?,
+            "Live  \"Result\\n\\u{1b}[31m\"\n"
+        );
+        last = None;
+        assert!(present(None, label, "Skydive", &mut last, &mut [0; 1].as_mut_slice()).is_err());
         assert!(last.is_none());
         Ok(())
     }

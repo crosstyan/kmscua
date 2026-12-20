@@ -1,5 +1,7 @@
-//! Local-only controls. Changes invalidate pending input immediately, even
-//! when the video loop is blocked waiting on a remote message.
+//! Local-only controls shared by `cua live` and `cua skydive`.
+//! Changes invalidate pending input immediately, even while waiting on model inference
+//! or remote transport messages.
+
 use anyhow::{ensure, Context, Result};
 use kmscua_proto::Client;
 use std::{
@@ -30,16 +32,18 @@ impl State {
     fn poll(&mut self) {
         if let Some(watch) = &mut self.watch {
             // The daemon closes the pipe on device loss or monitor failure.
-            if !matches!(watch.read(&mut [0]),Err(e) if e.kind()==io::ErrorKind::WouldBlock) {
+            if !matches!(watch.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
                 self.pause();
-                eprintln!("Paused on seat activity or monitor loss. Resume locally with a new instruction.");
+                eprintln!(
+                    "Paused on seat activity or monitor loss. Resume locally with a new instruction."
+                );
             }
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Control {
+pub(crate) struct Control {
     inner: Arc<Mutex<State>>,
     transport: Weak<Mutex<Child>>,
     physical: Option<Client>,
@@ -55,7 +59,7 @@ fn watch(client: &Client) -> Result<UnixStream> {
 }
 
 impl Control {
-    pub(super) fn new(
+    pub(crate) fn new(
         transport: Weak<Mutex<Child>>,
         physical: Option<Client>,
         execute: bool,
@@ -75,7 +79,7 @@ impl Control {
         })
     }
 
-    pub(super) fn stop(&self) {
+    pub(crate) fn stop(&self) {
         let mut s = self.inner.lock().unwrap();
         s.pause();
         s.stopped = true;
@@ -84,11 +88,12 @@ impl Control {
             let _ = t.lock().unwrap().kill();
         }
     }
-    pub(super) fn stopped(&self) -> bool {
+
+    pub(crate) fn stopped(&self) -> bool {
         self.inner.lock().unwrap().stopped
     }
 
-    pub(super) fn command(&self, line: &str) -> Result<()> {
+    pub(crate) fn command(&self, line: &str) -> Result<()> {
         let line = line.trim();
         ensure!(line.len() <= 16384, "instruction too long");
         if line == ":stop" {
@@ -127,7 +132,7 @@ impl Control {
                 .map(str::to_owned);
             if self.execute && s.correction.is_none() {
                 eprintln!(
-                    "Video resumed. Input stays disarmed until a fresh instruction is accepted."
+                    "Session resumed. Input stays disarmed until a fresh instruction is accepted."
                 );
             } else {
                 eprintln!("Session resumed");
@@ -144,7 +149,7 @@ impl Control {
         Ok(())
     }
 
-    pub(super) fn interactive(&self) {
+    pub(crate) fn interactive(&self) {
         eprintln!(
             "Type a follow-up or :pause, :resume [new instruction], :stop. EOF stops the session."
         );
@@ -171,15 +176,17 @@ impl Control {
         });
     }
 
-    pub(super) fn snapshot(&self) -> (u64, bool) {
+    pub(crate) fn snapshot(&self) -> (u64, bool) {
         let mut s = self.inner.lock().unwrap();
         s.poll();
         (s.generation, s.paused)
     }
-    pub(super) fn cancelled(&self, generation: u64) -> bool {
+
+    pub(crate) fn cancelled(&self, generation: u64) -> bool {
         self.snapshot() != (generation, false)
     }
-    pub(super) fn take_prompt(&self, generation: u64) -> Option<Option<String>> {
+
+    pub(crate) fn take_prompt(&self, generation: u64) -> Option<Option<String>> {
         let mut s = self.inner.lock().unwrap();
         s.poll();
         if s.generation != generation || s.paused {
@@ -194,6 +201,7 @@ impl Control {
 mod tests {
     use super::*;
     use std::io::Write;
+
     #[test]
     fn corrections_and_takeover_invalidate_old_work() -> Result<()> {
         let c = Control::new(Weak::new(), None, true)?;
