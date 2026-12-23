@@ -22,10 +22,7 @@ mod pen;
 mod sky;
 pub use pen::{PenPointParam, PenStrokeParams, PenStyle};
 
-/// Cap screenshots and zooms to fit the terminal image renderer.
 const MAX_IMAGE_SIDE: u32 = 2576;
-/// How long a handedness answer is trusted before asking the compositor
-/// again, so flipping the setting mid-session takes effect within seconds.
 const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
@@ -87,12 +84,9 @@ pub struct CuaServer {
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
-    /// Left-handed setting of our pointer, with when it was read.
     hand: Arc<tokio::sync::Mutex<Option<(Instant, Handedness)>>>,
     max_side: u32,
-    /// Server name and instructions sent at `initialize`.
     identity: Arc<(String, String)>,
-    /// Server version at `initialize`; None = this crate's build stamp.
     version: Option<Arc<str>>,
     tool_router: ToolRouter<Self>,
 }
@@ -108,33 +102,28 @@ fn bad(msg: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(msg.into(), None)
 }
 
-// ---------- params: Claude family ----------
-
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
-    /// Wait for the selected view to settle before capturing.
+    #[schemars(description = "Wait for the selected view to settle before capturing")]
     pub settle: Option<bool>,
-    /// Longest side of the returned image in pixels; default the server's
-    /// --max-side (2576). Capped at 2576.
+    #[schemars(description = "Longest side in pixels, up to 2576")]
     pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ZoomParams {
-    /// Region of the last screenshot to magnify: [x0, y0, x1, y1]. Coordinates
-    /// you pass to other tools still refer to the full-screen screenshot,
-    /// never the zoomed image.
+    #[schemars(description = "[x0, y0, x1, y1] in screenshot pixels, end exclusive")]
     pub region: [i32; 4],
-    /// Longest side of the returned crop in pixels; default 2576 (capped).
+    #[schemars(description = "Longest side in pixels, up to 2576")]
     pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TypeParams {
-    /// Literal text to type.
+    #[schemars(description = "Literal text to type")]
     pub text: String,
     pub settle: Option<bool>,
 }
@@ -142,62 +131,55 @@ pub struct TypeParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HoldKeyParams {
-    /// xdotool-style key or chord to hold.
+    #[schemars(description = "xdotool-style key or chord to hold")]
     pub text: String,
-    /// Seconds to hold, 0-100.
+    #[schemars(description = "Seconds to hold, 0-100")]
     pub duration: f32,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitParams {
-    /// Seconds to wait, 0-100.
+    #[schemars(description = "Seconds to wait, 0-100")]
     pub duration: f32,
-    /// Longest side of the returned image in pixels; default the server's
-    /// --max-side (2576). Capped at 2576.
+    #[schemars(description = "Longest side in pixels, up to 2576")]
     pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchDisplayParams {
-    /// Connector name as `doctor` lists it ("DP-2", "HDMI-A-1"), "primary",
-    /// or "all" for the whole desktop again.
+    #[schemars(description = "Connector name as `doctor` lists it (\"DP-2\", \"HDMI-A-1\"), \"primary\", or \"all\" for the whole desktop again")]
     pub display: String,
-    /// Longest side of the returned screenshot in pixels; default 2576
-    /// (capped), so one 4K monitor comes back as 2576x1449.
+    #[schemars(description = "Longest side in pixels, up to 2576")]
     pub max_side: Option<u32>,
 }
 
-
 #[derive(Deserialize, JsonSchema)]
 pub struct BatchParams<T> {
-    /// Executed in order. End with a screenshot to see the result.
+    #[schemars(description = "Executed in order. End with a screenshot to see the result")]
     pub actions: Vec<T>,
 }
 
-// ---------- params: extras ----------
-
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitStableParams {
-    /// Region to watch in the last screenshot's pixels: [x, y, width, height].
-    /// Default: whole screen. Use it to ignore a clock or a blinking caret.
+    #[schemars(description = "[x, y, width, height] in screenshot pixels")]
     pub region: Option<[i32; 4]>,
-    /// How long the region must stay unchanged, default 600 ms.
+    #[schemars(description = "How long the region must stay unchanged, default 600 ms")]
     pub quiet_ms: Option<u32>,
-    /// Give up after this long, default 8000 ms.
+    #[schemars(description = "Give up after this long, default 8000 ms")]
     pub timeout_ms: Option<u32>,
-    /// Fraction of pixels allowed to differ between samples, default 0.002.
+    #[schemars(description = "Fraction of pixels allowed to differ between samples, default 0.002")]
     pub threshold: Option<f32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitChangeParams {
-    /// Region to watch in the last screenshot's pixels: [x, y, width, height].
+    #[schemars(description = "[x, y, width, height] in screenshot pixels")]
     pub region: Option<[i32; 4]>,
-    /// Give up after this long, default 8000 ms.
+    #[schemars(description = "Give up after this long, default 8000 ms")]
     pub timeout_ms: Option<u32>,
-    /// Fraction of pixels that must differ from the starting frame, default 0.01.
+    #[schemars(description = "Fraction of pixels that must differ from the starting frame, default 0.01")]
     pub threshold: Option<f32>,
 }
 
@@ -243,35 +225,36 @@ impl CuaServer {
 
     async fn shot_full_side(&self, max_side: Option<u32>) -> Result<Content, ErrorData> {
         let region = self.screen.lock().unwrap().region();
-        self.capture(region, max_side.unwrap_or(self.max_side), true).await
+        self.refresh(region, max_side.unwrap_or(self.max_side)).await
     }
 
     async fn shot_full(&self) -> Result<Content, ErrorData> {
         self.shot_full_side(self.view().ok().map(|v| v.max_side)).await
     }
 
-    async fn capture(&self, region: Option<Rect>, side: u32, update: bool) -> Result<Content, ErrorData> {
+    async fn refresh(&self, region: Option<Rect>, side: u32) -> Result<Content, ErrorData> {
+        *self.screen.lock().unwrap() = Screen::AwaitingFrame(region);
+        let (image, view) = self.capture(region, side).await?;
+        *self.screen.lock().unwrap() = Screen::Ready { region, view };
+        Ok(image)
+    }
+
+    async fn capture(&self, region: Option<Rect>, side: u32) -> Result<(Content, View), ErrorData> {
         let max_side = side.clamp(16, MAX_IMAGE_SIDE);
-        if update {
-            *self.screen.lock().unwrap() = Screen::AwaitingFrame(region);
-        }
         let reply = self.blocking(move |c| c.call(&Request::Screenshot {
             max_side: Some(max_side), format: ImageFormat::Png, quality: None, cursor: Some(true), region,
         })).await?;
         let info: ScreenshotInfo = reply.data().map_err(err)?;
-        if update {
-            if info.width == 0 || info.height == 0 || info.width > info.source_width || info.height > info.source_height {
-                return Err(bad("invalid screenshot dimensions"));
-            }
-            let view = View {
-                source: Rect { x: info.origin_x, y: info.origin_y, width: info.source_width, height: info.source_height },
-                image_size: (info.width, info.height),
-                max_side,
-            };
-            *self.screen.lock().unwrap() = Screen::Ready { region, view };
+        if info.width == 0 || info.height == 0 || info.width > info.source_width || info.height > info.source_height {
+            return Err(bad("invalid screenshot dimensions"));
         }
+        let view = View {
+            source: Rect { x: info.origin_x, y: info.origin_y, width: info.source_width, height: info.source_height },
+            image_size: (info.width, info.height),
+            max_side,
+        };
         let b64 = base64::engine::general_purpose::STANDARD.encode(&reply.payload);
-        Ok(Content::image(b64, info.mime))
+        Ok((Content::image(b64, info.mime), view))
     }
 
     fn sample(backend: &dyn Backend, region: Option<Rect>) -> anyhow::Result<Vec<u8>> {
@@ -334,7 +317,6 @@ impl CuaServer {
         .await
     }
 
-    /// Tail of every action: `OK`, or with `settle`, a settled screenshot.
     async fn done(&self, settle: bool) -> Result<CallToolResult, ErrorData> {
         if !settle {
             return ok();
@@ -350,10 +332,6 @@ impl CuaServer {
         ]))
     }
 
-    // ----- primitive actions shared by the flat tools and computer_batch -----
-
-    /// The backend's answer when it has one (an X server whose XTEST
-    /// buttons no desktop setting swaps), else the desktop's own setting.
     async fn detect_hand(&self) -> Handedness {
         match self.backend.handedness() {
             Some(h) => h,
@@ -361,8 +339,6 @@ impl CuaServer {
         }
     }
 
-    /// Tools speak of left and right as primary and secondary; this is the
-    /// physical button that means that on this desktop right now.
     async fn physical(&self, logical: Button) -> Button {
         let mut hand = self.hand.lock().await;
         if !matches!(&*hand, Some((at, _)) if at.elapsed() < HANDEDNESS_TTL) {
@@ -440,8 +416,6 @@ impl CuaServer {
     }
 
     async fn do_cursor_position(&self) -> Result<String, ErrorData> {
-        // The hardware cursor plane reflects an injected move only after the
-        // next compositor frame (measured: stale at 0 ms, correct at 50 ms).
         tokio::time::sleep(Duration::from_millis(60)).await;
         let (x, y) = self.cursor_scanout().await?;
         let v = self.view()?;
@@ -457,10 +431,10 @@ impl CuaServer {
     async fn do_zoom(&self, region: [i32; 4], max_side: Option<u32>) -> Result<Content, ErrorData> {
         let [x0, y0, x1, y1] = region;
         let rect = self.view()?.crop([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])?;
-        self.capture(Some(rect), max_side.unwrap_or(MAX_IMAGE_SIDE), false).await
+        let (image, _) = self.capture(Some(rect), max_side.unwrap_or(MAX_IMAGE_SIDE)).await?;
+        Ok(image)
     }
 
-    /// `get_focused` when the backend has no answer of its own.
     #[cfg(feature = "atspi")]
     async fn atspi_focused(&self) -> Result<String, ErrorData> {
         let mut ui = self.ui.lock().await;
@@ -485,8 +459,6 @@ impl CuaServer {
     }
 }
 
-// ---------- tools ----------
-
 #[tool_router]
 impl CuaServer {
     pub fn new(backend: Arc<dyn Backend>, max_side: u32) -> Self {
@@ -510,7 +482,6 @@ impl CuaServer {
         }
     }
 
-    /// Replace the descriptions of the named tools (unknown names are
     pub fn with_descriptions<'a>(mut self, descriptions: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         for (name, text) in descriptions {
             if let Some(route) = self.tool_router.map.get_mut(name) {
@@ -520,23 +491,19 @@ impl CuaServer {
         self
     }
 
-    /// Present the server under another name and instructions than cua's.
     pub fn with_identity(mut self, name: impl Into<String>, instructions: impl Into<String>) -> Self {
         self.identity = Arc::new((name.into(), instructions.into()));
         self
     }
 
-    /// Report another version at `initialize` (the embedding binary's own).
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = Some(Arc::from(version.into()));
         self
     }
 
-    // ----- Claude family -----
-
     #[tool(
         name = "screenshot",
-        description = "Take a screenshot of the whole screen, hardware cursor included, straight from the GPU scanout (works on Wayland, X11, lock screen and login screen, no dialog). The returned image is what subsequent click coordinates are relative to. `max_side` overrides the default 2576 px long side (capped at 2576)."
+        description = "Capture the selected desktop. Coordinates refer to this image until the next full screenshot."
     )]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, ErrorData> {
         if p.settle.unwrap_or(false) {
@@ -603,26 +570,20 @@ impl CuaServer {
         let want = p.display.trim();
         let status: Status = self.blocking(|c| c.call(&Request::Status)?.data()).await?;
         let placed: Vec<_> = status.displays.iter().filter(|d| d.desktop.is_some()).collect();
-        let chosen = if want.eq_ignore_ascii_case("all") {
+        let region = if want.eq_ignore_ascii_case("all") {
             None
         } else if want.eq_ignore_ascii_case("primary") {
-            Some(placed.iter().find(|d| (d.scale - 1.0).abs() < 1e-3).or(placed.first()).ok_or_else(|| bad("no display is placed"))?.desktop)
+            placed.iter().find(|d| (d.scale - 1.0).abs() < 1e-3).or(placed.first())
+                .ok_or_else(|| bad("no display is placed"))?.desktop
         } else {
-            let key = want.to_ascii_uppercase().replace("HDMI-A-", "HDMI-");
-            Some(
-                placed
-                    .iter()
-                    .find(|d| d.name.to_ascii_uppercase().replace("HDMI-A-", "HDMI-") == key)
-                    .ok_or_else(|| {
-                        bad(format!(
-                            "no placed display named {want}; available: {}, primary, all",
-                            placed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
-                        ))
-                    })?
-                    .desktop,
-            )
+            let normalize = |name: &str| name.to_ascii_uppercase().replace("HDMI-A-", "HDMI-");
+            let key = normalize(want);
+            placed.iter().find(|d| normalize(&d.name) == key).ok_or_else(|| {
+                let names = placed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+                bad(format!("no placed display named {want}; available: {names}, primary, all"))
+            })?.desktop
         };
-        let frame = self.capture(chosen.flatten(), p.max_side.unwrap_or(self.max_side), true).await?;
+        let frame = self.refresh(region, p.max_side.unwrap_or(self.max_side)).await?;
         Ok(CallToolResult::success(vec![frame]))
     }
 
@@ -684,7 +645,7 @@ impl CuaServer {
 
     #[tool(
         name = "get_focused",
-        description = "Read, through the accessibility bus, which application and window are active and what element has keyboard focus: its role, name, states, the exact text it holds and the caret position. Use it instead of zoom when you need text verbatim (a path, a number, what you just typed). Coverage depends on the app: GTK, Qt, terminals and Electron with accessibility on answer well; Flutter, GL canvases, video and games expose little or nothing, so a thin answer means the app is silent, not that the field is empty. Trust the screenshot when they disagree. Nothing here changes the screen."
+        description = "Read keyboard focus and accessible text where available. Check the screenshot for apps without accessibility support."
     )]
     async fn get_focused(&self) -> Result<CallToolResult, ErrorData> {
         let text = match self.blocking(|b| b.focused().transpose()).await? {
@@ -696,7 +657,6 @@ impl CuaServer {
 
     #[tool(name = "doctor", description = "Report whether capture, input and clipboard paste are available and why not.")]
     async fn doctor(&self) -> Result<CallToolResult, ErrorData> {
-        // Fresh, and into the cache: doctor is where a wrong guess gets noticed.
         let h = self.detect_hand().await;
         *self.hand.lock().await = Some((Instant::now(), h.clone()));
         let d = self.blocking(move |c| Ok(c.doctor(Some(h)))).await?;
@@ -726,24 +686,15 @@ impl ServerHandler for CuaServer {
     }
 }
 
-/// What `cua mcp` takes on its command line.
 #[derive(Clone, Debug, Default)]
 pub struct ServeOptions {
-    /// Longest side of screenshots sent to the model; None = 2576.
     pub max_side: Option<u32>,
-    /// Server name at `initialize`; None = "kmscua".
     pub name: Option<String>,
-    /// Instructions at `initialize`; None = cua's (GPU scanout wording).
     pub instructions: Option<String>,
-    /// `(tool, description)` pairs replacing cua's tool descriptions; empty
-    /// keeps them all.
     pub descriptions: Vec<(String, String)>,
-    /// Server version at `initialize`; None = cua's build stamp.
     pub version: Option<String>,
 }
 
-/// Serve the tools on stdio with `backend` answering the requests, until
-/// the client hangs up. This is all `cua mcp` does.
 pub async fn serve_stdio(backend: Arc<dyn Backend>, opts: ServeOptions) -> anyhow::Result<()> {
     let mut server = CuaServer::new(backend, opts.max_side.unwrap_or(MAX_IMAGE_SIDE));
     if opts.name.is_some() || opts.instructions.is_some() {
@@ -766,9 +717,6 @@ pub async fn serve_stdio(backend: Arc<dyn Backend>, opts: ServeOptions) -> anyho
     Ok(())
 }
 
-/// Answer pre-`initialize` JSON-RPC requests (such as `server/discover` sent by
-/// some MCP clients) with `-32601 Method not found` until `initialize` arrives,
-/// returning that line so `rmcp` can run the standard handshake.
 async fn preflight_initialize<R, W>(reader: &mut R, writer: &mut W) -> anyhow::Result<Option<String>>
 where
     R: tokio::io::AsyncBufRead + Unpin,

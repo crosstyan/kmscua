@@ -16,7 +16,7 @@ struct Click {
     mouse_button: Option<MouseButton>,
     #[schemars(range(min = 1, max = 3))]
     click_count: Option<u32>,
-    /// Optional modifiers such as "ctrl+shift".
+    #[schemars(description = "Optional modifiers such as \"ctrl+shift\"")]
     text: Option<String>,
     settle: Option<bool>,
 }
@@ -28,7 +28,7 @@ struct Drag {
     from_y: i32,
     to_x: i32,
     to_y: i32,
-    /// Optional modifiers such as "shift".
+    #[schemars(description = "Optional modifiers such as \"shift\"")]
     text: Option<String>,
     settle: Option<bool>,
 }
@@ -52,7 +52,7 @@ struct Scroll {
     #[serde(rename = "scrollY", default)]
     #[schemars(range(min = -100, max = 100))]
     dy: i32,
-    /// Optional modifiers such as "ctrl".
+    #[schemars(description = "Optional modifiers such as \"ctrl\"")]
     text: Option<String>,
     settle: Option<bool>,
 }
@@ -73,7 +73,7 @@ struct PenClick {
     y: i32,
     #[serde(flatten)]
     style: PenStyle,
-    /// Optional modifiers such as "alt".
+    #[schemars(description = "Optional modifiers such as \"alt\"")]
     text: Option<String>,
     settle: Option<bool>,
 }

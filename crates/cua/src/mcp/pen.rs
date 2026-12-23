@@ -1,6 +1,3 @@
-//! Agent-facing stylus arguments. Compact tuples cover the common case.
-//! Named samples also allow individual tilt axes to be overridden.
-
 use super::*;
 use kmscua_proto::{validate_stroke, PenPoint};
 
@@ -20,33 +17,33 @@ pub enum PenPointParam {
 
 #[derive(Deserialize, JsonSchema, Default)]
 pub struct PenStyle {
-    /// Default pressure (0.5).
+    #[schemars(description = "Default pressure (0.5)")]
     #[schemars(range(min = 0, max = 1))]
     pressure: Option<f32>,
-    /// Default horizontal tilt (0).
+    #[schemars(description = "Default horizontal tilt (0)")]
     #[schemars(range(min = -64, max = 63))]
     tilt_x: Option<i32>,
-    /// Default vertical tilt (0).
+    #[schemars(description = "Default vertical tilt (0)")]
     #[schemars(range(min = -64, max = 63))]
     tilt_y: Option<i32>,
-    /// Flip to the stylus eraser.
+    #[schemars(description = "Flip to the stylus eraser")]
     eraser: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PenStrokeParams {
-    /// [x,y], [x,y,pressure], or {x,y,pressure?,tilt_x?,tilt_y?}. Samples override stroke defaults.
+    #[schemars(description = "[x,y], [x,y,pressure], or {x,y,pressure?,tilt_x?,tilt_y?}. Samples override stroke defaults")]
     #[schemars(length(min = 1, max = 1024))]
     pub points: Vec<PenPointParam>,
     #[serde(flatten)]
     pub style: PenStyle,
-    /// Curve through the points. Default straight segments.
+    #[schemars(description = "Curve through the points. Default straight segments")]
     pub smooth: Option<bool>,
-    /// Travel time in seconds. Default follows path length.
+    #[schemars(description = "Travel time in seconds. Default follows path length")]
     #[schemars(range(min = 0.01, max = 10))]
     pub duration: Option<f32>,
-    /// Modifier keys held for the gesture.
+    #[schemars(description = "Modifier keys held for the gesture")]
     pub text: Option<String>,
     pub settle: Option<bool>,
 }
@@ -104,7 +101,6 @@ impl CuaServer {
         duration: Option<f32>,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
-        // A concurrent screenshot must never change scale halfway through a stroke.
         let view = self.view()?;
         let points = samples
             .iter()

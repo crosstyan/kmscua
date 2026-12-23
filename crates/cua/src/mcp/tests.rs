@@ -2,7 +2,6 @@ use super::*;
 use kmscua_proto::{Header, Reply};
 use serde_json::{json, Value};
 
-// An offset secondary display. Asking for an 80px screenshot halves both axes.
 pub(super) const SIDE: Rect = Rect {
     x: 256,
     y: 24,
@@ -12,6 +11,7 @@ pub(super) const SIDE: Rect = Rect {
 
 pub(super) struct Desktop {
     pen: bool,
+    pub(super) fail_frame: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<Request>>,
 }
 
@@ -52,6 +52,7 @@ impl Backend for Desktop {
             Request::Screenshot {
                 region, max_side, ..
             } => {
+                anyhow::ensure!(!self.fail_frame.swap(false, std::sync::atomic::Ordering::Relaxed), "capture failed");
                 let r = region.unwrap_or(Rect {
                     x: 0,
                     y: 0,
@@ -91,6 +92,7 @@ pub(super) fn params<T: serde::de::DeserializeOwned>(args: Value) -> Parameters<
 pub(super) async fn focused(pen: bool) -> (CuaServer, Arc<Desktop>) {
     let desktop = Arc::new(Desktop {
         pen,
+        fail_frame: Default::default(),
         calls: Mutex::default(),
     });
     let server = CuaServer::new(desktop.clone(), 80);

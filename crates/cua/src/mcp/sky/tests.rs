@@ -16,6 +16,22 @@ async fn call(server: &CuaServer, name: &str, args: Value) -> Result<CallToolRes
 }
 
 #[tokio::test]
+async fn failed_switch_blocks_input_until_the_selected_display_is_captured() {
+    let (server, desktop) = focused(true).await;
+    desktop.fail_frame.store(true, std::sync::atomic::Ordering::Relaxed);
+    call(&server, "switch_display", json!({"display":"all"})).await.unwrap_err();
+    desktop.take();
+    let point = json!({"x":1, "y":2});
+    call(&server, "move", point.clone()).await.unwrap_err();
+    assert!(desktop.take().is_empty());
+    call(&server, "screenshot", json!({"max_side":416})).await.unwrap();
+    call(&server, "move", point).await.unwrap();
+    assert!(matches!(desktop.take().as_slice(), [
+        Request::Screenshot { region: None, .. }, Request::PointerMove { x: 1, y: 2 }
+    ]));
+}
+
+#[tokio::test]
 async fn direct_and_batched_actions_match_in_screenshot_pixels() {
     let (server, desktop) = focused(true).await;
     let actions = json!([
