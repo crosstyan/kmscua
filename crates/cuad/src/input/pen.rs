@@ -53,32 +53,25 @@ impl<D: Device> Input<D> {
             tool,
             self.desktop,
         )
-        .and_then(|()| {
+        .and_then(|hover| {
             self.with_pressed(
                 codes.into_iter().map(Control::Key),
                 Duration::from_millis(12),
                 |input| {
-                    let result = draw(&mut pen, input.client.as_ref(), &samples);
-                    lift = release(
-                        &mut pen,
-                        &[
-                            key(KeyCode::BTN_TOUCH, 0),
-                            abs(AbsoluteAxisCode::ABS_PRESSURE, 0),
-                            abs(AbsoluteAxisCode::ABS_DISTANCE, 10),
-                        ],
-                    );
-                    if result.is_ok() && lift.is_ok() {
-                        let x = points.last().unwrap().x;
-                        for offset in [2, 4, 6] {
-                            input.pause(Duration::from_millis(12))?;
-                            pen.emit(&[
-                                hover_x(input.desktop, x, offset),
-                                abs(AbsoluteAxisCode::ABS_DISTANCE, 10 + offset),
-                            ])
-                            .context("pen retreat")?;
+                    let (contact, stroke) = hover.draw(input.client.as_ref(), &samples);
+                    let hover = match contact.lift() {
+                        Ok(hover) => hover,
+                        Err(e) => {
+                            lift = Err(e);
+                            return stroke;
                         }
-                    }
-                    result
+                    };
+                    stroke?;
+                    hover.retreat(
+                        input.client.as_ref(),
+                        input.desktop,
+                        points.last().unwrap().x,
+                    )
                 },
             )
         });
@@ -119,13 +112,41 @@ fn hover_x(desktop: Rect, x: i32, offset: i32) -> InputEvent {
     abs(AbsoluteAxisCode::ABS_X, value)
 }
 
-fn approach(
-    pen: &mut impl Device,
+struct Hover<'a, D>(&'a mut D);
+#[must_use]
+struct Contact<'a, D>(&'a mut D);
+
+impl<'a, D: Device> Hover<'a, D> {
+    fn draw(
+        self,
+        socket: Option<&UnixStream>,
+        samples: &[(Duration, PenPoint)],
+    ) -> (Contact<'a, D>, Result<()>) {
+        let result = emit_stroke(self.0, socket, samples);
+        (Contact(self.0), result)
+    }
+
+    fn retreat(self, socket: Option<&UnixStream>, desktop: Rect, x: i32) -> Result<()> {
+        for offset in [2, 4, 6] {
+            wait(socket, Duration::from_millis(12))?;
+            self.0
+                .emit(&[
+                    hover_x(desktop, x, offset),
+                    abs(AbsoluteAxisCode::ABS_DISTANCE, 10 + offset),
+                ])
+                .context("pen retreat")?;
+        }
+        Ok(())
+    }
+}
+
+fn approach<'a, D: Device>(
+    pen: &'a mut D,
     socket: Option<&UnixStream>,
     p: PenPoint,
     tool: KeyCode,
     desktop: Rect,
-) -> Result<()> {
+) -> Result<Hover<'a, D>> {
     pen.emit(&[
         key(tool, 1),
         hover_x(desktop, p.x, 6),
@@ -144,10 +165,25 @@ fn approach(
         ])
         .context("pen approach")?;
     }
-    wait(socket, Duration::from_millis(20))
+    wait(socket, Duration::from_millis(20))?;
+    Ok(Hover(pen))
 }
 
-fn draw(
+impl<'a, D: Device> Contact<'a, D> {
+    fn lift(self) -> std::io::Result<Hover<'a, D>> {
+        release(
+            self.0,
+            &[
+                key(KeyCode::BTN_TOUCH, 0),
+                abs(AbsoluteAxisCode::ABS_PRESSURE, 0),
+                abs(AbsoluteAxisCode::ABS_DISTANCE, 10),
+            ],
+        )?;
+        Ok(Hover(self.0))
+    }
+}
+
+fn emit_stroke(
     pen: &mut impl Device,
     socket: Option<&UnixStream>,
     samples: &[(Duration, PenPoint)],
