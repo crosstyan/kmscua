@@ -1,11 +1,3 @@
-//! The MCP tools as one-shot CLI verbs, for agents that run shell commands
-//! but cannot register an MCP server.
-//!
-//! Each verb opens the display, does one thing, and exits: non-zero with a
-//! message on failure. Coordinates are pixels of the LAST `xcua screenshot`,
-//! mapped through `<state>/view.json` exactly as the MCP layer maps them
-//! (see `view.rs`). While `xcua record` runs, every action is stamped into
-//! its timeline, as MCP tool calls are.
 //!
 //! Every verb answers an [`Out`]: a line of text for people and models, and
 //! a JSON value for `--json`.
@@ -21,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::view::View;
 use crate::xvfb::State;
-use crate::{recd, XBackend};
+use crate::XBackend;
 
 /// What a verb answers.
 pub struct Out {
@@ -56,7 +48,7 @@ impl Ctx {
     /// `warn_view`: say so when a saved view is set aside (not for
     /// `screenshot`, which replaces it anyway).
     pub fn open(state: State, display: &str, shm: bool, warn_view: bool) -> Result<Self> {
-        let backend = XBackend::open(display, shm, &state.recordings())?;
+        let backend = XBackend::open(display, shm)?;
         let screen = backend.screen_size()?;
         let (view, warning) = View::load(&state.dir, display, screen);
         if let (Some(w), true) = (warning, warn_view) {
@@ -67,10 +59,6 @@ impl Ctx {
 
     fn call(&self, req: &Request) -> Result<kmscua_proto::Reply> {
         self.backend.call(req)
-    }
-
-    fn stamp(&self, what: &str) {
-        recd::stamp(&self.state, what);
     }
 
     fn desktop(&self, x: i32, y: i32) -> (i32, i32) {
@@ -94,7 +82,6 @@ impl Ctx {
         std::fs::write(out, &reply.payload).with_context(|| format!("write {}", out.display()))?;
         self.view = View::from_info(&self.display, &info, max_side);
         self.view.save(&self.state.dir)?;
-        self.stamp("screenshot");
         Ok(Out::ok(
             format!(
                 "{}: {}x{} of {}x{} on {} (scale {:.3}); coordinates now refer to this image",
@@ -113,27 +100,17 @@ impl Ctx {
     pub fn click(&self, x: i32, y: i32, button: Button, count: u32, mods: &[String]) -> Result<Out> {
         let (dx, dy) = self.desktop(x, y);
         self.call(&Request::Click { x: dx, y: dy, button, count, modifiers: mods.to_vec() })?;
-        let what = match (button, count) {
-            (Button::Left, 2) => "double_click",
-            (Button::Left, 3) => "triple_click",
-            (Button::Left, _) => "left_click",
-            (Button::Right, _) => "right_click",
-            (Button::Middle, _) => "middle_click",
-        };
-        self.stamp(&format!("{what} [{x}, {y}]"));
         Ok(Out::ok("OK", json!({ "ok": true, "at": [x, y], "screen": [dx, dy] })))
     }
 
     pub fn move_to(&self, x: i32, y: i32) -> Result<Out> {
         let (dx, dy) = self.desktop(x, y);
         self.call(&Request::PointerMove { x: dx, y: dy })?;
-        self.stamp(&format!("mouse_move [{x}, {y}]"));
         Ok(Out::ok("OK", json!({ "ok": true, "at": [x, y], "screen": [dx, dy] })))
     }
 
     pub fn button(&self, down: bool) -> Result<Out> {
         self.call(&Request::PointerButton { button: Button::Left, down })?;
-        self.stamp(if down { "left_mouse_down" } else { "left_mouse_up" });
         Ok(Out::ok("OK", json!({ "ok": true })))
     }
 
@@ -153,7 +130,6 @@ impl Ctx {
             steps: 16,
             modifiers: mods.to_vec(),
         })?;
-        self.stamp(&format!("left_click_drag {from:?} -> [{}, {}]", to.0, to.1));
         Ok(Out::ok("OK", json!({ "ok": true })))
     }
 
@@ -164,7 +140,6 @@ impl Ctx {
             None => self.pointer()?,
         };
         self.call(&Request::Scroll { x, y, dx, dy, modifiers: mods.to_vec() })?;
-        self.stamp(&format!("scroll dx={dx} dy={dy}"));
         Ok(Out::ok("OK", json!({ "ok": true })))
     }
 
@@ -176,8 +151,6 @@ impl Ctx {
     /// itself, so this is one request).
     pub fn type_slowly(&self, text: &str, delay_ms: u32) -> Result<Out> {
         self.call(&Request::Type { text: text.to_string(), delay_ms: Some(delay_ms) })?;
-        let shown: String = text.chars().take(40).collect();
-        self.stamp(&format!("type {shown:?}"));
         Ok(Out::ok("OK", json!({ "ok": true, "chars": text.chars().count() })))
     }
 
@@ -190,13 +163,11 @@ impl Ctx {
                 self.call(&Request::KeyCombo { keys: vec![c.clone()] })?;
             }
         }
-        self.stamp(&format!("key {}", combos.join(" ")));
         Ok(Out::ok("OK", json!({ "ok": true })))
     }
 
     pub fn hold(&self, keys: &str, seconds: f32) -> Result<Out> {
         self.call(&Request::KeyHold { keys: vec![keys.to_string()], seconds: seconds.clamp(0.0, 100.0) })?;
-        self.stamp(&format!("hold_key {keys} {seconds}s"));
         Ok(Out::ok("OK", json!({ "ok": true })))
     }
 
@@ -224,7 +195,6 @@ impl Ctx {
         })?;
         let info: ScreenshotInfo = reply.data()?;
         std::fs::write(out, &reply.payload).with_context(|| format!("write {}", out.display()))?;
-        self.stamp(&format!("zoom {region:?}"));
         Ok(Out::ok(
             format!(
                 "{}: {}x{} of screen region {}x{}+{}+{}; coordinates still refer to the last screenshot",
@@ -276,7 +246,6 @@ impl Ctx {
         };
         let stable = quiet_since.elapsed() >= Duration::from_millis(quiet_ms as u64);
         let secs = t0.elapsed().as_secs_f32();
-        self.stamp(&format!("wait_for_stable -> {}", if stable { "settled" } else { "timeout" }));
         let text = if stable {
             format!("settled after {secs:.1}s")
         } else {
@@ -301,7 +270,6 @@ impl Ctx {
             }
         };
         let secs = t0.elapsed().as_secs_f32();
-        self.stamp(&format!("wait_for_change -> {}", if changed { "changed" } else { "timeout" }));
         let text = if changed {
             format!("changed after {secs:.1}s (change ratio {ratio:.4})")
         } else {
@@ -339,7 +307,6 @@ impl Ctx {
                 };
                 if ready {
                     let secs = t0.elapsed().as_secs_f32();
-                    self.stamp(&format!("wait_window -> {}", w.summary()));
                     return Ok(Out::ok(
                         format!("{} after {secs:.1}s: {}", if painted { "painted" } else { "mapped" }, w.summary()),
                         json!({ "found": true, "seconds": secs, "window": w }),
@@ -368,7 +335,7 @@ impl Ctx {
     /// Make the window matching `class` (default: the focused one) fill
     /// the screen.
     pub fn maximize(&self, class: Option<&str>) -> Result<Out> {
-        let r = self.backend.with_x(|c, root| -> Result<(crate::x11::AppWindow, &'static str, Option<crate::x11::AppWindow>)> {
+        let r = self.backend.with_x(|c, root| -> Result<(&'static str, Option<crate::x11::AppWindow>)> {
             let w = match class {
                 Some(k) => crate::x11::app_windows(c, root)
                     .into_iter()
@@ -380,10 +347,9 @@ impl Ctx {
             };
             let how = crate::x11::maximize(c, root, &w)?;
             let after = crate::x11::app_window(c, root, w.top, w.client);
-            Ok((w, how, after))
+            Ok((how, after))
         })?;
-        let (before, how, after) = r;
-        self.stamp(&format!("maximize {}", before.summary()));
+        let (how, after) = r;
         let now = after.as_ref().map(|a| a.summary()).unwrap_or_default();
         Ok(Out::ok(format!("{how}: {now}"), json!({ "ok": true, "how": how, "window": after })))
     }

@@ -8,10 +8,7 @@
 
 mod capture;
 mod input;
-#[cfg(feature = "jetson")]
-mod jetson;
 mod keymap;
-mod recorder;
 mod server;
 
 use std::path::PathBuf;
@@ -54,17 +51,6 @@ struct Args {
     /// plain names, which land on seat0 like a physical keyboard.
     #[arg(long, env = "KMSCUA_SEAT")]
     seat: Option<String>,
-    /// Disable screen recording (on by default when a GStreamer H.264
-    /// encoder is present).
-    #[arg(long)]
-    no_record: bool,
-    /// Force an encoder: jetson-zc (Jetson zero-copy, needs the `jetson` build
-    /// feature), nvv4l2h264enc (Jetson), nvh264enc (NVENC), x264enc, openh264enc.
-    #[arg(long, env = "KMSCUA_RECORD_CODEC")]
-    record_codec: Option<String>,
-    /// Where recordings are written.
-    #[arg(long, default_value = "/var/lib/kmscua/recordings", env = "KMSCUA_RECORD_DIR")]
-    record_dir: PathBuf,
     /// Where the last pushed monitor layout is kept, so it survives a
     /// daemon restart. It is re-checked against the connected displays.
     #[arg(long, default_value = "/var/lib/kmscua/layout.json", env = "KMSCUA_LAYOUT_FILE")]
@@ -103,57 +89,10 @@ fn main() -> Result<()> {
         if capture.cursor_supported() { "ok" } else { "unavailable" }
     );
     let input = input::Input::create(desktop, args.seat.as_deref()).context("create uinput devices")?;
-    // Encoder detection shells out to gst-inspect, which rebuilds the
-    // GStreamer registry on first run as root (25 s measured). Do it off
-    // the startup path; recording requests before it finishes are refused
-    // with "detecting".
-    let codec_slot: server::CodecSlot = Default::default();
-    let zero_copy = !args.no_record && recorder::zero_copy_probe(&mut capture, args.record_codec.as_deref());
-    if zero_copy {
-        log::info!("recording: {} (VIC + NVENC from the scanout dma-buf) -> {}", recorder::ZERO_COPY, args.record_dir.display());
-    }
-    if args.record_codec.as_deref() == Some(recorder::ZERO_COPY) {
-        // Forced: no GStreamer fallback, and no gst-inspect run.
-        *codec_slot.lock().unwrap() = Some(None);
-    } else if !args.no_record {
-        let slot = codec_slot.clone();
-        let preferred = args.record_codec.clone();
-        let dir = args.record_dir.clone();
-        std::env::set_var("GST_REGISTRY", dir.join("../gst-registry.bin"));
-        std::thread::Builder::new()
-            .name("codec-detect".into())
-            .spawn(move || {
-                let c = recorder::detect(preferred.as_deref());
-                match c {
-                    Some(c) => log::info!(
-                        "recording: {} ({}) -> {}",
-                        c.name(),
-                        if c.hardware() { "hardware" } else { "software" },
-                        dir.display()
-                    ),
-                    None => log::warn!("recording: no usable GStreamer H.264 encoder, disabled"),
-                }
-                *slot.lock().unwrap() = Some(c);
-            })
-            .expect("spawn codec detection");
-    } else {
-        *codec_slot.lock().unwrap() = Some(None);
-    }
-    let owner_uid = match args.owner.as_deref() {
-        Some(u) => Some(server::lookup_uid(u)?),
-        None => None,
-    };
-    let rec = server::RecordConfig {
-        codec: codec_slot,
-        dir: args.record_dir.clone(),
-        owner_uid,
-        zero_copy,
-    };
     let stream_uid = args.stream_user.as_deref().map(server::lookup_uid).transpose()?;
     let mut daemon = server::Daemon::new(
         capture,
         input,
-        rec,
         args.layout_file.clone(),
         stream_uid,
         args.seat.as_deref(),

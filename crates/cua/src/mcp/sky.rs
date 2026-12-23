@@ -180,11 +180,7 @@ impl CuaServer {
             MouseButton::Middle => Button::Middle,
         };
         self.do_click(coord, button, count, &p.text).await?;
-        self.done(
-            format!("click {button:?} x{count} {coord:?}"),
-            p.settle.unwrap_or(false),
-        )
-        .await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -196,11 +192,7 @@ impl CuaServer {
         let start = view.check(p.from_x, p.from_y)?;
         let end = view.check(p.to_x, p.to_y)?;
         self.do_drag(Some(start), end, &p.text).await?;
-        self.done(
-            format!("drag {start:?} -> {end:?}"),
-            p.settle.unwrap_or(false),
-        )
-        .await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -210,8 +202,7 @@ impl CuaServer {
     async fn sky_move(&self, Parameters(p): Parameters<Move>) -> Result<CallToolResult, ErrorData> {
         let coord = self.view.lock().unwrap().check(p.x, p.y)?;
         self.do_move(coord).await?;
-        self.done(format!("move {coord:?}"), p.settle.unwrap_or(false))
-            .await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -238,11 +229,7 @@ impl CuaServer {
             modifiers: modifiers(&p.text),
         };
         self.blocking(move |c| c.call(&req)).await?;
-        self.done(
-            format!("scroll {},{} by {},{}", p.x, p.y, p.dx, p.dy),
-            p.settle.unwrap_or(false),
-        )
-        .await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(

@@ -243,31 +243,6 @@ pub enum Request {
     },
     /// Nudge the pointer by one pixel and back, to wake a blanked output.
     Wake,
-    /// Start recording the scanout to an MP4 in the daemon's recording dir.
-    RecordStart {
-        /// Base name without extension; default is a timestamp.
-        #[serde(default)]
-        name: Option<String>,
-        /// Frames per second, default 15.
-        #[serde(default)]
-        fps: Option<u32>,
-        /// Longest side of the encoded video, default 1920 (integer box
-        /// downscale of the scanout, so 3840 -> 1920).
-        #[serde(default)]
-        max_side: Option<u32>,
-        /// Video bitrate in kbit/s, default 6000.
-        #[serde(default)]
-        bitrate_kbps: Option<u32>,
-        /// Stop automatically after this many seconds, default 600.
-        #[serde(default)]
-        max_seconds: Option<u32>,
-        /// Composite the cursor, default true.
-        #[serde(default)]
-        cursor: Option<bool>,
-    },
-    /// Stop the recording and finalize the file.
-    RecordStop,
-    RecordStatus,
     /// Tell the daemon how the compositor arranges the displays. DRM only
     /// knows each CRTC's mode; where a monitor sits next to another, and at
     /// what scale, lives in the compositor. `cua layout` reads it there and
@@ -294,22 +269,6 @@ pub struct LayoutMonitor {
     pub height: u32,
     #[serde(default)]
     pub primary: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordInfo {
-    pub recording: bool,
-    pub path: Option<String>,
-    pub codec: Option<String>,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub frames: u64,
-    pub dropped: u64,
-    pub seconds: f32,
-    /// Set once stopped: whether the encoder exited cleanly and the file is playable.
-    pub finalized: Option<bool>,
-    pub error: Option<String>,
 }
 
 fn one() -> u32 {
@@ -383,7 +342,7 @@ pub struct ScreenshotInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
-    /// Generation of the KMS desktop mapping. Zero if unknown or frozen for recording.
+    /// Generation of the KMS desktop mapping. Zero if unknown.
     #[serde(default)]
     pub layout_rev: u64,
     pub version: String,
@@ -411,10 +370,6 @@ pub struct Status {
     pub pen_device: String,
     pub cursor_supported: bool,
     pub requests_served: u64,
-    /// Encoder the recorder will use, None when recording is disabled or no
-    /// GStreamer encoder was found.
-    pub record_codec: Option<String>,
-    pub record_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

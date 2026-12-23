@@ -1,10 +1,3 @@
-//! Unix-socket request loop plus a capture worker thread.
-//!
-//! Input runs on the request thread (one request at a time, so actions never
-//! interleave). Capture and recording run on a worker that owns the DRM
-//! context: it answers screenshot requests over a channel and, while a
-//! recording is active, grabs a frame on every tick between requests.
-
 mod activity;
 mod stream;
 
@@ -19,28 +12,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use kmscua_proto::{
-    read_json_frame, write_frame, Header, PenPoint, ImageFormat, LayoutMonitor, RecordInfo, Rect, Request,
+    read_json_frame, write_frame, Header, PenPoint, ImageFormat, LayoutMonitor, Rect, Request,
     Status,
 };
 use serde_json::json;
 
 use crate::capture::Capturer;
 use crate::input::Input;
-use crate::recorder::{self, Codec, RecordOpts, Recorder};
-
-/// None = detection still running; Some(None) = recording unavailable.
-pub type CodecSlot = std::sync::Arc<std::sync::Mutex<Option<Option<Codec>>>>;
-
-pub struct RecordConfig {
-    pub codec: CodecSlot,
-    pub dir: PathBuf,
-    /// uid to chown finished recordings to (the socket owner), if any.
-    pub owner_uid: Option<u32>,
-    /// Record through the Jetson zero-copy backend (probed at startup);
-    /// the GStreamer codec, if any, is the fallback.
-    pub zero_copy: bool,
-}
-
 enum CaptureCmd {
     Export(Sender<Result<stream::Export>>),
     LayoutRev(Sender<u64>),
@@ -62,23 +40,11 @@ enum CaptureCmd {
         monitors: Vec<LayoutMonitor>,
         reply: Sender<Result<Rect>>,
     },
-    RecordStart {
-        name: Option<String>,
-        fps: u32,
-        max_side: u32,
-        bitrate_kbps: u32,
-        max_seconds: u32,
-        cursor: bool,
-        reply: Sender<Result<RecordInfo>>,
-    },
-    RecordStop(Sender<Result<RecordInfo>>),
-    RecordStatus(Sender<RecordInfo>),
 }
 
 struct CaptureInfo {
     gpu_driver: Option<String>,
     cursor_supported: bool,
-    record_codec: Option<String>,
     layout: Option<String>,
 }
 
@@ -90,21 +56,11 @@ type DesktopUpdate = Arc<Mutex<Option<Rect>>>;
 struct CaptureWorker {
     layout_rev: u64,
     capture: Capturer,
-    rec: RecordConfig,
-    recorder: Option<Recorder>,
-    last_info: Option<RecordInfo>,
     desktop_update: DesktopUpdate,
 }
 
 impl CaptureWorker {
-    /// Re-enumerate after a hotplug. Not while recording: the recorder's
-    /// frame size is fixed, so the change waits until it stops.
     fn hotplug(&mut self) -> u64 {
-        // Zero withholds the live revision whenever the current placement
-        // cannot be verified. Legacy captures still use the last good layout.
-        if self.recorder.as_ref().is_some_and(Recorder::is_running) {
-            return 0;
-        }
         match self.capture.check_hotplug() {
             Ok(true) => {
                 self.layout_rev += 1;
@@ -134,86 +90,14 @@ impl CaptureWorker {
             if probe.is_none() && self.capture.calibration_pending() {
                 probe = Some(now + Duration::from_millis(50));
             }
-            let next_record = self.recorder.as_ref().filter(|r| r.is_running()).map(Recorder::next_tick);
-            // An always-readable request queue must not starve the recorder.
-            if next_record.is_some_and(|due| due <= now) {
-                self.tick();
-            }
-            let timeout = next_record.into_iter().chain(probe).min()
+            let timeout = probe
                 .map(|due| due.saturating_duration_since(Instant::now()))
                 .unwrap_or(Duration::from_secs(3600));
             match rx.recv_timeout(timeout) {
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(mut r) = self.recorder.take() {
-                        let _ = r.stop();
-                    }
-                    return;
-                }
+                Err(RecvTimeoutError::Disconnected) => return,
             }
-        }
-    }
-
-    fn tick(&mut self) {
-        let Some(rec) = self.recorder.as_mut() else { return };
-        if !rec.is_running() {
-            return;
-        }
-        if rec.over_time() {
-            log::info!("recorder: max_seconds reached, stopping");
-            self.finish_recording();
-            return;
-        }
-        let factor = rec.factor();
-        let want_cursor = rec.wants_cursor();
-        if rec.zero_copy() {
-            let shot = self
-                .capture
-                .grab_scanout(want_cursor)
-                .map_err(|e| log::debug!("recorder: grab failed, repeating frame: {e:#}"))
-                .ok();
-            if let Err(e) = rec.push_scanout(shot.as_ref()) {
-                log::warn!("recorder: {e:#}; stopping");
-                self.finish_recording();
-            }
-            return;
-        }
-        let frame = match self.capture.grab(want_cursor, None) {
-            Ok(shot) => {
-                let mut img = recorder::downscale(&shot.rgba, factor);
-                let (w, h) = (rec_dim(rec).0, rec_dim(rec).1);
-                if img.dimensions() != (w, h) {
-                    img = image::imageops::crop_imm(&img, 0, 0, w, h).to_image();
-                }
-                Some(img)
-            }
-            Err(e) => {
-                log::debug!("recorder: grab failed, repeating frame: {e:#}");
-                None
-            }
-        };
-        if let Err(e) = rec.push(frame.as_ref()) {
-            log::warn!("recorder: {e:#}; stopping");
-            self.finish_recording();
-        }
-    }
-
-    fn finish_recording(&mut self) {
-        if let Some(mut r) = self.recorder.take() {
-            let info = r.stop();
-            if let Some(uid) = self.rec.owner_uid {
-                chown_path(r.path(), uid);
-            }
-            log::info!(
-                "recorder: stopped {} frames={} dropped={} finalized={:?} {}",
-                info.path.as_deref().unwrap_or("?"),
-                info.frames,
-                info.dropped,
-                info.finalized,
-                info.error.as_deref().unwrap_or("")
-            );
-            self.last_info = Some(info);
         }
     }
 
@@ -226,7 +110,7 @@ impl CaptureWorker {
             CaptureCmd::Export(reply) => {
                 let layout_rev = self.hotplug();
                 if layout_rev == 0 {
-                    let _ = reply.send(Err(anyhow!("cannot verify layout, stop any recording first")));
+                    let _ = reply.send(Err(anyhow!("cannot verify layout")));
                     return;
                 }
                 let at = Instant::now();
@@ -264,160 +148,21 @@ impl CaptureWorker {
                 let _ = reply.send(result);
             }
             CaptureCmd::Info(reply) => {
-                let record_codec = match *self.rec.codec.lock().unwrap() {
-                    _ if self.rec.zero_copy => Some(recorder::ZERO_COPY.to_string()),
-                    None => Some("detecting".to_string()),
-                    Some(c) => c.map(|c| c.name().to_string()),
-                };
                 let _ = reply.send(CaptureInfo {
                     gpu_driver: self.capture.gpu_driver(),
                     cursor_supported: self.capture.cursor_supported(),
-                    record_codec,
                     layout: self.capture.layout(),
                 });
             }
             CaptureCmd::SetLayout { monitors, reply } => {
-                if self.recorder.as_ref().map(|r| r.is_running()).unwrap_or(false) {
-                    let _ = reply.send(Err(anyhow!("cannot change the layout while recording")));
-                } else {
-                    self.hotplug();
-                    let result = self.capture.set_layout(monitors);
-                    if result.is_ok() {
-                        self.layout_rev += 1;
-                        self.desktop_update.lock().unwrap().take();
-                    }
-                    let _ = reply.send(result);
+                self.hotplug();
+                let result = self.capture.set_layout(monitors);
+                if result.is_ok() {
+                    self.layout_rev += 1;
+                    self.desktop_update.lock().unwrap().take();
                 }
+                let _ = reply.send(result);
             }
-            CaptureCmd::RecordStart {
-                name,
-                fps,
-                max_side,
-                bitrate_kbps,
-                max_seconds,
-                cursor,
-                reply,
-            } => {
-                let _ = reply.send(self.start_recording(name, fps, max_side, bitrate_kbps, max_seconds, cursor));
-            }
-            CaptureCmd::RecordStop(reply) => {
-                if self.recorder.is_some() {
-                    self.finish_recording();
-                    let _ = reply.send(self.last_info.clone().ok_or_else(|| anyhow!("no recording")));
-                } else {
-                    let _ = reply.send(Err(anyhow!("not recording")));
-                }
-            }
-            CaptureCmd::RecordStatus(reply) => {
-                let info = match &self.recorder {
-                    Some(r) => r.info(),
-                    None => self.last_info.clone().unwrap_or(RecordInfo {
-                        recording: false,
-                        path: None,
-                        codec: match self.rec.zero_copy {
-                            true => Some(recorder::ZERO_COPY.to_string()),
-                            false => self.codec().map(|c| c.name().to_string()),
-                        },
-                        width: 0,
-                        height: 0,
-                        fps: 0,
-                        frames: 0,
-                        dropped: 0,
-                        seconds: 0.0,
-                        finalized: None,
-                        error: None,
-                    }),
-                };
-                let _ = reply.send(info);
-            }
-        }
-    }
-
-    fn start_recording(
-        &mut self,
-        name: Option<String>,
-        fps: u32,
-        max_side: u32,
-        bitrate_kbps: u32,
-        max_seconds: u32,
-        cursor: bool,
-    ) -> Result<RecordInfo> {
-        if self.recorder.as_ref().map(|r| r.is_running()).unwrap_or(false) {
-            bail!("already recording {}", self.recorder.as_ref().unwrap().path().display());
-        }
-        let desktop = self.capture.desktop_rect()?;
-        let (factor, w, h) = recorder::plan_size(desktop.width, desktop.height, max_side);
-        let base = match name {
-            Some(n) if !n.is_empty() => sanitize(&n),
-            _ => format!("rec-{}", unix_time()),
-        };
-        let path = self.rec.dir.join(format!("{base}.mp4"));
-        let opts = RecordOpts {
-            path,
-            fps: fps.clamp(1, 60),
-            factor,
-            width: w,
-            height: h,
-            bitrate_kbps: bitrate_kbps.clamp(200, 80_000),
-            max_seconds: max_seconds.clamp(1, 6 * 3600),
-            cursor,
-        };
-        let rec = match self.rec.zero_copy {
-            true => match Recorder::start_zero_copy(opts.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    log::warn!("recorder: zero-copy start failed ({e:#}), trying GStreamer");
-                    Recorder::start(self.gst_codec()?, opts)?
-                }
-            },
-            false => Recorder::start(self.gst_codec()?, opts)?,
-        };
-        let info = rec.info();
-        self.recorder = Some(rec);
-        self.last_info = None;
-        // First frame right away.
-        self.tick();
-        Ok(info)
-    }
-}
-
-impl CaptureWorker {
-    fn codec(&self) -> Option<Codec> {
-        self.rec.codec.lock().unwrap().flatten()
-    }
-
-    fn gst_codec(&self) -> Result<Codec> {
-        match *self.rec.codec.lock().unwrap() {
-            None => bail!("encoder detection still running, retry in a few seconds"),
-            Some(None) => bail!("recording disabled: no usable GStreamer H.264 encoder"),
-            Some(Some(c)) => Ok(c),
-        }
-    }
-}
-
-fn rec_dim(r: &Recorder) -> (u32, u32) {
-    let i = r.info();
-    (i.width, i.height)
-}
-
-fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-        .take(80)
-        .collect()
-}
-
-fn unix_time() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn chown_path(path: &Path, uid: u32) {
-    if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
-        unsafe {
-            libc::chown(c.as_ptr(), uid, u32::MAX);
         }
     }
 }
@@ -429,7 +174,6 @@ pub struct Daemon {
     capture_tx: Sender<CaptureCmd>,
     pub input: Input,
     desktop_update: DesktopUpdate,
-    record_dir: String,
     layout_file: PathBuf,
     started: Instant,
     served: u64,
@@ -465,19 +209,11 @@ impl Daemon {
     pub fn new(
         mut capture: Capturer,
         input: Input,
-        rec: RecordConfig,
         layout_file: PathBuf,
         stream_uid: Option<u32>,
         seat: Option<&str>,
     ) -> Self {
         capture.track_motion(input.motion());
-        let record_dir = rec.dir.display().to_string();
-        if let Err(e) = fs::create_dir_all(&rec.dir) {
-            log::warn!("create {}: {e}", rec.dir.display());
-        } else if let Some(uid) = rec.owner_uid {
-            let _ = fs::set_permissions(&rec.dir, fs::Permissions::from_mode(0o755));
-            chown_path(&rec.dir, uid);
-        }
         let (tx, rx) = mpsc::channel();
         let desktop_update: DesktopUpdate = Default::default();
         let worker = CaptureWorker {
@@ -485,9 +221,6 @@ impl Daemon {
             layout_rev: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_nanos() as u64,
             capture,
-            rec,
-            recorder: None,
-            last_info: None,
             desktop_update: desktop_update.clone(),
         };
         std::thread::Builder::new()
@@ -501,7 +234,6 @@ impl Daemon {
             capture_tx: tx,
             input,
             desktop_update,
-            record_dir,
             layout_file,
             started: Instant::now(),
             served: 0,
@@ -738,33 +470,6 @@ impl Daemon {
                 self.input.wake()?;
                 (json!({}), empty)
             }
-            RecordStart {
-                name,
-                fps,
-                max_side,
-                bitrate_kbps,
-                max_seconds,
-                cursor,
-            } => {
-                let info = self.ask(|reply| CaptureCmd::RecordStart {
-                    name,
-                    fps: fps.unwrap_or(15),
-                    max_side: max_side.unwrap_or(1920),
-                    bitrate_kbps: bitrate_kbps.unwrap_or(6000),
-                    max_seconds: max_seconds.unwrap_or(600),
-                    cursor: cursor.unwrap_or(true),
-                    reply,
-                })??;
-                (serde_json::to_value(info)?, empty)
-            }
-            RecordStop => {
-                let info = self.ask(CaptureCmd::RecordStop)??;
-                (serde_json::to_value(info)?, empty)
-            }
-            RecordStatus => {
-                let info = self.ask(CaptureCmd::RecordStatus)?;
-                (serde_json::to_value(info)?, empty)
-            }
         })
     }
 
@@ -790,8 +495,6 @@ impl Daemon {
             pen_device,
             cursor_supported: info.cursor_supported,
             requests_served: self.served,
-            record_dir: info.record_codec.as_ref().map(|_| self.record_dir.clone()),
-            record_codec: info.record_codec,
         })
     }
 }
@@ -853,9 +556,6 @@ fn op_name(req: &Request) -> &'static str {
         KeyHold { .. } => "key_hold",
         Type { .. } => "type",
         Wake => "wake",
-        RecordStart { .. } => "record_start",
-        RecordStop => "record_stop",
-        RecordStatus => "record_status",
         SetLayout { .. } => "set_layout",
     }
 }

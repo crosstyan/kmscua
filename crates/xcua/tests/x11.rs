@@ -42,7 +42,7 @@ fn xvfb(tag: &str) -> Option<Xvfb> {
 }
 
 fn backend(x: &Xvfb, shm: bool) -> XBackend {
-    XBackend::open(&x.display, shm, &x.dir.join("recordings")).expect("open backend")
+    XBackend::open(&x.display, shm).expect("open backend")
 }
 
 fn shot(b: &XBackend, max_side: Option<u32>, region: Option<Rect>) -> (ScreenshotInfo, image::RgbaImage) {
@@ -139,7 +139,6 @@ fn screenshot_dims_and_status() {
     let s: Status = b.call(&Request::Status).unwrap().data().unwrap();
     assert_eq!((s.desktop.width, s.desktop.height), (640, 480));
     assert!(s.gpu_driver.is_none());
-    assert_eq!(s.record_codec.as_deref(), Some("jpeg-stills"));
     assert!(!s.displays.is_empty());
     // Upstream's multi-display fields: one Xvfb is one display, placed 1:1.
     assert_eq!(s.displays[0].desktop, Some(Rect { x: 0, y: 0, width: 640, height: 480 }));
@@ -149,9 +148,6 @@ fn screenshot_dims_and_status() {
     assert!(format!("{e:#}").contains("not supported on X11"), "{e:#}");
     b.call(&Request::Ping).unwrap();
     b.call(&Request::Wake).unwrap();
-    // Recording is the recorder's job; whatever it answers must be Err or a
-    // real RecordInfo, and RecordStatus always answers.
-    b.call(&Request::RecordStatus).unwrap();
 }
 
 #[test]
@@ -747,7 +743,6 @@ fn failed_read_does_not_wait_for_input() {
     let hold = std::thread::spawn(move || b2.call(&Request::KeyHold { keys: vec!["shift".into()], seconds: 8.0 }));
     std::thread::sleep(Duration::from_millis(300));
     let t0 = Instant::now();
-    assert!(b.call(&Request::RecordStop).is_err(), "record_stop without a recording");
     // Waiting behind the hold would take about 7.7 s.
     assert!(t0.elapsed() < Duration::from_secs(4), "waited {:?} behind the hold", t0.elapsed());
     hold.join().unwrap().unwrap();
@@ -892,54 +887,6 @@ fn cli_verbs_map_through_the_last_screenshot() {
     // of another display is set aside; view.rs tests that.)
     let (ok, text) = cli.run(&["--display", ":9999", "click", "1", "1"]);
     assert!(!ok && text.contains(":9999"), "{text}");
-}
-
-/// `record start` leaves a detached recorder that later invocations stamp,
-/// mark and stop; a recorder that died is reported, not hung on.
-#[test]
-fn cli_record_across_processes() {
-    if !have_xvfb() {
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("xcua-test-rec-{}", std::process::id()));
-    let cli = Cli::new(dir.join("state"), None);
-    let out = cli.ok(&["--size", "320x240", "record", "start", "--name", "r1", "--fps", "10"]);
-    assert!(out.starts_with("recording ") && out.contains("r1.frames"), "{out}");
-    let pid: i32 = std::fs::read_to_string(cli.state.join("record.pid")).unwrap().split_whitespace().next().unwrap().parse().unwrap();
-    assert!(alive(pid));
-    let (ok, again) = cli.run(&["record", "start"]);
-    assert!(!ok && again.contains("already recording"), "{again}");
-    cli.ok(&["click", "10", "10"]);
-    cli.ok(&["record", "mark", "after the click"]);
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(cli.ok(&["record", "status"]).starts_with("recording "));
-    let stop = cli.ok(&["record", "stop"]);
-    assert!(stop.contains("finalized=true") && stop.contains("left_click [10, 10]") && stop.contains("mark: after the click"), "{stop}");
-    assert!(stop.contains("contact sheet "), "{stop}");
-    assert!(wait_until(Duration::from_secs(5), || !alive(pid)), "recorder still running after stop");
-    assert!(!cli.state.join("record.pid").exists());
-    let manifest = cli.state.join("recordings/r1.json");
-    assert!(manifest.exists());
-    let (ok, again) = cli.run(&["record", "stop"]);
-    assert!(!ok && again.contains("not recording"), "{again}");
-    let frames = dir.join("frames");
-    cli.ok(&["record", "frames", "--count", "2", "-o", frames.to_str().unwrap()]);
-    assert_eq!(std::fs::read_dir(&frames).unwrap().count(), 2);
-
-    // A recorder killed outright: stop says so instead of waiting.
-    cli.ok(&["record", "start", "--name", "r2"]);
-    let pid: i32 = std::fs::read_to_string(cli.state.join("record.pid")).unwrap().split_whitespace().next().unwrap().parse().unwrap();
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    assert!(wait_until(Duration::from_secs(5), || !alive(pid)));
-    let (ok, died) = cli.run(&["record", "stop"]);
-    assert!(!ok && died.contains("died"), "{died}");
-    // Frames of a cut-off recording: repeated times collapse, names differ.
-    let cut = dir.join("cut");
-    cli.ok(&["record", "frames", "--count", "3", "-o", cut.to_str().unwrap()]);
-    let names: Vec<String> = std::fs::read_dir(&cut).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(!names.is_empty() && names.iter().all(|n| n.starts_with("frame-0")), "{names:?}");
-    drop(cli);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `doctor` never starts a display: with none it says what `up` would start.

@@ -140,7 +140,7 @@ fn private_desktop_cli_verbs_and_hardware_only_rejection() {
     let img = image::open(&shot_path).unwrap();
     assert_eq!((img.width(), img.height()), (160, 100));
 
-    for hw in [vec!["layout"], vec!["wake"], vec!["record", "status"]] {
+    for hw in [vec!["layout"], vec!["wake"]] {
         let out = run_cua(&hw);
         assert!(!out.status.success(), "{hw:?} should fail under --private");
         let err = String::from_utf8_lossy(&out.stderr);

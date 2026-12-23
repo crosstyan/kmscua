@@ -259,8 +259,6 @@ impl PrivateDesktop {
             pen_device: if self.tablet { "private-sway-tablet".into() } else { String::new() },
             cursor_supported: false,
             requests_served: self.requests_served.load(Ordering::Relaxed),
-            record_codec: None,
-            record_dir: None,
         }
     }
 
@@ -513,9 +511,6 @@ impl Backend for PrivateDesktop {
             Request::Guarded { action, .. } => self.call(action),
             Request::Wake => bail!("wake is not supported on a private desktop"),
             Request::SetLayout { .. } => bail!("layout is not supported on a private desktop"),
-            Request::RecordStart { .. } | Request::RecordStop | Request::RecordStatus => {
-                bail!("recording is not supported on a private desktop")
-            }
             Request::PointerButton { .. } | Request::Key { .. } | Request::KeyHold { .. } => {
                 bail!("low-level press/release/hold is not supported on a private desktop")
             }
@@ -553,7 +548,6 @@ impl Backend for PrivateDesktop {
             "can_input": true,
             "can_pen": self.tablet,
             "can_paste_unicode": true,
-            "can_record": false,
             "buttons": buttons,
             "notes": [],
         });

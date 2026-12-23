@@ -37,7 +37,6 @@
 //! only when `/proc` shows it stopped (state T); a running but silent Xvfb
 //! is left alone and `up` fails with a message, so a slow moment never
 //! costs the agent its session.
-//! - `xvfb.log`: the Xvfb's stderr. `recordings/`: stills recordings.
 //!
 //! Which display a command uses: `--display :N` when given (`--display
 //! env` spells out the shell's `$DISPLAY`), else xcua's live Xvfb, else a
@@ -324,9 +323,6 @@ impl State {
     }
     pub fn log_path(&self) -> PathBuf {
         self.dir.join("xvfb.log")
-    }
-    pub fn recordings(&self) -> PathBuf {
-        self.dir.join("recordings")
     }
 
     /// Take the state dir's lock, waiting at most 10 s for another xcua.

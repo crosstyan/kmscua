@@ -5,9 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "kmscua client: CLI and MCP server for agents; talks to cuad and to AT-SPI"
 
-# The MCP vocabulary, the recording readers and the cuad client seam, as a
-# library so another backend (an in-process X11 server, say) can serve the
-# same tools without cuad.
 [lib]
 name = "kmscua_mcp"
 path = "src/lib.rs"
@@ -24,15 +21,8 @@ required-features = ["skydive"]
 skydive = []
 live-stream = ["skydive", "dep:kmscua-stream"]
 default = ["atspi", "wayland-keymap"]
-# Query the session keymap for uinput typing. xcua has its own X11 keymap.
 wayland-keymap = ["dep:wayland-client", "dep:rustix", "dep:xkbcommon-dl"]
-# The session bus: the compositor's monitor layout (`cua layout`) and which
-# desktop runs, for the left-handed check. Without it the lib links no D-Bus
-# code; layout pushes fail with a message and handedness assumes right-handed
-# unless the backend says otherwise.
 dbus = ["dep:zbus", "dep:futures-util"]
-# get_focused through AT-SPI over D-Bus. Without it get_focused answers only
-# through `Backend::focused`.
 atspi = ["dbus", "dep:atspi"]
 
 [dependencies]
@@ -52,7 +42,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sy
 atspi = { version = "0.29", default-features = false, features = ["proxies", "connection", "tokio"], optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 wayland-client = { version = "0.31.15", optional = true }
 rustix = { version = "1", features = ["event"], optional = true }
 xkbcommon-dl = { version = "0.4", optional = true }

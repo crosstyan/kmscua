@@ -9,7 +9,7 @@ After=kmscua-virtual-weston@.service
 [Service]
 Type=simple
 ExecStartPre=/sbin/modprobe uinput
-ExecStart=/usr/local/bin/cuad --device /dev/dri/by-path/platform-vkms-card --seat seat-kmscua --socket /run/kmscua-virtual/cuad/cuad.sock --group kmscua --record-dir /var/lib/kmscua-virtual/recordings
+ExecStart=/usr/local/bin/cuad --device /dev/dri/by-path/platform-vkms-card --seat seat-kmscua --socket /run/kmscua-virtual/cuad/cuad.sock --group kmscua
 Restart=on-failure
 RestartSec=2
 RuntimeDirectory=kmscua-virtual/cuad

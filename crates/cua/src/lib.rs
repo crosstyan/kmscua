@@ -1,10 +1,3 @@
-//! kmscua's client layer as a library: the MCP server shaped like the tools
-//! Claude models were trained on, the recording readers, and the
-//! [`Backend`] seam that lets something other than cuad answer the requests.
-//!
-//! `cua` serves it with a [`kmscua_proto::Client`]; another crate builds its
-//! own [`Backend`] and calls [`serve_stdio`].
-
 #[cfg(feature = "atspi")]
 pub mod atspi;
 pub mod backend;
@@ -14,8 +7,6 @@ pub mod layout;
 pub mod mcp;
 pub mod private_desktop;
 pub mod session;
-pub mod stills;
-pub mod video;
 #[cfg(feature = "wayland-keymap")]
 mod wayland_keymap;
 
@@ -214,9 +205,6 @@ pub struct Doctor {
     pub can_screenshot: bool,
     pub can_input: bool,
     pub can_paste_unicode: bool,
-    pub can_record: bool,
-    pub record_codec: Option<String>,
-    pub ffmpeg: bool,
     /// Whether the primary button is the physical right one; filled by the
     /// callers, which have a runtime to ask the compositor from.
     pub buttons: Option<handedness::Handedness>,
@@ -267,18 +255,7 @@ pub fn doctor(c: &Client) -> Doctor {
         }
     }
     let can = daemon.is_some();
-    let ffmpeg = video::have_ffmpeg();
-    let record_codec = daemon.as_ref().and_then(|d| d.record_codec.clone());
-    let can_record = matches!(record_codec.as_deref(), Some(c) if c != "detecting");
     if let Some(d) = &daemon {
-        match d.record_codec.as_deref() {
-            None => notes.push("recording unavailable: no GStreamer H.264 encoder (apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly, or the NVIDIA plugins)".into()),
-            Some("detecting") => notes.push("encoder detection still running; retry doctor in a few seconds".into()),
-            _ => {}
-        }
-        if !ffmpeg {
-            notes.push("ffmpeg missing: recordings work but contact sheets and frame extraction do not (apt install ffmpeg)".into());
-        }
         if !d.cursor_supported {
             notes.push("cursor plane not readable: screenshots will not show the pointer".into());
         }
@@ -302,9 +279,6 @@ pub fn doctor(c: &Client) -> Doctor {
         can_input: can,
         can_paste_unicode: clipboard_tool.is_some()
             && (session_env.contains_key("WAYLAND_DISPLAY") || session_env.contains_key("DISPLAY")),
-        can_record,
-        record_codec,
-        ffmpeg,
         clipboard_tool,
         session_env,
         buttons: None,

@@ -77,8 +77,6 @@ pub struct Capturer {
     only_crtc: u32,
     retry_hotplug: bool,
     heads: Vec<Head>,
-    /// The head that is 1:1 with desktop space. Also answers `gpu_driver`
-    /// and feeds the zero-copy recorder.
     primary: usize,
     cursor_ok: bool,
     gpu_driver: Option<String>,
@@ -96,16 +94,6 @@ pub struct Shot {
     /// In desktop coordinates.
     pub cursor: Option<CursorInfo>,
     pub grab_ms: f32,
-}
-
-/// The scanout as a dma-buf, for consumers that read it on the device
-/// (the Jetson zero-copy recorder). The cursor plane comes along separately.
-#[cfg_attr(not(feature = "jetson"), allow(dead_code))]
-pub struct Scanout {
-    pub frame: libdrmtap::Frame,
-    /// Cursor position and premultiplied ARGB8888 pixels, when visible.
-    pub cursor: Option<(CursorInfo, Vec<u32>)>,
-    pub grabbed: Instant,
 }
 
 impl Capturer {
@@ -433,25 +421,6 @@ impl Capturer {
             bail!("primary scanout changed size during export");
         }
         Ok((frame, head.tap.render_node(), region))
-    }
-
-    /// Grab the primary scanout as a dma-buf without mapping or converting it.
-    pub fn grab_scanout(&mut self, with_cursor: bool) -> Result<Scanout> {
-        let grabbed = Instant::now();
-        let head = self.heads.get_mut(self.primary).ok_or_else(|| anyhow!("no display"))?;
-        let frame = head.tap.grab().map_err(|e| anyhow!("grab: {e}"))?;
-        if frame.dma_buf_fd() < 0 {
-            bail!("capture path returned no dma-buf");
-        }
-        let cursor = if with_cursor {
-            head.read_cursor(&self.motion).ok().and_then(|(c, info)| {
-                let px = c.pixels().filter(|_| c.visible())?.to_vec();
-                Some((info, px))
-            })
-        } else {
-            None
-        };
-        Ok(Scanout { frame, cursor, grabbed })
     }
 
     /// Grab and encode. `max_side` bounds the longest side of the result.

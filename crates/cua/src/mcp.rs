@@ -1,18 +1,8 @@
-//! MCP stdio server. `sky` provides the default desktop action vocabulary.
-//! `all` and `core` keep the original Claude-style mouse and keyboard tools.
-//! Both profiles share the same backend, display, recording and tablet code.
-//!
-//! Coordinates a model passes are pixels of the last full `screenshot`; this
-//! layer converts them to desktop pixels. `zoom` never changes that space.
-//! `switch_display` narrows the full screenshot to one monitor; the daemon's
-//! `origin` in each reply keeps the conversion right either way.
-
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
-use kmscua_proto::{Button, CursorInfo, ImageFormat, RecordInfo, Rect, Request, ScreenshotInfo, Status};
+use kmscua_proto::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Content, Implementation, ServerCapabilities, ServerInfo},
@@ -25,7 +15,7 @@ use serde::Deserialize;
 use crate::atspi;
 use crate::{
     handedness::{self, Handedness},
-    video, Backend,
+    Backend,
 };
 
 mod pen;
@@ -45,8 +35,6 @@ struct View {
     scale: f32,
     ox: i32,
     oy: i32,
-    /// Desktop size the screenshot was taken from (0 before the first shot).
-    src_w: u32,
     image_size: (u32, u32),
     max_side: u32,
 }
@@ -71,21 +59,10 @@ impl View {
     }
 }
 
-struct RecState {
-    started: Instant,
-    started_wall: SystemTime,
-    timeline: Vec<(f32, String)>,
-}
-
 /// Tools outside the vendor-shaped vocabulary; dropped by `--tools core`.
 const EXTRA_TOOLS: &[&str] = &[
     "wait_for_stable",
     "wait_for_change",
-    "record_start",
-    "record_mark",
-    "record_status",
-    "record_stop",
-    "record_frames",
     "get_focused",
 ];
 
@@ -96,8 +73,6 @@ pub struct CuaServer {
     /// The monitor `switch_display` selected: full screenshots crop to it.
     /// None = the whole desktop.
     focus: Arc<Mutex<Option<Rect>>>,
-    rec: Arc<Mutex<Option<RecState>>>,
-    last_rec: Arc<Mutex<Option<PathBuf>>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
     /// Left-handed setting of our pointer, with when it was read.
@@ -111,7 +86,7 @@ pub struct CuaServer {
 }
 
 const DEFAULT_NAME: &str = "kmscua";
-const DEFAULT_INSTRUCTIONS: &str = "Computer use for Linux, below the compositor. Take a screenshot first; every coordinate you pass is in that image's pixels, and zoom never changes that. The screenshot shows every monitor side by side as the desktop is arranged; switch_display narrows it to one monitor and back to all. Actions answer OK and never leave a key or button held (except left_mouse_down). Left means the primary button and right the secondary, even when the desktop is set up left-handed. Use wait_for_stable after actions that trigger loading, or pass settle=true on the action. Use record_start/record_stop around a multi-step task when you need to see what happened between actions; ask for stills with record_frames.";
+const DEFAULT_INSTRUCTIONS: &str = "Computer use for Linux, below the compositor. Take a screenshot first; every coordinate you pass is in that image's pixels, and zoom never changes that. The screenshot shows every monitor side by side as the desktop is arranged; switch_display narrows it to one monitor and back to all. Actions answer OK and never leave a key or button held (except left_mouse_down). Left means the primary button and right the secondary, even when the desktop is set up left-handed. Use wait_for_stable after actions that trigger loading, or pass settle=true on the action.";
 
 fn err(e: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{e:#}"), None)
@@ -291,62 +266,6 @@ pub struct WaitChangeParams {
     pub threshold: Option<f32>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-pub struct RecordStartParams {
-    /// Base name for the file (no extension). Default: timestamp.
-    pub name: Option<String>,
-    /// Frames per second, default 15.
-    pub fps: Option<u32>,
-    /// Longest side of the video, default 1920.
-    pub max_side: Option<u32>,
-    /// Auto-stop after this many seconds, default 600.
-    pub max_seconds: Option<u32>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct RecordStopParams {
-    /// Return a contact sheet of evenly spaced frames (default true).
-    pub sheet: Option<bool>,
-    /// Number of tiles on the sheet, default 6.
-    pub tiles: Option<u32>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct RecordMarkParams {
-    /// Free text stamped into the timeline at the current time.
-    pub note: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct RecordFramesParams {
-    /// Recording file; default: the last one stopped in this session.
-    pub path: Option<String>,
-    /// Exact times in seconds to extract.
-    pub at: Option<Vec<f32>>,
-    /// Extract one frame every N seconds.
-    pub every: Option<f32>,
-    /// Extract frames where the region changed: the fraction (0..1) of
-    /// pixels that must differ from the previous frame. Every frame is
-    /// compared, so this catches a one-frame flicker. 0.005 for small
-    /// widgets, 0.02 for a panel; 0 lists every frame. Overrides `every`.
-    pub scene: Option<f32>,
-    /// Between these two timeline entries (indices from record_stop).
-    pub between: Option<[u32; 2]>,
-    /// Only this part of the screen, [x, y, width, height] in the last
-    /// screenshot's pixels: frames are cropped to it and `scene` looks only
-    /// at it.
-    pub region: Option<[i32; 4]>,
-    /// Max frames returned, default 8 (up to 24 as separate images, 60 on a sheet).
-    pub max: Option<u32>,
-    /// Longest side of each frame, default 800.
-    pub max_side: Option<u32>,
-    /// Return all frames tiled into one image, reading order, instead of one
-    /// image per frame. Cheaper and easier to compare; default false.
-    pub sheet: Option<bool>,
-}
-
-// ---------- helpers ----------
-
 fn modifiers(text: &Option<String>) -> Vec<String> {
     match text.as_deref().map(str::trim) {
         Some(t) if !t.is_empty() => vec![t.to_string()],
@@ -389,12 +308,6 @@ impl CuaServer {
             .map_err(err)
     }
 
-    fn mark(&self, what: impl Into<String>) {
-        if let Some(r) = self.rec.lock().unwrap().as_mut() {
-            r.timeline.push((r.started.elapsed().as_secs_f32(), what.into()));
-        }
-    }
-
     async fn cursor_scanout(&self) -> Result<(i32, i32), ErrorData> {
         let reply = self.blocking(|c| c.call(&Request::Cursor)).await?;
         let c: CursorInfo = reply.data().map_err(err)?;
@@ -422,7 +335,6 @@ impl CuaServer {
             scale: info.scale,
             ox: info.origin_x,
             oy: info.origin_y,
-            src_w: info.source_width,
             image_size: (info.width, info.height),
             max_side,
         };
@@ -516,8 +428,7 @@ impl CuaServer {
     }
 
     /// Tail of every action: `OK`, or with `settle`, a settled screenshot.
-    async fn done(&self, what: String, settle: bool) -> Result<CallToolResult, ErrorData> {
-        self.mark(what);
+    async fn done(&self, settle: bool) -> Result<CallToolResult, ErrorData> {
         if !settle {
             return ok();
         }
@@ -672,17 +583,6 @@ impl CuaServer {
         self.shot_region(rect, max_side).await
     }
 
-    fn rec_path_or_last(&self, p: Option<String>) -> Result<PathBuf, ErrorData> {
-        if let Some(p) = p {
-            return Ok(PathBuf::from(p));
-        }
-        self.last_rec
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| bad("no recording in this session; pass `path` or call record_stop first"))
-    }
-
     /// `get_focused` when the backend has no answer of its own.
     #[cfg(feature = "atspi")]
     async fn atspi_focused(&self) -> Result<String, ErrorData> {
@@ -784,7 +684,6 @@ impl CuaServer {
             }
             other => return Err(bad(format!("unknown action {other}"))),
         };
-        self.mark(format!("batch {what}"));
         Ok(out)
     }
 }
@@ -812,10 +711,8 @@ impl CuaServer {
         }
         Self {
             backend,
-            view: Arc::new(Mutex::new(View { scale: 1.0, ox: 0, oy: 0, src_w: 0, image_size: (0, 0), max_side })),
+            view: Arc::new(Mutex::new(View { scale: 1.0, ox: 0, oy: 0, image_size: (0, 0), max_side })),
             focus: Arc::new(Mutex::new(None)),
-            rec: Arc::new(Mutex::new(None)),
-            last_rec: Arc::new(Mutex::new(None)),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
             hand: Arc::new(tokio::sync::Mutex::new(None)),
@@ -827,8 +724,6 @@ impl CuaServer {
     }
 
     /// Replace the descriptions of the named tools (unknown names are
-    /// ignored), for a backend whose tools behave differently from cuad's:
-    /// stills instead of an MP4, say. The parameters stay as they are.
     pub fn with_descriptions<'a>(mut self, descriptions: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         for (name, text) in descriptions {
             if let Some(route) = self.tool_router.map.get_mut(name) {
@@ -860,7 +755,6 @@ impl CuaServer {
         if p.settle.unwrap_or(false) {
             let _ = self.wait_stable_inner(None, 600, 8000, 0.002).await?;
         }
-        self.mark("screenshot");
         let max_side = p.max_side.or(Some(self.max_side));
         Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
     }
@@ -870,38 +764,37 @@ impl CuaServer {
         description = "Magnify a region [x0, y0, x1, y1] of the last screenshot at up to 2576 px (or `max_side`), to read small text or fine detail. Coordinates you pass to other tools still refer to the full-screen screenshot, never the zoomed image."
     )]
     async fn zoom(&self, Parameters(p): Parameters<ZoomParams>) -> Result<CallToolResult, ErrorData> {
-        self.mark(format!("zoom {:?}", p.region));
         Ok(CallToolResult::success(vec![self.do_zoom(p.region, p.max_side).await?]))
     }
 
     #[tool(name = "left_click", description = "Click the left (primary) mouse button at [x, y]. `text` holds modifier keys during the click.")]
     async fn left_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
         self.do_click(p.coordinate, Button::Left, 1, &p.text).await?;
-        self.done(format!("left_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "right_click", description = "Click the right (secondary, context-menu) mouse button at [x, y].")]
     async fn right_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
         self.do_click(p.coordinate, Button::Right, 1, &p.text).await?;
-        self.done(format!("right_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "middle_click", description = "Click the middle mouse button at [x, y].")]
     async fn middle_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
         self.do_click(p.coordinate, Button::Middle, 1, &p.text).await?;
-        self.done(format!("middle_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "double_click", description = "Double-click the left mouse button at [x, y].")]
     async fn double_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
         self.do_click(p.coordinate, Button::Left, 2, &p.text).await?;
-        self.done(format!("double_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "triple_click", description = "Triple-click the left mouse button at [x, y], e.g. to select a line.")]
     async fn triple_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
         self.do_click(p.coordinate, Button::Left, 3, &p.text).await?;
-        self.done(format!("triple_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -910,8 +803,7 @@ impl CuaServer {
     )]
     async fn left_click_drag(&self, Parameters(p): Parameters<DragParams>) -> Result<CallToolResult, ErrorData> {
         self.do_drag(p.start_coordinate, p.coordinate, &p.text).await?;
-        self.done(format!("left_click_drag {:?} -> {:?}", p.start_coordinate, p.coordinate), p.settle.unwrap_or(false))
-            .await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -920,7 +812,7 @@ impl CuaServer {
     )]
     async fn pen_click(&self, Parameters(p): Parameters<PenClickParams>) -> Result<CallToolResult, ErrorData> {
         self.do_pen_click(p.coordinate, &p.style, &p.text).await?;
-        self.done(format!("pen_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -929,25 +821,25 @@ impl CuaServer {
     )]
     async fn pen_stroke(&self, Parameters(p): Parameters<PenStrokeParams>) -> Result<CallToolResult, ErrorData> {
         self.do_pen_stroke(&p.points, &p.style, p.smooth, p.duration, &p.text).await?;
-        self.done(format!("pen_stroke {} pts", p.points.len()), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "mouse_move", description = "Move the cursor to [x, y] without clicking.")]
     async fn mouse_move(&self, Parameters(p): Parameters<MoveParams>) -> Result<CallToolResult, ErrorData> {
         self.do_move(p.coordinate).await?;
-        self.done(format!("mouse_move {:?}", p.coordinate), false).await
+        self.done(false).await
     }
 
     #[tool(name = "left_mouse_down", description = "Press and hold the left mouse button at the current cursor position. Pair with left_mouse_up.")]
     async fn left_mouse_down(&self) -> Result<CallToolResult, ErrorData> {
         self.do_button(Button::Left, true).await?;
-        self.done("left_mouse_down".into(), false).await
+        self.done(false).await
     }
 
     #[tool(name = "left_mouse_up", description = "Release the left mouse button.")]
     async fn left_mouse_up(&self) -> Result<CallToolResult, ErrorData> {
         self.do_button(Button::Left, false).await?;
-        self.done("left_mouse_up".into(), false).await
+        self.done(false).await
     }
 
     #[tool(name = "cursor_position", description = "Get the current cursor position in the last screenshot's pixels.")]
@@ -962,11 +854,7 @@ impl CuaServer {
     )]
     async fn scroll(&self, Parameters(p): Parameters<ScrollParams>) -> Result<CallToolResult, ErrorData> {
         self.do_scroll(p.coordinate, &p.scroll_direction, p.scroll_amount, &p.text).await?;
-        self.done(
-            format!("scroll {} x{} at {:?}", p.scroll_direction, p.scroll_amount, p.coordinate),
-            p.settle.unwrap_or(false),
-        )
-        .await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -975,8 +863,7 @@ impl CuaServer {
     )]
     async fn type_text(&self, Parameters(p): Parameters<TypeParams>) -> Result<CallToolResult, ErrorData> {
         self.do_type(&p.text).await?;
-        let shown: String = p.text.chars().take(40).collect();
-        self.done(format!("type {shown:?}"), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -985,20 +872,19 @@ impl CuaServer {
     )]
     async fn key(&self, Parameters(p): Parameters<KeyParams>) -> Result<CallToolResult, ErrorData> {
         self.do_key(&p.text, p.repeat.unwrap_or(1)).await?;
-        self.done(format!("key {}", p.text), p.settle.unwrap_or(false)).await
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "hold_key", description = "Hold a key or chord down for `duration` seconds, then release it.")]
     async fn hold_key(&self, Parameters(p): Parameters<HoldKeyParams>) -> Result<CallToolResult, ErrorData> {
         self.do_hold_key(&p.text, p.duration).await?;
-        self.done(format!("hold_key {} {:.1}s", p.text, p.duration), false).await
+        self.done(false).await
     }
 
     #[tool(name = "wait", description = "Wait for `duration` seconds, then take a screenshot.")]
     async fn wait(&self, Parameters(p): Parameters<WaitParams>) -> Result<CallToolResult, ErrorData> {
         let secs = p.duration.clamp(0.0, 100.0);
         tokio::time::sleep(Duration::from_secs_f32(secs)).await;
-        self.mark(format!("wait {secs}s"));
         let max_side = p.max_side.or(Some(self.max_side));
         Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
     }
@@ -1033,7 +919,6 @@ impl CuaServer {
         *self.focus.lock().unwrap() = chosen.flatten();
         // If capture fails, reject coordinates until we have a fresh image.
         self.view.lock().unwrap().image_size = (0, 0);
-        self.mark(format!("switch_display {want}"));
         Ok(CallToolResult::success(vec![self.shot_full_side(p.max_side).await?]))
     }
 
@@ -1078,7 +963,6 @@ impl CuaServer {
         let (stable, secs, ratio) = self
             .wait_stable_inner(region, p.quiet_ms.unwrap_or(600), p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.002))
             .await?;
-        self.mark(format!("wait_for_stable -> {}", if stable { "settled" } else { "timeout" }));
         Ok(CallToolResult::success(vec![
             Content::text(format!(
                 "{} after {:.1}s (last change ratio {:.4})",
@@ -1115,7 +999,6 @@ impl CuaServer {
                 }
             })
             .await?;
-        self.mark(format!("wait_for_change -> {}", if changed { "changed" } else { "timeout" }));
         Ok(CallToolResult::success(vec![
             Content::text(format!(
                 "{} after {:.1}s (change ratio {:.4})",
@@ -1125,216 +1008,6 @@ impl CuaServer {
             )),
             self.shot_full().await?,
         ]))
-    }
-
-    #[tool(
-        name = "record_start",
-        description = "Start recording the screen to an H.264 MP4 (hardware encoder when available). Every tool call you make while recording is stamped into a timeline. Stop with record_stop; it returns a manifest and a contact sheet, never the video."
-    )]
-    async fn record_start(&self, Parameters(p): Parameters<RecordStartParams>) -> Result<CallToolResult, ErrorData> {
-        let name = p.name.clone();
-        let reply = self
-            .blocking(move |c| {
-                c.call(&Request::RecordStart {
-                    name,
-                    fps: p.fps,
-                    max_side: p.max_side,
-                    bitrate_kbps: None,
-                    max_seconds: p.max_seconds,
-                    cursor: Some(true),
-                })
-            })
-            .await?;
-        let info: RecordInfo = reply.data().map_err(err)?;
-        let path = PathBuf::from(info.path.clone().unwrap_or_default());
-        *self.rec.lock().unwrap() = Some(RecState {
-            started: Instant::now(),
-            started_wall: SystemTime::now(),
-            timeline: vec![(0.0, "record_start".into())],
-        });
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "recording {} at {}x{} {} fps with {}",
-            path.display(),
-            info.width,
-            info.height,
-            info.fps,
-            info.codec.unwrap_or_default()
-        ))]))
-    }
-
-    #[tool(name = "record_mark", description = "Stamp a note into the recording timeline at the current time.")]
-    async fn record_mark(&self, Parameters(p): Parameters<RecordMarkParams>) -> Result<CallToolResult, ErrorData> {
-        if self.rec.lock().unwrap().is_none() {
-            return Err(bad("not recording"));
-        }
-        self.mark(format!("mark: {}", p.note));
-        ok()
-    }
-
-    #[tool(name = "record_status", description = "Whether a recording is active, and its frame count and duration so far.")]
-    async fn record_status(&self) -> Result<CallToolResult, ErrorData> {
-        let reply = self.blocking(|c| c.call(&Request::RecordStatus)).await?;
-        let info: RecordInfo = reply.data().map_err(err)?;
-        Ok(CallToolResult::success(vec![Content::text(serde_json::to_string_pretty(&info).unwrap_or_default())]))
-    }
-
-    #[tool(
-        name = "record_stop",
-        description = "Stop the recording. Returns the MP4 path, duration, the numbered timeline of every action taken while recording (for record_frames `between`), and a contact sheet of evenly spaced frames."
-    )]
-    async fn record_stop(&self, Parameters(p): Parameters<RecordStopParams>) -> Result<CallToolResult, ErrorData> {
-        let reply = self.blocking(|c| c.call(&Request::RecordStop)).await?;
-        let info: RecordInfo = reply.data().map_err(err)?;
-        let state = self.rec.lock().unwrap().take();
-        let path = PathBuf::from(info.path.clone().unwrap_or_default());
-        *self.last_rec.lock().unwrap() = Some(path.clone());
-        let mut lines = vec![format!(
-            "recording {} | {:.1}s, {} frames at {} fps, {}x{}, {} | finalized={} {}",
-            path.display(),
-            info.seconds,
-            info.frames,
-            info.fps,
-            info.width,
-            info.height,
-            info.codec.clone().unwrap_or_default(),
-            info.finalized.unwrap_or(false),
-            info.error.clone().unwrap_or_default()
-        )];
-        let (started_wall, timeline) = match &state {
-            Some(s) => (s.started_wall, s.timeline.clone()),
-            None => (SystemTime::now() - Duration::from_secs_f32(info.seconds.max(0.0)), Vec::new()),
-        };
-        // The recording covers the whole desktop even when screenshots are
-        // focused on one display, so the manifest's source size comes from
-        // the daemon, not the view.
-        let source = self
-            .blocking(|c| c.call(&Request::Status))
-            .await
-            .ok()
-            .and_then(|r| r.data::<Status>().ok())
-            .map(|s| (s.desktop.width, s.desktop.height))
-            .unwrap_or((0, 0));
-        let manifest = video::manifest_from(&info, started_wall, source, &timeline);
-        let _ = video::write_manifest(&path, &manifest);
-        lines[0].push_str(&format!(" | started {} | manifest {}", manifest.started_at, video::manifest_path(&path).display()));
-        if !timeline.is_empty() {
-            lines.push("timeline:".into());
-            for (i, (t, what)) in timeline.iter().enumerate() {
-                lines.push(format!("  [{i}] {t:7.2}s  {what}"));
-            }
-        }
-        let mut content = vec![Content::text(lines.join("\n"))];
-        if p.sheet.unwrap_or(true) && info.finalized.unwrap_or(false) {
-            let tiles = p.tiles.unwrap_or(6).clamp(1, 16);
-            let dur = info.seconds.max(0.1);
-            let p2 = path.clone();
-            match self.blocking(move |_| video::contact_sheet(&p2, dur, tiles, 480)).await {
-                Ok((png, times)) => {
-                    content.push(Content::text(format!(
-                        "contact sheet, tiles left to right, top to bottom, at seconds: {}",
-                        times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(", ")
-                    )));
-                    content.push(Content::image(base64::engine::general_purpose::STANDARD.encode(&png), "image/png"));
-                }
-                Err(e) => content.push(Content::text(format!("contact sheet unavailable: {}", e.message))),
-            }
-        }
-        Ok(CallToolResult::success(content))
-    }
-
-    #[tool(
-        name = "record_frames",
-        description = "Extract still frames from a recording: at exact seconds (`at`), every N seconds (`every`), where a region changed frame by frame (`scene` + `region`), or between two timeline entries (`between`). Returns the frames with timestamps, one image each or tiled on one sheet (`sheet`). With `scene` it also lists every run of changed frames, so a flicker shows up even when it is not among the returned frames."
-    )]
-    async fn record_frames(&self, Parameters(p): Parameters<RecordFramesParams>) -> Result<CallToolResult, ErrorData> {
-        let path = self.rec_path_or_last(p.path.clone())?;
-        let sheet = p.sheet.unwrap_or(false);
-        let max = p.max.unwrap_or(8).clamp(1, if sheet { 60 } else { 24 }) as usize;
-        let side = p.max_side.unwrap_or(800).clamp(64, 2000);
-        let (t0, t1) = match p.between {
-            Some([a, b]) => {
-                let tl = video::read_timeline(&path).map_err(err)?;
-                let get = |i: u32| tl.get(i as usize).map(|(t, _)| *t).ok_or_else(|| bad(format!("no timeline entry {i}")));
-                (Some(get(a)?), Some(get(b)?))
-            }
-            None => (None, None),
-        };
-        let view = *self.view.lock().unwrap();
-        let p2 = path.clone();
-        let (frames, note) = self
-            .blocking(move |_| {
-                let dur = video::duration(&p2)?;
-                let (vw, vh, fps) = video::probe(&p2)?;
-                // Region: screenshot px -> scanout px (view) -> video px (manifest scale).
-                let crop = p.region.and_then(|[x, y, w, h]| {
-                    let sx = |v: i32| (v as f32 * view.scale).round() as i32;
-                    let (x, y, w, h) = (sx(x) + view.ox, sx(y) + view.oy, sx(w), sx(h));
-                    match video::read_manifest(&p2) {
-                        Ok(m) if m.scale > 0.0 => video::crop_from_scanout(&m, x, y, w, h),
-                        _ => {
-                            let f = if view.src_w > 0 { vw as f32 / view.src_w as f32 } else { 1.0 };
-                            let g = |v: i32| (v as f32 * f).round().max(0.0) as u32;
-                            video::Crop { x: g(x), y: g(y), w: g(w).max(2), h: g(h).max(2) }.clamp_to(vw, vh)
-                        }
-                    }
-                });
-                let (a, b) = (t0.unwrap_or(0.0), t1.unwrap_or(dur));
-                let mut note = String::new();
-                let times: Vec<f32> = if let Some(at) = p.at.clone() {
-                    at
-                } else if let Some(th) = p.scene {
-                    let th = th.clamp(0.0, 1.0);
-                    let (runs, n) = video::changes(&p2, a, b, crop, th)?;
-                    let where_ = match crop {
-                        Some(c) => format!("region {}x{} at {},{} of the {vw}x{vh} video", c.w, c.h, c.x, c.y),
-                        None => format!("whole {vw}x{vh} frame"),
-                    };
-                    note = video::describe_runs(&runs, n, fps, a, b, th, &where_) + "\n";
-                    if runs.is_empty() {
-                        vec![a, b]
-                    } else {
-                        video::run_times(&runs, fps, a)
-                    }
-                } else {
-                    let step = p.every.unwrap_or(((b - a) / (max as f32 - 1.0).max(1.0)).max(0.1));
-                    let mut v = Vec::new();
-                    let mut t = a;
-                    while t <= b + 1e-3 {
-                        v.push(t);
-                        t += step;
-                    }
-                    v
-                };
-                let times = video::thin(times, max);
-                let cols = if sheet { (times.len() as f32).sqrt().ceil().clamp(1.0, 6.0) as u32 } else { 1 };
-                let side = if sheet { side.min((1920 / cols).max(160)) } else { side };
-                let frames = video::frames_at(&p2, &times, side, crop)?;
-                if sheet && frames.len() > 1 {
-                    let png = video::tile(&frames.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(), cols)?;
-                    note.push_str(&format!("{} tiles, {cols} across, reading order, at seconds: ", frames.len()));
-                    note.push_str(&frames.iter().map(|(t, _)| format!("{t:.2}")).collect::<Vec<_>>().join(", "));
-                    return Ok((vec![(f32::NAN, png)], note));
-                }
-                Ok((frames, note))
-            })
-            .await?;
-        let mut content = Vec::new();
-        if frames.len() == 1 && frames[0].0.is_nan() {
-            content.push(Content::text(format!("{note}\nfrom {}", path.display())));
-            content.push(Content::image(base64::engine::general_purpose::STANDARD.encode(&frames[0].1), "image/png"));
-            return Ok(CallToolResult::success(content));
-        }
-        content.push(Content::text(format!(
-            "{note}{} frames from {} at seconds: {}",
-            frames.len(),
-            path.display(),
-            frames.iter().map(|(t, _)| format!("{t:.2}")).collect::<Vec<_>>().join(", ")
-        )));
-        for (t, png) in frames {
-            content.push(Content::text(format!("t={t:.2}s")));
-            content.push(Content::image(base64::engine::general_purpose::STANDARD.encode(&png), "image/png"));
-        }
-        Ok(CallToolResult::success(content))
     }
 
     #[tool(
@@ -1349,7 +1022,7 @@ impl CuaServer {
         Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
-    #[tool(name = "doctor", description = "Report whether capture, input, clipboard paste and recording are available and why not.")]
+    #[tool(name = "doctor", description = "Report whether capture, input and clipboard paste are available and why not.")]
     async fn doctor(&self) -> Result<CallToolResult, ErrorData> {
         // Fresh, and into the cache: doctor is where a wrong guess gets noticed.
         let h = self.detect_hand().await;

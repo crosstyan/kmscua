@@ -1,29 +1,13 @@
-//! xcua: kmscua's MCP tools over an X server it owns (or attaches to).
-//!
-//! `xcua up` makes sure a display answers (starting an Xvfb if needed) and
-//! writes `export DISPLAY=:N` to the state dir's `env` file for the agent's
-//! other processes; `xcua mcp`, `screenshot`, `doctor` and every verb do the
-//! same first. The shell's `$DISPLAY` is never used unless `--display env`
-//! says so: the agent must not land on the user's screen by accident.
-//! `--display` on any command but `up` is for that run only and leaves the
-//! state dir alone. The ownership rule for the Xvfb is in `xvfb.rs`.
-//!
-//! The verbs (`click`, `type`, `key`, … `record`) are the MCP tools as
-//! one-shot commands, for agents that run shell commands but cannot
-//! register an MCP server. Their coordinates are pixels of the LAST
-//! `xcua screenshot`, mapped through `<state>/view.json` (see `view.rs`).
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use kmscua_mcp::{video, ServeOptions};
+use kmscua_mcp::ServeOptions;
 use kmscua_proto::Button;
 use serde_json::json;
 use xcua::cli::{self, Ctx, Out};
-use xcua::recd;
 use xcua::view::parse_xywh;
 use xcua::xvfb::{self, Owner, State, Up};
 use xcua::XBackend;
@@ -38,7 +22,7 @@ const COORDS: &str = "Coordinates are pixels of the LAST `xcua screenshot` image
     after_help = COORDS
 )]
 struct Cli {
-    /// Where the env file, pidfile, view and recordings live
+    /// Where the env file, pidfile, view live
     /// [default: $XDG_STATE_HOME/xcua or ~/.local/state/xcua].
     #[arg(long, global = true, env = "XCUA_STATE_DIR")]
     state_dir: Option<PathBuf>,
@@ -110,8 +94,7 @@ enum Cmd {
         #[arg(long, env = "XCUA_SHM", value_parser = clap::builder::FalseyValueParser::new())]
         shm: bool,
     },
-    /// Display, extensions, capture path, focus, window manager, recording
-    /// dir. Never starts a display.
+    /// Display, extensions, capture path, focus, window manager.
     Doctor,
     /// Click at X Y (last screenshot's pixels). The clicked window gets the
     /// keyboard.
@@ -253,56 +236,6 @@ enum Cmd {
         #[arg(long)]
         out_dir: Option<PathBuf>,
     },
-    /// Record the screen as JPEG stills, across invocations.
-    #[command(subcommand)]
-    Record(RecordCmd),
-}
-
-#[derive(Subcommand)]
-enum RecordCmd {
-    /// Start a detached recorder; returns once it records.
-    Start {
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        fps: Option<u32>,
-        #[arg(long)]
-        max_side: Option<u32>,
-        #[arg(long)]
-        max_seconds: Option<u32>,
-        /// Run the recorder in this process until SIGTERM/SIGINT (what the
-        /// detached recorder runs).
-        #[arg(long)]
-        foreground: bool,
-    },
-    /// Whether a recording runs, and how far it is.
-    Status,
-    /// Stamp a note into the recording's timeline.
-    Mark {
-        #[arg(allow_hyphen_values = true)]
-        note: String,
-    },
-    /// Stop the recording: manifest, timeline, and a contact sheet.
-    Stop {
-        /// Where to write the contact sheet [default: beside the stills].
-        #[arg(long)]
-        sheet: Option<PathBuf>,
-        #[arg(long)]
-        no_sheet: bool,
-        #[arg(long, default_value_t = 6)]
-        tiles: u32,
-    },
-    /// Evenly spaced stills from the last recording (or --path) into -o.
-    Frames {
-        #[arg(long, default_value_t = 6)]
-        count: u32,
-        #[arg(short, long)]
-        output: PathBuf,
-        #[arg(long)]
-        path: Option<PathBuf>,
-        #[arg(long, default_value_t = 1280)]
-        max_side: u32,
-    },
 }
 
 fn parse_button(s: &str) -> Result<Button, String> {
@@ -403,10 +336,9 @@ fn run(cli: Cli) -> Result<Out> {
         }
         Cmd::Status => {
             let text = xvfb::status(&state);
-            let rec = recd::read(&state).map(|r| r.info);
             Ok(Out::ok(
                 text.trim_end(),
-                json!({ "state_dir": state.dir, "display": state.display(), "pid": state.pid().map(|p| p.pid), "text": text, "recording": rec }),
+                json!({ "state_dir": state.dir, "display": state.display(), "pid": state.pid().map(|p| p.pid), "text": text }),
             ))
         }
         Cmd::Mcp { max_side, tools, shm } => {
@@ -448,118 +380,6 @@ fn run(cli: Cli) -> Result<Out> {
             let actions = cli::parse_batch(&cli::text_arg(text)?)?;
             let dir = out_dir.clone().unwrap_or_else(|| cli::shots_dir(&state));
             open(false)?.batch(&actions, &dir)
-        }
-        Cmd::Record(rc) => record(&state, display, size, rc),
-    }
-}
-
-fn record(state: &State, display: Option<&str>, size: (u32, u32), rc: &RecordCmd) -> Result<Out> {
-    match rc {
-        RecordCmd::Start { name, fps, max_side, max_seconds, foreground } => {
-            let opts = recd::StartOpts { name: name.clone(), fps: *fps, max_side: *max_side, max_seconds: *max_seconds };
-            let d = ensure(state, display, size, false)?;
-            let s = if *foreground { recd::foreground(state, &d, &opts)? } else { recd::start(state, &d, &opts)? };
-            let i = &s.info;
-            Ok(Out::ok(
-                format!(
-                    "{} {} at {}x{} {} fps with {}",
-                    if i.recording { "recording" } else { "recorded" },
-                    i.path.as_deref().unwrap_or("?"),
-                    i.width,
-                    i.height,
-                    i.fps,
-                    i.codec.as_deref().unwrap_or("?")
-                ),
-                serde_json::to_value(&s)?,
-            ))
-        }
-        RecordCmd::Status => {
-            let live = recd::running(state).is_some();
-            match recd::read(state) {
-                Some(s) => Ok(Out::ok(
-                    format!(
-                        "{} {} | {:.1}s, {} stills, {} dropped{}",
-                        if live && s.info.recording { "recording" } else { "not recording; last" },
-                        s.info.path.as_deref().unwrap_or("?"),
-                        s.info.seconds,
-                        s.info.frames,
-                        s.info.dropped,
-                        s.info.error.as_deref().map(|e| format!(" | {e}")).unwrap_or_default()
-                    ),
-                    json!({ "recording": live && s.info.recording, "state": s }),
-                )),
-                None => Ok(Out::ok("not recording", json!({ "recording": false }))),
-            }
-        }
-        RecordCmd::Mark { note } => {
-            recd::mark(state, note)?;
-            Ok(Out::ok("OK", json!({ "ok": true })))
-        }
-        RecordCmd::Stop { sheet, no_sheet, tiles } => {
-            let s = recd::stop(state)?;
-            let i = &s.info;
-            let path = PathBuf::from(i.path.clone().unwrap_or_default());
-            let mut lines = vec![format!(
-                "recording {} | {:.1}s, {} stills at {} fps, {}x{}, {} | finalized={}{} | manifest {}",
-                path.display(),
-                i.seconds,
-                i.frames,
-                i.fps,
-                i.width,
-                i.height,
-                i.codec.as_deref().unwrap_or("?"),
-                i.finalized.unwrap_or(false),
-                i.error.as_deref().map(|e| format!(" | {e}")).unwrap_or_default(),
-                s.manifest.as_deref().unwrap_or("?")
-            )];
-            if !s.timeline.is_empty() {
-                lines.push("timeline:".into());
-                for (n, (t, what)) in s.timeline.iter().enumerate() {
-                    lines.push(format!("  [{n}] {t:7.2}s  {what}"));
-                }
-            }
-            let mut sheet_path = None;
-            if !no_sheet {
-                let out = sheet.clone().unwrap_or_else(|| path.with_extension("sheet.png"));
-                match video::contact_sheet(&path, i.seconds.max(0.1), (*tiles).clamp(1, 16), 480) {
-                    Ok((png, times)) => {
-                        std::fs::write(&out, png)?;
-                        lines.push(format!(
-                            "contact sheet {} (tiles left to right, top to bottom, at seconds: {})",
-                            out.display(),
-                            times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(", ")
-                        ));
-                        sheet_path = Some(out);
-                    }
-                    Err(e) => lines.push(format!("contact sheet unavailable: {e:#}")),
-                }
-            }
-            Ok(Out::ok(lines.join("\n"), json!({ "state": s, "sheet": sheet_path })))
-        }
-        RecordCmd::Frames { count, output, path, max_side } => {
-            let rec = recd::recording_path(state, path.as_deref())?;
-            let dur = video::duration(&rec)?;
-            let n = (*count).clamp(1, 100);
-            let times: Vec<f32> =
-                (0..n).map(|k| if n == 1 { 0.0 } else { (dur - 0.05).max(0.0) * k as f32 / (n - 1) as f32 }).collect();
-            std::fs::create_dir_all(output)?;
-            let mut written: Vec<(f32, PathBuf)> = Vec::new();
-            let mut last: Option<Vec<u8>> = None;
-            for (t, png) in video::frames_at(&rec, &times, *max_side, None)? {
-                // A short or cut-off recording maps several times to the
-                // same still: keep one of each picture.
-                if last.as_ref() == Some(&png) {
-                    continue;
-                }
-                last = Some(png.clone());
-                let p = output.join(format!("frame-{:02}-{:07.2}s.png", written.len(), t));
-                std::fs::write(&p, png)?;
-                written.push((t, p));
-            }
-            Ok(Out::ok(
-                written.iter().map(|(t, p)| format!("t={t:.2}s {}", p.display())).collect::<Vec<_>>().join("\n"),
-                json!({ "recording": rec, "frames": written.iter().map(|(t, p)| json!({ "t": t, "path": p })).collect::<Vec<_>>() }),
-            ))
         }
     }
 }
@@ -615,7 +435,7 @@ fn mcp(state: &State, display: Option<&str>, size: (u32, u32), shm: bool, max_si
         }
     };
     let run = || -> Result<()> {
-        let mut backend = XBackend::open(&d, shm, &state.recordings())?;
+        let mut backend = XBackend::open(&d, shm)?;
         if display.is_none() {
             // Our Xvfb went away (another mcp stopped it, it crashed): find
             // or start one again, as a user of it.
@@ -670,14 +490,6 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "Type a string of text into the focused window. Any Unicode text works: characters outside the keyboard layout go through a briefly rebound keycode, no clipboard involved.",
     ),
     (
-        "record_start",
-        "Start recording the screen as JPEG stills: a still each time the picture changes (5 fps by default), stopped at max_seconds (600), a 200 MB budget or low disk space. Every tool call you make while recording is stamped into a timeline. Stop with record_stop; it returns a manifest and a contact sheet, never the stills themselves.",
-    ),
-    (
-        "record_stop",
-        "Stop the recording. Returns the stills directory, duration, the numbered timeline of every action taken while recording (for record_frames `between`), and a contact sheet of evenly spaced stills. If the recording stopped early (budget, disk), the reason is in the result.",
-    ),
-    (
         "get_focused",
         "Which X window has the keyboard (or is active, when a window manager says so): its id, title, class, pid and geometry, read from window properties. It does not read text inside the window; use zoom for that. Nothing here changes the screen.",
     ),
@@ -685,7 +497,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "switch_display",
         "Restrict screenshots to one monitor (by name as doctor lists them under displays, or \"primary\"), or pass \"all\" to see the whole screen again. Returns a screenshot of the selection; coordinates you pass afterwards are pixels of that screenshot. An Xvfb has one screen, so this matters only on an X server with several RandR monitors.",
     ),
-    ("doctor", "Report the X display, its extensions, the capture path, keyboard focus and the recording directory, with what to do about anything missing."),
+    ("doctor", "Report the X display, its extensions, the capture path, keyboard focus, with what to do about anything missing."),
 ];
 
 /// An on/off environment variable: unset, empty, 0, false, no, off are off.
@@ -736,7 +548,7 @@ fn doctor(state: &State, display: Option<&str>, size: (u32, u32)) -> Result<Out>
             ));
         }
     };
-    let b = XBackend::open(&d, env_flag("XCUA_SHM"), &state.recordings())?;
+    let b = XBackend::open(&d, env_flag("XCUA_SHM"))?;
     let r = b.doctor_report();
     let s = |k: &str| r[k].as_str().unwrap_or("?").to_string();
     let mut line = |l: String| {
@@ -757,7 +569,6 @@ fn doctor(state: &State, display: Option<&str>, size: (u32, u32)) -> Result<Out>
         if r["window_manager"].as_bool() == Some(true) { "yes (it handles focus)" } else { "none (xcua focuses the clicked window)" }
     ));
     line(format!("spare keycodes: {}", r["spare_keycodes"]));
-    line(format!("recording dir: {} (codec {})", s("record_dir"), xcua::backend::RECORD_CODEC));
     line("focus:".into());
     for l in s("focus").lines() {
         line(format!("  {l}"));
@@ -793,8 +604,6 @@ mod tests {
     fn text_may_start_with_a_hyphen() {
         let c = Cli::try_parse_from(["xcua", "type", "-5 degrees"]).unwrap();
         assert!(matches!(&c.cmd, Cmd::Type { text, delay_ms: 12 } if text == "-5 degrees"));
-        let c = Cli::try_parse_from(["xcua", "record", "mark", "-x"]).unwrap();
-        assert!(matches!(&c.cmd, Cmd::Record(RecordCmd::Mark { note }) if note == "-x"));
     }
 
     #[test]

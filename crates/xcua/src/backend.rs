@@ -1,30 +1,3 @@
-//! `kmscua_mcp::Backend` answered in-process from an X server: what cuad
-//! does over its socket, without the socket.
-//!
-//! Capture and input hold one connection each, so a recording's grabs never
-//! queue behind a key hold. Input requests run one at a time under a lock
-//! (cuad's request thread); a failed one releases what it pressed before
-//! the error goes back, and leaves down what an earlier request (a
-//! `left_mouse_down`) holds. Every reply is shaped as cuad shapes it, so
-//! the MCP layer's coordinate view and timeline work unchanged.
-//!
-//! Nothing here may take the server down with it: a lock whose holder
-//! panicked is taken over rather than left poisoned, and a panic inside a
-//! request comes back as an `Err` after everything is released, inside the
-//! input lock so no other request sees keys left down.
-//!
-//! When the X server goes away (another `xcua mcp` stopped the Xvfb, it
-//! crashed), a failed request finds the connection it used dead and
-//! reconnects once, through the re-up hook when there is one so a new Xvfb
-//! is started. Only reads (screenshot, cursor, displays, status, ping) are
-//! retried. Input is never replayed: on a new server the windows it was
-//! aimed at are gone, so the request answers "the display was restarted"
-//! and nothing is sent. A server is told from a restarted one by a private
-//! atom interned at connect ([`x11::ServerToken`]), which writes nothing to
-//! the display; when a retried read is what discovers the restart, the
-//! next input request carries the message instead.
-
-use std::path::{Path, PathBuf};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -33,20 +6,13 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use kmscua_mcp::handedness::Handedness;
 use kmscua_mcp::Backend;
-use kmscua_proto::{Header, RecordInfo, Reply, Request, Status};
+use kmscua_proto::{Header, Reply, Request, Status};
 use serde_json::json;
 
 use crate::input::Input;
 use crate::pixels;
-use crate::record::{Grab, RecordOpts, Recorder};
 use crate::x11::{self, Capture};
 
-/// `RecordInfo::codec` and `Status::record_codec` for stills recordings.
-pub const RECORD_CODEC: &str = "jpeg-stills";
-
-/// Lock, taking over from a holder that panicked: the data behind these
-/// locks (a connection, a recorder slot) stays usable, and one failed
-/// request must not make every later one fail with "poisoned".
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -76,22 +42,12 @@ pub struct XBackend {
     /// Set when a reconnect landed on a new server and no input request
     /// has been told yet.
     restarted: AtomicBool,
-    rec: Mutex<RecSlot>,
-    record_dir: PathBuf,
     started: Instant,
     served: AtomicU64,
 }
 
-#[derive(Default)]
-struct RecSlot {
-    recorder: Option<Recorder>,
-    last: Option<RecordInfo>,
-}
-
 impl XBackend {
-    /// Connect capture and input to `display`. `shm` opts in to MIT-SHM
-    /// capture; recordings go to `record_dir`.
-    pub fn open(display: &str, shm: bool, record_dir: &Path) -> Result<Self> {
+    pub fn open(display: &str, shm: bool) -> Result<Self> {
         let capture = Capture::open(display, shm)?;
         let input = Input::open(display)?;
         let cancel = input.canceller();
@@ -105,8 +61,6 @@ impl XBackend {
             reup: None,
             identity: Mutex::new(identity),
             restarted: AtomicBool::new(false),
-            rec: Mutex::new(RecSlot::default()),
-            record_dir: record_dir.to_path_buf(),
             started: Instant::now(),
             served: AtomicU64::new(0),
         })
@@ -159,7 +113,6 @@ impl XBackend {
         }
     }
 
-    /// The capture behind a lock, for the recorder thread and the CLI.
     pub fn capture(&self) -> Arc<Mutex<Capture>> {
         self.capture.clone()
     }
@@ -195,13 +148,10 @@ impl XBackend {
         }
         match kind {
             Kind::Input => probe(&self.input, Input::alive),
-            Kind::Read | Kind::Record => probe(&self.capture, Capture::alive),
+            Kind::Read => probe(&self.capture, Capture::alive),
         }
     }
 
-    /// New connections to the display the re-up hook answers (or the same
-    /// one), swapped in behind the locks so the recorder follows. Answers
-    /// the display and whether it is the same server as before.
     fn reconnect(&self) -> Result<(String, bool)> {
         let d = match &self.reup {
             Some(f) => f().context("re-up")?,
@@ -248,63 +198,7 @@ impl XBackend {
             pen_device: String::new(),
             cursor_supported: cap.cursor_supported(),
             requests_served: self.served.load(Ordering::Relaxed),
-            record_codec: Some(RECORD_CODEC.into()),
-            record_dir: Some(self.record_dir.display().to_string()),
         })
-    }
-
-    fn idle_record_info() -> RecordInfo {
-        RecordInfo {
-            recording: false,
-            path: None,
-            codec: Some(RECORD_CODEC.into()),
-            width: 0,
-            height: 0,
-            fps: 0,
-            frames: 0,
-            dropped: 0,
-            seconds: 0.0,
-            finalized: None,
-            error: None,
-        }
-    }
-
-    fn record_start(&self, opts: RecordOpts) -> Result<RecordInfo> {
-        let mut slot = lock(&self.rec);
-        if let Some(r) = &slot.recorder {
-            let info = r.info();
-            if info.recording {
-                bail!("already recording {}", info.path.as_deref().unwrap_or("?"));
-            }
-        }
-        std::fs::create_dir_all(&self.record_dir)
-            .map_err(|e| anyhow!("create {}: {e}", self.record_dir.display()))?;
-        let cap = self.capture.clone();
-        let grab: Grab = Box::new(move |cursor| {
-            Ok(lock(&cap).grab(cursor, None)?.rgba)
-        });
-        let rec = Recorder::start(&self.record_dir, opts, grab)?;
-        let info = rec.info();
-        slot.recorder = Some(rec);
-        slot.last = None;
-        Ok(info)
-    }
-
-    fn record_stop(&self) -> Result<RecordInfo> {
-        let mut slot = lock(&self.rec);
-        let mut r = slot.recorder.take().ok_or_else(|| anyhow!("not recording"))?;
-        let info = r.stop();
-        slot.last = Some(info.clone());
-        Ok(info)
-    }
-
-    fn record_status(&self) -> RecordInfo {
-        let slot = lock(&self.rec);
-        match (&slot.recorder, &slot.last) {
-            (Some(r), _) => r.info(),
-            (None, Some(last)) => last.clone(),
-            (None, None) => Self::idle_record_info(),
-        }
     }
 
     fn dispatch(&self, req: &Request) -> Result<(serde_json::Value, Vec<u8>)> {
@@ -366,30 +260,15 @@ impl XBackend {
                 self.input(|i| i.wake())?;
                 (ok(), empty)
             }
-            RecordStart { name, fps, max_side, bitrate_kbps: _, max_seconds, cursor } => {
-                let opts = RecordOpts {
-                    name: name.clone(),
-                    fps: *fps,
-                    max_side: *max_side,
-                    max_seconds: *max_seconds,
-                    cursor: *cursor,
-                    ..Default::default()
-                };
-                (serde_json::to_value(self.record_start(opts)?)?, empty)
-            }
-            RecordStop => (serde_json::to_value(self.record_stop()?)?, empty),
             Guarded { .. } => bail!("guarded scanout gestures require cuad"),
             Stream { .. } => bail!("DMA-BUF streaming requires cuad"),
             ActivityWatch => bail!("seat0 activity monitoring requires cuad"),
             SetLayout { .. } => bail!(
                 "SetLayout is not supported on X11: the X server owns the monitor layout (RandR) and xcua reads it from there; one Xvfb is one display"
             ),
-            RecordStatus => (serde_json::to_value(self.record_status())?, empty),
         })
     }
 
-    /// The `doctor` report: display, extensions, capture path, focus,
-    /// recording dir, and what to do about anything missing.
     pub fn doctor_report(&self) -> serde_json::Value {
         let mut notes = Vec::new();
         let (extensions, focus, wm, spare) = {
@@ -434,8 +313,6 @@ impl XBackend {
             "focus_on_click": !wm,
             "spare_keycodes": spare,
             "focus": focus,
-            "record_dir": self.record_dir.display().to_string(),
-            "record_status": self.record_status(),
             "notes": notes,
         })
     }
@@ -448,8 +325,6 @@ enum Kind {
     Input,
     /// Idempotent reads on the capture connection: retried once.
     Read,
-    /// Recording: on the capture connection, not retried.
-    Record,
 }
 
 impl Kind {
@@ -458,7 +333,6 @@ impl Kind {
         match req {
             Ping | Status | Displays | Stream { .. } | ActivityWatch | Screenshot { .. }
             | Cursor | SetLayout { .. } => Kind::Read,
-            RecordStart { .. } | RecordStop | RecordStatus => Kind::Record,
             Guarded { .. }
             | PointerMove { .. }
             | PointerButton { .. }
@@ -533,15 +407,5 @@ impl Backend for XBackend {
 
     fn doctor(&self, _buttons: Option<Handedness>) -> String {
         serde_json::to_string_pretty(&self.doctor_report()).unwrap_or_default()
-    }
-}
-
-impl Drop for XBackend {
-    fn drop(&mut self) {
-        if let Some(mut r) = lock(&self.rec).recorder.take() {
-            if r.info().recording {
-                let _ = r.stop();
-            }
-        }
     }
 }
