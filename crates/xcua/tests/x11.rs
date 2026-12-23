@@ -161,7 +161,7 @@ fn pixels_match_with_and_without_shm() {
         assert_eq!(img.get_pixel(20, 20).0, [0, 0, 0, 255], "shm={shm}");
         let (_, img) = shot(&b, None, Some(Rect { x: 150, y: 150, width: 10, height: 10 }));
         assert_eq!(img.get_pixel(5, 5).0, [255, 0, 0, 255], "shm={shm} region");
-        assert_eq!(b.capture().lock().unwrap().shm_active(), shm, "SHM path taken");
+        assert_eq!(b.shm_active(), shm, "SHM path taken");
     }
 }
 
@@ -743,7 +743,7 @@ fn failed_read_does_not_wait_for_input() {
     let hold = std::thread::spawn(move || b2.call(&Request::KeyHold { keys: vec!["shift".into()], seconds: 8.0 }));
     std::thread::sleep(Duration::from_millis(300));
     let t0 = Instant::now();
-    // Waiting behind the hold would take about 7.7 s.
+    assert!(b.call(&Request::SetLayout { monitors: Vec::new() }).is_err());
     assert!(t0.elapsed() < Duration::from_secs(4), "waited {:?} behind the hold", t0.elapsed());
     hold.join().unwrap().unwrap();
 }

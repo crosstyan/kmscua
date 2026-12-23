@@ -152,7 +152,7 @@ impl CuaServer {
         &self,
         Parameters(p): Parameters<Click>,
     ) -> Result<CallToolResult, ErrorData> {
-        let coord = self.view.lock().unwrap().check(p.x, p.y)?;
+        let coord = self.view()?.point(p.x, p.y)?;
         let count = p.click_count.unwrap_or(1);
         if !(1..=3).contains(&count) {
             return Err(bad("click_count must be 1, 2 or 3"));
@@ -171,9 +171,9 @@ impl CuaServer {
         description = "Drag the primary mouse button between two points in screenshot pixels, then release."
     )]
     async fn sky_drag(&self, Parameters(p): Parameters<Drag>) -> Result<CallToolResult, ErrorData> {
-        let view = *self.view.lock().unwrap();
-        let start = view.check(p.from_x, p.from_y)?;
-        let end = view.check(p.to_x, p.to_y)?;
+        let view = self.view()?;
+        let start = view.point(p.from_x, p.from_y)?;
+        let end = view.point(p.to_x, p.to_y)?;
         self.do_drag(start, end, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
@@ -183,7 +183,7 @@ impl CuaServer {
         description = "Move the mouse to x,y in screenshot pixels without clicking."
     )]
     async fn sky_move(&self, Parameters(p): Parameters<Move>) -> Result<CallToolResult, ErrorData> {
-        let coord = self.view.lock().unwrap().check(p.x, p.y)?;
+        let coord = self.view()?.point(p.x, p.y)?;
         self.do_move(coord).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
@@ -196,14 +196,13 @@ impl CuaServer {
         &self,
         Parameters(p): Parameters<Scroll>,
     ) -> Result<CallToolResult, ErrorData> {
-        let view = *self.view.lock().unwrap();
-        view.check(p.x, p.y)?;
+        let view = self.view()?;
+        let (x, y) = view.point(p.x, p.y)?;
         if (p.dx == 0 && p.dy == 0) || p.dx.unsigned_abs().max(p.dy.unsigned_abs()) > 100 {
             return Err(bad(
                 "give scrollX or scrollY in wheel ticks, 1 to 100 in either direction",
             ));
         }
-        let (x, y) = view.to_scanout(p.x, p.y);
         let req = Request::Scroll {
             x,
             y,

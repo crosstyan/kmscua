@@ -28,43 +28,63 @@ const MAX_IMAGE_SIDE: u32 = 2576;
 /// again, so flipping the setting mid-session takes effect within seconds.
 const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
 
-/// Scale and origin of the last full screenshot: image px -> desktop px.
 #[derive(Clone, Copy)]
 struct View {
-    scale: f32,
-    ox: i32,
-    oy: i32,
+    source: Rect,
     image_size: (u32, u32),
     max_side: u32,
 }
 
 impl View {
-    fn check(self, x: i32, y: i32) -> Result<[i32; 2], ErrorData> {
+    fn edge(pos: u32, image: u32, source: u32) -> u32 {
+        ((u64::from(pos) * u64::from(source) + u64::from(image / 2)) / u64::from(image)) as u32
+    }
+
+    fn point(self, x: i32, y: i32) -> Result<(i32, i32), ErrorData> {
         let (w, h) = self.image_size;
-        if w == 0 || h == 0 {
-            return Err(bad("take a screenshot before sending coordinates"));
-        }
         if x < 0 || y < 0 || x as u32 >= w || y as u32 >= h {
             return Err(bad(format!("({x}, {y}) outside the {w}x{h} screenshot")));
         }
-        Ok([x, y])
+        let r = self.source;
+        Ok((
+            r.x.saturating_add_unsigned(Self::edge(x as u32, w, r.width)),
+            r.y.saturating_add_unsigned(Self::edge(y as u32, h, r.height)),
+        ))
     }
 
-    fn to_scanout(self, x: i32, y: i32) -> (i32, i32) {
-        (
-            ((x as f32 * self.scale).round() as i32).saturating_add(self.ox),
-            ((y as f32 * self.scale).round() as i32).saturating_add(self.oy),
-        )
+    fn crop(self, [x, y, w, h]: [i32; 4]) -> Result<Rect, ErrorData> {
+        let (sx, sy) = self.point(x, y)?;
+        let (iw, ih) = self.image_size;
+        if w <= 0 || h <= 0 || w as u32 > iw - x as u32 || h as u32 > ih - y as u32 {
+            return Err(bad("region outside screenshot or empty"));
+        }
+        Ok(Rect {
+            x: sx, y: sy,
+            width: Self::edge(x as u32 + w as u32, iw, self.source.width) - sx.abs_diff(self.source.x),
+            height: Self::edge(y as u32 + h as u32, ih, self.source.height) - sy.abs_diff(self.source.y),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Screen {
+    AwaitingFrame(Option<Rect>),
+    Ready { region: Option<Rect>, view: View },
+}
+
+impl Screen {
+    fn region(self) -> Option<Rect> {
+        match self {
+            Self::AwaitingFrame(r) | Self::Ready { region: r, .. } => r,
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct CuaServer {
     backend: Arc<dyn Backend>,
-    view: Arc<Mutex<View>>,
-    /// The monitor `switch_display` selected: full screenshots crop to it.
-    /// None = the whole desktop.
-    focus: Arc<Mutex<Option<Rect>>>,
+    screen: Arc<Mutex<Screen>>,
+    dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
     /// Left-handed setting of our pointer, with when it was read.
@@ -193,23 +213,15 @@ fn ok() -> Result<CallToolResult, ErrorData> {
 }
 
 impl CuaServer {
-    fn to_scanout(&self, x: i32, y: i32) -> (i32, i32) {
-        self.view.lock().unwrap().to_scanout(x, y)
-    }
-
-    fn rect_to_scanout(&self, x: i32, y: i32, w: i32, h: i32) -> Rect {
-        let (sx, sy) = self.to_scanout(x, y);
-        let s = self.view.lock().unwrap().scale;
-        Rect {
-            x: sx,
-            y: sy,
-            width: (w as f32 * s).round().max(1.0) as u32,
-            height: (h as f32 * s).round().max(1.0) as u32,
+    fn view(&self) -> Result<View, ErrorData> {
+        match *self.screen.lock().unwrap() {
+            Screen::Ready { view, .. } => Ok(view),
+            Screen::AwaitingFrame(_) => Err(bad("take a screenshot before sending coordinates")),
         }
     }
 
-    fn region_xywh(&self, r: Option<[i32; 4]>) -> Option<Rect> {
-        r.map(|[x, y, w, h]| self.rect_to_scanout(x, y, w, h))
+    fn region_xywh(&self, region: Option<[i32; 4]>) -> Result<Option<Rect>, ErrorData> {
+        region.map(|r| self.view()?.crop(r)).transpose()
     }
 
     async fn blocking<T: Send + 'static>(
@@ -229,55 +241,35 @@ impl CuaServer {
         Ok((c.x + c.hot_x, c.y + c.hot_y))
     }
 
-    /// Full screenshot (of the focused display, if one is selected). Updates
-    /// the coordinate view. Image only.
     async fn shot_full_side(&self, max_side: Option<u32>) -> Result<Content, ErrorData> {
-        let max_side = max_side.unwrap_or(self.max_side).clamp(16, MAX_IMAGE_SIDE);
-        let region = *self.focus.lock().unwrap();
-        let reply = self
-            .blocking(move |c| {
-                c.call(&Request::Screenshot {
-                    max_side: Some(max_side),
-                    format: ImageFormat::Png,
-                    quality: None,
-                    cursor: Some(true),
-                    region,
-                })
-            })
-            .await?;
-        let info: ScreenshotInfo = reply.data().map_err(err)?;
-        *self.view.lock().unwrap() = View {
-            scale: info.scale,
-            ox: info.origin_x,
-            oy: info.origin_y,
-            image_size: (info.width, info.height),
-            max_side,
-        };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&reply.payload);
-        Ok(Content::image(b64, info.mime))
+        let region = self.screen.lock().unwrap().region();
+        self.capture(region, max_side.unwrap_or(self.max_side), true).await
     }
 
-    /// A follow-up image should preserve the current coordinate system.
     async fn shot_full(&self) -> Result<Content, ErrorData> {
-        let side = self.view.lock().unwrap().max_side;
-        self.shot_full_side(Some(side)).await
+        self.shot_full_side(self.view().ok().map(|v| v.max_side)).await
     }
 
-    /// Region screenshot. Does not touch the view.
-    async fn shot_region(&self, region: Rect, max_side: Option<u32>) -> Result<Content, ErrorData> {
-        let max_side = Some(max_side.unwrap_or(MAX_IMAGE_SIDE).clamp(16, MAX_IMAGE_SIDE));
-        let reply = self
-            .blocking(move |c| {
-                c.call(&Request::Screenshot {
-                    max_side,
-                    format: ImageFormat::Png,
-                    quality: None,
-                    cursor: Some(true),
-                    region: Some(region),
-                })
-            })
-            .await?;
+    async fn capture(&self, region: Option<Rect>, side: u32, update: bool) -> Result<Content, ErrorData> {
+        let max_side = side.clamp(16, MAX_IMAGE_SIDE);
+        if update {
+            *self.screen.lock().unwrap() = Screen::AwaitingFrame(region);
+        }
+        let reply = self.blocking(move |c| c.call(&Request::Screenshot {
+            max_side: Some(max_side), format: ImageFormat::Png, quality: None, cursor: Some(true), region,
+        })).await?;
         let info: ScreenshotInfo = reply.data().map_err(err)?;
+        if update {
+            if info.width == 0 || info.height == 0 || info.width > info.source_width || info.height > info.source_height {
+                return Err(bad("invalid screenshot dimensions"));
+            }
+            let view = View {
+                source: Rect { x: info.origin_x, y: info.origin_y, width: info.source_width, height: info.source_height },
+                image_size: (info.width, info.height),
+                max_side,
+            };
+            *self.screen.lock().unwrap() = Screen::Ready { region, view };
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(&reply.payload);
         Ok(Content::image(b64, info.mime))
     }
@@ -318,7 +310,7 @@ impl CuaServer {
         timeout_ms: u32,
         threshold: f32,
     ) -> Result<(bool, f32, f32), ErrorData> {
-        let region = region.or(*self.focus.lock().unwrap());
+        let region = region.or(self.screen.lock().unwrap().region());
         self.blocking(move |c| {
             let t0 = Instant::now();
             let mut prev = Self::sample(c, region)?;
@@ -383,8 +375,7 @@ impl CuaServer {
         hand.as_ref().map(|(_, h)| h.physical(logical)).unwrap_or(logical)
     }
 
-    async fn do_click(&self, coord: [i32; 2], button: Button, count: u32, text: &Option<String>) -> Result<(), ErrorData> {
-        let (x, y) = self.to_scanout(coord[0], coord[1]);
+    async fn do_click(&self, (x, y): (i32, i32), button: Button, count: u32, text: &Option<String>) -> Result<(), ErrorData> {
         let button = self.physical(button).await;
         let m = modifiers(text);
         self.blocking(move |c| c.call(&Request::Click { x, y, button, count, modifiers: m }))
@@ -392,14 +383,11 @@ impl CuaServer {
             .map(|_| ())
     }
 
-    async fn do_move(&self, coord: [i32; 2]) -> Result<(), ErrorData> {
-        let (x, y) = self.to_scanout(coord[0], coord[1]);
+    async fn do_move(&self, (x, y): (i32, i32)) -> Result<(), ErrorData> {
         self.blocking(move |c| c.call(&Request::PointerMove { x, y })).await.map(|_| ())
     }
 
-    async fn do_drag(&self, start: [i32; 2], end: [i32; 2], text: &Option<String>) -> Result<(), ErrorData> {
-        let (fx, fy) = self.to_scanout(start[0], start[1]);
-        let (tx, ty) = self.to_scanout(end[0], end[1]);
+    async fn do_drag(&self, (fx, fy): (i32, i32), (tx, ty): (i32, i32), text: &Option<String>) -> Result<(), ErrorData> {
         let m = modifiers(text);
         let button = self.physical(Button::Left).await;
         self.blocking(move |c| {
@@ -456,24 +444,20 @@ impl CuaServer {
         // next compositor frame (measured: stale at 0 ms, correct at 50 ms).
         tokio::time::sleep(Duration::from_millis(60)).await;
         let (x, y) = self.cursor_scanout().await?;
-        let v = *self.view.lock().unwrap();
+        let v = self.view()?;
+        let r = v.source;
+        let (w, h) = v.image_size;
         Ok(format!(
             "X={}, Y={}",
-            ((x - v.ox) as f32 / v.scale).round() as i32,
-            ((y - v.oy) as f32 / v.scale).round() as i32
+            ((x - r.x) as f64 * f64::from(w) / f64::from(r.width)).round() as i32,
+            ((y - r.y) as f64 * f64::from(h) / f64::from(r.height)).round() as i32
         ))
     }
 
     async fn do_zoom(&self, region: [i32; 4], max_side: Option<u32>) -> Result<Content, ErrorData> {
         let [x0, y0, x1, y1] = region;
-        let view = *self.view.lock().unwrap();
-        view.check(x0, y0)?;
-        if x1 <= x0 || y1 <= y0 {
-            return Err(bad("zoom region must be [x0, y0, x1, y1] with x1 > x0 and y1 > y0"));
-        }
-        view.check(x1 - 1, y1 - 1)?;
-        let rect = self.rect_to_scanout(x0, y0, x1 - x0, y1 - y0);
-        self.shot_region(rect, max_side).await
+        let rect = self.view()?.crop([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])?;
+        self.capture(Some(rect), max_side.unwrap_or(MAX_IMAGE_SIDE), false).await
     }
 
     /// `get_focused` when the backend has no answer of its own.
@@ -514,8 +498,8 @@ impl CuaServer {
         }
         Self {
             backend,
-            view: Arc::new(Mutex::new(View { scale: 1.0, ox: 0, oy: 0, image_size: (0, 0), max_side })),
-            focus: Arc::new(Mutex::new(None)),
+            screen: Arc::new(Mutex::new(Screen::AwaitingFrame(None))),
+            dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
             hand: Arc::new(tokio::sync::Mutex::new(None)),
@@ -638,10 +622,8 @@ impl CuaServer {
                     .desktop,
             )
         };
-        *self.focus.lock().unwrap() = chosen.flatten();
-        // If capture fails, reject coordinates until we have a fresh image.
-        self.view.lock().unwrap().image_size = (0, 0);
-        Ok(CallToolResult::success(vec![self.shot_full_side(p.max_side).await?]))
+        let frame = self.capture(chosen.flatten(), p.max_side.unwrap_or(self.max_side), true).await?;
+        Ok(CallToolResult::success(vec![frame]))
     }
 
     #[tool(
@@ -649,7 +631,7 @@ impl CuaServer {
         description = "Block until the screen (or a region) has stopped changing for quiet_ms, then take a screenshot. Use after an action that triggers loading or animation instead of guessing a wait. Reports whether it settled or timed out."
     )]
     async fn wait_for_stable(&self, Parameters(p): Parameters<WaitStableParams>) -> Result<CallToolResult, ErrorData> {
-        let region = self.region_xywh(p.region);
+        let region = self.region_xywh(p.region)?;
         let (stable, secs, ratio) = self
             .wait_stable_inner(region, p.quiet_ms.unwrap_or(600), p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.002))
             .await?;
@@ -669,7 +651,7 @@ impl CuaServer {
         description = "Block until the screen (or a region) differs from how it looks now by at least threshold, then take a screenshot. Confirms an action had an effect without polling."
     )]
     async fn wait_for_change(&self, Parameters(p): Parameters<WaitChangeParams>) -> Result<CallToolResult, ErrorData> {
-        let region = self.region_xywh(p.region).or(*self.focus.lock().unwrap());
+        let region = self.region_xywh(p.region)?.or(self.screen.lock().unwrap().region());
         let timeout = p.timeout_ms.unwrap_or(8000);
         let threshold = p.threshold.unwrap_or(0.01);
         let (changed, secs, ratio) = self
@@ -724,6 +706,16 @@ impl CuaServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CuaServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let _turn = self.dispatch.lock().await;
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(

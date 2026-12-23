@@ -22,9 +22,10 @@ sudo udevadm control --reload
 
 # 3. libseat noop O_NONBLOCK shim (libseat <= 0.6.x)
 sudo mkdir -p /usr/local/lib/kmscua
-gcc -shared -fPIC -O2 -o /tmp/libseat-nonblock.so "$here/packaging/virtual/libseat-nonblock.c" -ldl
-sudo install -m644 /tmp/libseat-nonblock.so /usr/local/lib/kmscua/libseat-nonblock.so
-rm -f /tmp/libseat-nonblock.so
+shim=$(mktemp)
+trap 'rm -f "$shim"' EXIT
+gcc -shared -fPIC -O2 -o "$shim" "$here/packaging/virtual/libseat-nonblock.c" -ldl
+sudo install -m644 "$shim" /usr/local/lib/kmscua/libseat-nonblock.so
 
 # 4. weston + cuad
 sudo mkdir -p /etc/kmscua

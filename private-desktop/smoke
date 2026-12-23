@@ -2,6 +2,7 @@
 """Offline integration test. Only sends input to a freshly launched private desktop."""
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -119,6 +120,49 @@ def check_tablet(directory, control, title, guard):
     print("Passed: tablet validation, pacing, disconnect cleanup and eraser tap")
 
 
+def check_mcp(cua, directory, tablet):
+    with subprocess.Popen(
+        [cua, "--private", directory, "mcp"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    ) as server:
+        def rpc(method, params, ident=None):
+            req = dict(jsonrpc="2.0", method=method, params=params)
+            if ident is not None:
+                req["id"] = ident
+            print(json.dumps(req), file=server.stdin, flush=True)
+            if ident is None:
+                return
+            assert select.select([server.stdout], [], [], 8)[0], method
+            response = json.loads(server.stdout.readline())
+            assert response.get("id") == ident and "result" in response, response
+            return response["result"]
+
+        try:
+            rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
+                                   clientInfo=dict(name="smoke", version="1")), 1)
+            rpc("notifications/initialized", {})
+            names = {t["name"] for t in rpc("tools/list", {}, 2)["tools"]}
+            assert {"click", "press_key", "type_text", "computer_batch"} <= names
+            assert names.isdisjoint({"left_mouse_down", "left_mouse_up", "hold_key"})
+            assert {n for n in names if n.startswith("pen_")} == ({"pen_click", "pen_stroke"} if tablet else set())
+            result = rpc("tools/call", dict(name="screenshot", arguments={"max_side":480}), 3)
+            frame = base64.b64decode(result["content"][0]["data"])
+            assert struct.unpack(">II", frame[16:24]) == (480, 360)
+            actions = [
+                dict(action="click", x=240, y=177),
+                dict(action="press_key", key="ctrl+a"),
+                dict(action="type_text", text="MCP"),
+                dict(action="press_key", key="Return"),
+            ]
+            result = rpc("tools/call", dict(name="computer_batch", arguments=dict(actions=actions)), 4)
+            assert not result.get("isError"), result
+            server.stdin.close()
+            assert server.wait(timeout=5) == 0
+        finally:
+            if server.poll() is None:
+                server.kill()
+
+
 def test(directory, calibrate, tablet, xwayland):
     def control(*args, data=None, fail=False):
         r = subprocess.run(
@@ -204,7 +248,7 @@ def test(directory, calibrate, tablet, xwayland):
         assert struct.unpack(">II", before[16:24]) == (960, 720)
         guard = ["guard", str(focus["id"])]
         assert b"focus changed" in control("guard", "0", "type", "wrong", fail=True)
-        if cua := os.environ.get("KMSCUA_TEST_CUA"):
+        if cua := os.environ.get("KMSCUA_TEST_SKYDIVE"):
             # Copy the controller so current_exe() finds only our pipe fixture.
             # No installed WebRTC helper, account directory or external peer.
             exe = shutil.copyfile(cua, directory / "cua")
@@ -249,6 +293,10 @@ def test(directory, calibrate, tablet, xwayland):
         if xwayland:
             control(*guard, "click", "480", "355")
             time.sleep(0.2)
+        if cua := os.environ.get("KMSCUA_TEST_CUA"):
+            check_mcp(cua, directory, tablet)
+            title("Saved: MCP")
+            control(*guard, "key", "ctrl+a")
         control(*guard, "type", "hello")
         control(*guard, "key", "enter")
         title("Saved: hello")

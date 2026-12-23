@@ -37,26 +37,29 @@ struct Reading {
     motion: Motion,
 }
 
-#[derive(Default)]
-struct Entry {
-    candidate: Option<(Motion, Point)>,
-    confirmed: Option<Point>,
+enum Entry {
+    Candidate(Motion, Point),
+    Confirmed(Point),
 }
 
 impl Entry {
+    fn confirmed(&self) -> Option<Point> {
+        match self {
+            Self::Confirmed(offset) => Some(*offset),
+            _ => None,
+        }
+    }
+
     fn record(&mut self, motion: Motion, offset: Point) {
-        if let Some((previous, p)) = self.candidate {
-            // Repeated clicks on the same spot or a one-pixel wake nudge
-            // provide no evidence that the plane followed the ABS pointer.
+        if let Self::Candidate(previous, p) = self {
             let distinct = previous.position.0.abs_diff(motion.position.0) > 2
                 || previous.position.1.abs_diff(motion.position.1) > 2;
-            if distinct && p.0.abs_diff(offset.0) <= 1 && p.1.abs_diff(offset.1) <= 1 {
-                self.confirmed = Some(offset);
-                self.candidate = None;
-                return;
-            }
+            *self = if distinct && p.0.abs_diff(offset.0) <= 1 && p.1.abs_diff(offset.1) <= 1 {
+                Self::Confirmed(offset)
+            } else {
+                Self::Candidate(motion, offset)
+            };
         }
-        self.candidate = Some((motion, offset));
     }
 }
 
@@ -120,18 +123,18 @@ impl Calibration {
     }
 
     fn lookup(&self, shape: Shape) -> Option<Point> {
-        self.shapes.iter().find(|(key, _)| *key == shape)?.1.confirmed
+        self.shapes.iter().find(|(key, _)| *key == shape)?.1.confirmed()
     }
 
     fn record(&mut self, shape: Shape, motion: Motion, offset: Point) -> Option<Point> {
         if let Some((_, entry)) = self.shapes.iter_mut().find(|(key, _)| *key == shape) {
             entry.record(motion, offset);
-            return entry.confirmed;
+            return entry.confirmed();
         }
         if self.shapes.len() == CACHE_SIZE {
             self.shapes.pop_front();
         }
-        self.shapes.push_back((shape, Entry { candidate: Some((motion, offset)), confirmed: None }));
+        self.shapes.push_back((shape, Entry::Candidate(motion, offset)));
         None
     }
 }

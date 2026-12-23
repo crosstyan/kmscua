@@ -22,7 +22,7 @@ static struct wlr_backend backend;
 static struct wlr_tablet tablet;
 static struct wlr_tablet_tool pen, eraser;
 static struct wlr_tablet_tool_axis_event sample;
-static bool down;
+static enum { OUTSIDE, HOVER, CONTACT } phase;
 
 static uint32_t now_ms(void) {
     struct timespec ts;
@@ -52,15 +52,16 @@ static void tip(bool pressed, double pressure) {
         .state = pressed ? WLR_TABLET_TOOL_TIP_DOWN : WLR_TABLET_TOOL_TIP_UP,
     };
     wl_signal_emit_mutable(&tablet.events.tip, &event);
-    down = pressed;
+    phase = pressed ? CONTACT : HOVER;
 }
 
 static void cancel(void) {
-    if (down)
+    if (phase == CONTACT)
         tip(false, 0);
-    if (sample.tool) {
+    if (phase == HOVER) {
         proximity(WLR_TABLET_TOOL_PROXIMITY_OUT);
         sample.tool = NULL;
+        phase = OUTSIDE;
     }
 }
 
@@ -76,7 +77,7 @@ static bool event(const char *packet) {
     double x, y, p, tx, ty;
     if (!strcmp(packet, "cancel")) {
         cancel();
-    } else if (!sample.tool) {
+    } else if (phase == OUTSIDE) {
         if (sscanf(packet, "in %6s %lf %lf %lf %lf%c", name, &x, &y, &tx, &ty, &extra) != 5 ||
             (strcmp(name, "pen") && strcmp(name, "eraser")) || !position(x, y, tx, ty))
             return false;
@@ -87,21 +88,22 @@ static bool event(const char *packet) {
                             WLR_TABLET_TOOL_AXIS_TILT_Y,
             .x = x, .y = y, .tilt_x = tx, .tilt_y = ty,
         };
+        phase = HOVER;
         proximity(WLR_TABLET_TOOL_PROXIMITY_IN);
         axes();
     } else if (sscanf(packet, "move %lf %lf %lf %lf %lf%c", &x, &y, &p, &tx, &ty, &extra) == 5 &&
-               position(x, y, tx, ty) && p >= 0 && p <= 1 && (down || p == 0)) {
+               position(x, y, tx, ty) && p >= 0 && p <= 1 && (phase == CONTACT || p == 0)) {
         sample.x = x;
         sample.y = y;
         sample.pressure = p;
         sample.tilt_x = tx;
         sample.tilt_y = ty;
         axes();
-    } else if (!down && sscanf(packet, "down %lf%c", &p, &extra) == 1 && p >= 0 && p <= 1) {
+    } else if (phase == HOVER && sscanf(packet, "down %lf%c", &p, &extra) == 1 && p >= 0 && p <= 1) {
         tip(true, p);
-    } else if (down && !strcmp(packet, "up")) {
+    } else if (phase == CONTACT && !strcmp(packet, "up")) {
         tip(false, 0);
-    } else if (!down && !strcmp(packet, "out")) {
+    } else if (phase == HOVER && !strcmp(packet, "out")) {
         cancel();
     } else {
         return false;

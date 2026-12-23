@@ -17,27 +17,27 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use super::reply_err;
 use crate::input::{KEYBOARD_NAME, PEN_NAME, POINTER_NAME};
 
-pub(super) struct Watch {
-    seat0: bool,
-    worker: Option<JoinHandle<()>>,
+pub(super) enum Watch {
+    Unsupported,
+    Idle,
+    Active(JoinHandle<()>),
 }
 
 impl Watch {
     pub(super) fn new(seat: Option<&str>) -> Self {
-        Self {
-            seat0: matches!(seat, None | Some("seat0")),
-            worker: None,
+        match seat {
+            None | Some("seat0") => Self::Idle,
+            _ => Self::Unsupported,
         }
     }
 
     pub(super) fn start(&mut self, mut socket: UnixStream) -> Result<()> {
-        if !self.seat0 {
-            return reply_err(&mut socket, "activity watch requires seat0".into());
+        match self {
+            Self::Unsupported => return reply_err(&mut socket, "activity watch requires seat0".into()),
+            Self::Active(w) if !w.is_finished() => return reply_err(&mut socket, "activity watch already in use".into()),
+            _ => {}
         }
-        if self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
-            return reply_err(&mut socket, "activity watch already in use".into());
-        }
-        self.worker = Some(Builder::new().name("activity".into()).spawn(move || {
+        *self = Self::Active(Builder::new().name("activity".into()).spawn(move || {
             let result = match discover() {
                 Ok((changes, mut devices)) => serve(&mut socket, &changes, &mut devices),
                 Err(e) => reply_err(&mut socket, format!("cannot arm activity watch: {e:#}")),

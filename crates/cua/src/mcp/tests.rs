@@ -101,3 +101,21 @@ pub(super) async fn focused(pen: bool) -> (CuaServer, Arc<Desktop>) {
     desktop.take();
     (server, desktop)
 }
+
+#[test]
+fn every_pixel_partition_covers_its_source_once() {
+    for source in 1..=128 {
+        for image in 1..=source {
+            let r = Rect { x: -103, y: 47, width: source, height: source };
+            let view = View { source: r, image_size: (image, image), max_side: image };
+            let mut edge = (r.x, r.y);
+            for p in 0..image as i32 {
+                let cell = view.crop([p, p, 1, 1]).unwrap();
+                assert_eq!((cell.x, cell.y), edge);
+                assert!(cell.width > 0 && cell.height > 0);
+                edge = (cell.x + cell.width as i32, cell.y + cell.height as i32);
+            }
+            assert_eq!(edge, (r.x + source as i32, r.y + source as i32));
+        }
+    }
+}

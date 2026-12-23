@@ -154,6 +154,9 @@ async fn invalid_coordinates_counts_and_ticks_never_reach_the_desktop() {
         .await
         .unwrap_err();
     assert!(err.message.contains("screenshot"));
+    let err = call(&fresh, "wait_for_change", json!({"region":[0,0,2,2],"timeout_ms":1})).await.unwrap_err();
+    assert!(err.message.contains("screenshot"));
+    assert!(desktop.take().is_empty());
 
     for (tool, args) in [
         ("click", json!({"x":0, "y":0, "click_count":0})),

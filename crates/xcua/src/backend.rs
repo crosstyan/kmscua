@@ -29,19 +29,25 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// the display to reconnect to.
 pub type Reup = Box<dyn Fn() -> Result<String> + Send + Sync>;
 
+enum InputGate {
+    Ready,
+    Restarted,
+}
+
+struct Server {
+    display: String,
+    identity: Option<x11::ServerToken>,
+    input: InputGate,
+}
+
 pub struct XBackend {
-    display: Mutex<String>,
+    server: Mutex<Server>,
     shm: bool,
-    capture: Arc<Mutex<Capture>>,
+    capture: Mutex<Capture>,
     input: Mutex<Input>,
     /// Shared with every `Input`: raised at shutdown to cut holds short.
     cancel: Arc<AtomicBool>,
     reup: Option<Reup>,
-    /// Identity of the server we are connected to.
-    identity: Mutex<Option<x11::ServerToken>>,
-    /// Set when a reconnect landed on a new server and no input request
-    /// has been told yet.
-    restarted: AtomicBool,
     started: Instant,
     served: AtomicU64,
 }
@@ -53,14 +59,12 @@ impl XBackend {
         let cancel = input.canceller();
         let identity = capture.server_token().map_err(|e| log::warn!("no server identity on {display}: {e:#}")).ok();
         Ok(Self {
-            display: Mutex::new(display.to_string()),
+            server: Mutex::new(Server { display: display.to_string(), identity, input: InputGate::Ready }),
             shm,
-            capture: Arc::new(Mutex::new(capture)),
+            capture: Mutex::new(capture),
             input: Mutex::new(input),
             cancel,
             reup: None,
-            identity: Mutex::new(identity),
-            restarted: AtomicBool::new(false),
             started: Instant::now(),
             served: AtomicU64::new(0),
         })
@@ -86,7 +90,7 @@ impl XBackend {
     }
 
     pub fn display(&self) -> String {
-        lock(&self.display).clone()
+        lock(&self.server).display.clone()
     }
 
     /// Release every key and button and unbind borrowed keycodes.
@@ -113,8 +117,8 @@ impl XBackend {
         }
     }
 
-    pub fn capture(&self) -> Arc<Mutex<Capture>> {
-        self.capture.clone()
+    pub fn shm_active(&self) -> bool {
+        lock(&self.capture).shm_active()
     }
 
     /// Run an input request under the lock. On error release what it
@@ -122,6 +126,13 @@ impl XBackend {
     /// back.
     fn input<T>(&self, f: impl FnOnce(&mut Input) -> Result<T>) -> Result<T> {
         let mut i = lock(&self.input);
+        {
+            let mut server = lock(&self.server);
+            if matches!(server.input, InputGate::Restarted) {
+                server.input = InputGate::Ready;
+                bail!("{}", restarted_message(&server.display));
+            }
+        }
         let before = i.held();
         match catch_unwind(AssertUnwindSafe(|| f(&mut i))) {
             Ok(Ok(v)) => Ok(v),
@@ -152,7 +163,7 @@ impl XBackend {
         }
     }
 
-    fn reconnect(&self) -> Result<(String, bool)> {
+    fn reconnect(&self, kind: Kind) -> Result<(String, bool)> {
         let d = match &self.reup {
             Some(f) => f().context("re-up")?,
             None => self.display(),
@@ -160,12 +171,20 @@ impl XBackend {
         let cap = Capture::open(&d, self.shm)?;
         let mut inp = Input::open(&d)?;
         inp.set_canceller(self.cancel.clone());
-        let same = lock(&self.identity).as_ref().is_some_and(|t| cap.same_server(t));
-        let id = if same { lock(&self.identity).clone() } else { cap.server_token().ok() };
-        *lock(&self.capture) = cap;
-        *lock(&self.input) = inp;
-        *lock(&self.display) = d.clone();
-        *lock(&self.identity) = id;
+        let mut input = lock(&self.input);
+        let mut capture = lock(&self.capture);
+        let mut server = lock(&self.server);
+        let same = server.identity.as_ref().is_some_and(|t| cap.same_server(t));
+        if !same {
+            server.identity = cap.server_token().ok();
+            server.input = match kind {
+                Kind::Read => InputGate::Restarted,
+                Kind::Input => InputGate::Ready,
+            };
+        }
+        *capture = cap;
+        *input = inp;
+        server.display = d.clone();
         log::warn!("reconnected to X display {d} ({})", if same { "same server" } else { "a new server" });
         Ok((d, same))
     }
@@ -360,21 +379,15 @@ impl Backend for XBackend {
     fn call(&self, req: &Request) -> Result<Reply> {
         self.served.fetch_add(1, Ordering::Relaxed);
         let kind = Kind::of(req);
-        if kind == Kind::Input && self.restarted.swap(false, Ordering::Relaxed) {
-            bail!("{}", restarted_message(&self.display()));
-        }
         let (data, payload) = match self.call_once(req) {
             Ok(r) => r,
             Err(e) if self.dead(kind) => {
                 let lost = self.display();
                 let (d, same) = self
-                    .reconnect()
+                    .reconnect(kind)
                     .map_err(|re| anyhow!("X connection to {lost} was lost ({e:#}) and reconnecting failed: {re:#}"))?;
                 match (kind, same) {
                     (Kind::Read, _) => {
-                        if !same {
-                            self.restarted.store(true, Ordering::Relaxed);
-                        }
                         self.call_once(req)
                             .with_context(|| format!("X connection to {lost} was lost ({e:#}); retried on {d}"))?
                     }

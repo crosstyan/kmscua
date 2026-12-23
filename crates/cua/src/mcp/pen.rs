@@ -64,8 +64,7 @@ impl PenStyle {
                 tilt_y,
             } => (x, y, pressure, tilt_x, tilt_y),
         };
-        view.check(x, y)?;
-        let (x, y) = view.to_scanout(x, y);
+        let (x, y) = view.point(x, y)?;
         Ok(PenPoint {
             x,
             y,
@@ -83,7 +82,7 @@ impl CuaServer {
         style: &PenStyle,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
-        let p = style.point(&PenPointParam::XY(coord), *self.view.lock().unwrap())?;
+        let p = style.point(&PenPointParam::XY(coord), self.view()?)?;
         p.validate().map_err(|e| bad(e.to_string()))?;
         let req = Request::PenClick {
             x: p.x,
@@ -106,7 +105,7 @@ impl CuaServer {
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
         // A concurrent screenshot must never change scale halfway through a stroke.
-        let view = *self.view.lock().unwrap();
+        let view = self.view()?;
         let points = samples
             .iter()
             .enumerate()
