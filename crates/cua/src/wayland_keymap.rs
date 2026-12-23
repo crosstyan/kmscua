@@ -1,8 +1,11 @@
 //! Read the Wayland seat's XKB map without opening a surface or taking focus.
 //! Re-query for each typing operation so layout changes affect long-lived MCP
 //! sessions. Only the unprivileged client connects to the user's session.
+//! KMSCUA_WAYLAND_SEAT selects the wl_seat whose keymap to read. It does
+//! not change which seat receives events from the daemon's uinput devices.
 
 use std::{
+    collections::HashMap,
     fs::File,
     os::unix::{fs::FileExt, net::UnixStream},
     path::PathBuf,
@@ -20,6 +23,16 @@ use xkbcommon_dl as xkb;
 use crate::{session, TypingMap};
 
 pub(super) fn query() -> Result<Option<TypingMap>> {
+    let Some(name) = std::env::var_os("KMSCUA_WAYLAND_SEAT").filter(|s| !s.is_empty()) else {
+        return query_seat(None);
+    };
+    let name = name.to_str().ok_or_else(|| anyhow!("KMSCUA_WAYLAND_SEAT must be UTF-8"))?;
+    let map = query_seat(Some(name))?;
+    ensure!(map.is_some(), "no usable Wayland keymap for KMSCUA_WAYLAND_SEAT={name:?}");
+    Ok(map)
+}
+
+fn query_seat(requested: Option<&str>) -> Result<Option<TypingMap>> {
     let env = session::hydrate();
     let Some(display) = env.get("WAYLAND_DISPLAY") else {
         return Ok(None);
@@ -33,9 +46,10 @@ pub(super) fn query() -> Result<Option<TypingMap>> {
     }
     let probe = match UnixStream::connect(path)
         .map_err(anyhow::Error::from)
-        .and_then(Probe::read)
+        .and_then(|stream| Probe::read(stream, requested))
     {
         Ok(probe) => probe,
+        Err(err) if requested.is_some() => return Err(err),
         Err(err) => {
             log::debug!("Wayland keyboard unavailable ({err}), using US key positions");
             return Ok(None);
@@ -43,6 +57,7 @@ pub(super) fn query() -> Result<Option<TypingMap>> {
     };
     let Some(text) = probe.keymap else { return Ok(None) };
     let Some(lib) = xkb::xkbcommon_option() else {
+        ensure!(requested.is_none(), "libxkbcommon required with KMSCUA_WAYLAND_SEAT");
         log::warn!("libxkbcommon unavailable, using US key positions");
         return Ok(None);
     };
@@ -53,9 +68,15 @@ pub(super) fn query() -> Result<Option<TypingMap>> {
     Ok(Some(map_keys(lib, &text, probe.group, probe.locked)?))
 }
 
+struct Seat {
+    proxy: wl_seat::WlSeat,
+    name: Option<String>,
+    keyboard: bool,
+}
+
 #[derive(Default)]
 struct Probe {
-    seats: Vec<wl_seat::WlSeat>,
+    seats: HashMap<u32, Seat>,
     synced: bool,
     keymap: Option<Vec<u8>>,
     group: Option<u32>,
@@ -64,7 +85,20 @@ struct Probe {
 }
 
 impl Probe {
-    fn read(stream: UnixStream) -> Result<Self> {
+    fn keyboard(&self, requested: Option<&str>) -> Result<&Seat> {
+        let mut matches = self.seats.values().filter(|seat| {
+            seat.keyboard && requested.is_none_or(|name| seat.name.as_deref() == Some(name))
+        });
+        match (matches.next(), matches.next(), requested) {
+            (Some(seat), None, _) => Ok(seat),
+            (_, _, Some(name)) => Err(anyhow!(
+                "expected one Wayland keyboard seat named {name:?} (KMSCUA_WAYLAND_SEAT)"
+            )),
+            _ => Err(anyhow!("expected one Wayland keyboard seat")),
+        }
+    }
+
+    fn read(stream: UnixStream, requested: Option<&str>) -> Result<Self> {
         let conn = Connection::from_socket(stream)?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -72,12 +106,11 @@ impl Probe {
         let mut probe = Self::default();
         conn.display().get_registry(&qh, ());
         probe.sync(&conn, &mut queue, deadline)?; // globals
-        probe.sync(&conn, &mut queue, deadline)?; // seat capabilities
-        let [seat] = probe.seats.as_slice() else {
-            return Err(anyhow!("expected one Wayland keyboard seat"));
-        };
+        probe.sync(&conn, &mut queue, deadline)?; // seat names and capabilities, in either order
+        let seat = probe.keyboard(requested)?.proxy.clone();
         seat.get_keyboard(&qh, ());
         probe.sync(&conn, &mut queue, deadline)?; // keymap and optional modifiers
+        ensure!(probe.keyboard(requested)?.proxy == seat, "Wayland keyboard changed during query");
         Ok(probe)
     }
 
@@ -119,43 +152,44 @@ impl Dispatch<wl_callback::WlCallback, ()> for Probe {
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
     fn event(
-        _: &mut Self,
+        s: &mut Self,
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         _: &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == "wl_seat" {
-                registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ());
+        match event {
+            wl_registry::Event::Global { name, interface, version } if interface == "wl_seat" => {
+                let proxy = registry.bind(name, version.min(7), qh, name);
+                s.seats.insert(name, Seat { proxy, name: None, keyboard: false });
             }
+            wl_registry::Event::GlobalRemove { name } => {
+                s.seats.remove(&name);
+            }
+            _ => {}
         }
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for Probe {
+impl Dispatch<wl_seat::WlSeat, u32> for Probe {
     fn event(
         s: &mut Self,
-        seat: &wl_seat::WlSeat,
+        _: &wl_seat::WlSeat,
         event: wl_seat::Event,
-        _: &(),
+        id: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(caps),
-        } = event
-        {
-            s.seats.retain(|other| other != seat);
-            if caps.contains(wl_seat::Capability::Keyboard) {
-                s.seats.push(seat.clone());
+        let Some(seat) = s.seats.get_mut(id) else { return };
+        match event {
+            wl_seat::Event::Name { name } => seat.name = Some(name),
+            wl_seat::Event::Capabilities { capabilities } => {
+                seat.keyboard = matches!(
+                    capabilities, WEnum::Value(caps) if caps.contains(wl_seat::Capability::Keyboard)
+                );
             }
+            _ => {}
         }
     }
 }
@@ -437,9 +471,50 @@ mod tests {
     }
 
     #[test]
+    fn wayland_keyboard_requires_one_exact_match() {
+        // Exercise both event orders over a local connection without a compositor.
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(stream).unwrap();
+        let queue = conn.new_event_queue::<Probe>();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let mut probe = Probe::default();
+        let global = |s: &mut Probe, name| {
+            let event = wl_registry::Event::Global { name, interface: "wl_seat".into(), version: 7 };
+            Probe::event(s, &registry, event, &(), &conn, &qh);
+        };
+        let emit = |s: &mut Probe, id, event| {
+            let seat = s.seats[&id].proxy.clone();
+            Probe::event(s, &seat, event, &id, &conn, &qh);
+        };
+        let keyboard = || wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
+        };
+        let named = || wl_seat::Event::Name { name: "kmscua".into() };
+
+        global(&mut probe, 1);
+        global(&mut probe, 2);
+        emit(&mut probe, 1, keyboard());
+        emit(&mut probe, 2, named());
+        assert!(probe.keyboard(None).unwrap().name.is_none());
+        assert!(probe.keyboard(Some("kmscua")).is_err());
+
+        emit(&mut probe, 2, keyboard());
+        assert!(probe.keyboard(None).is_err());
+        assert!(probe.keyboard(Some("kms")).is_err());
+        assert_eq!(probe.keyboard(Some("kmscua")).unwrap().proxy, probe.seats[&2].proxy);
+
+        emit(&mut probe, 1, named());
+        assert!(probe.keyboard(Some("kmscua")).is_err());
+        let removed = wl_registry::Event::GlobalRemove { name: 2 };
+        Probe::event(&mut probe, &registry, removed, &(), &conn, &qh);
+        assert_eq!(probe.keyboard(Some("kmscua")).unwrap().proxy, probe.seats[&1].proxy);
+    }
+
+    #[test]
     fn dead_compositor_is_bounded() {
         let (stream, _idle) = UnixStream::pair().unwrap();
-        assert!(Probe::read(stream).is_err());
+        assert!(Probe::read(stream, None).is_err());
     }
 
     #[test]

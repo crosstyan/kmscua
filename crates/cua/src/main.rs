@@ -56,7 +56,7 @@ enum Cmd {
     Status,
     /// Connected displays.
     Displays,
-    /// Read the monitor arrangement from the compositor (GNOME) and push it
+    /// Read the monitor arrangement from GNOME or Sway and push it
     /// to cuad, so screenshots and input cover every monitor. The MCP
     /// server does this at start; run it by hand after rearranging monitors.
     Layout {
@@ -451,7 +451,7 @@ fn main() -> Result<()> {
             let c = client(&args);
             let rt = tokio::runtime::Runtime::new()?;
             if *dry_run {
-                let monitors = rt.block_on(layout::query_mutter())?;
+                let monitors = rt.block_on(layout::query())?;
                 return print_json(&serde_json::to_value(monitors)?);
             }
             let status = if *clear {
