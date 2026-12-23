@@ -1,5 +1,3 @@
-//! Local controller protocol. One outstanding operation at a time. Only the
-//! parent knows whether input is enabled, which seat is active or how to draw.
 use anyhow::{Context, Result, ensure};
 use opendyv_protocol::{ClientEvent, ServerEvent};
 use std::io::{Read, Write};
@@ -89,8 +87,6 @@ impl Controller {
         };
         let data = serde_json::to_vec(&value)?;
         ensure!(data.len() <= 65536, "controller message too large");
-        // No async stdin read is outstanding here. The pipe has exactly one
-        // writer per direction, with a single-byte receipt for each request.
         tokio::task::block_in_place(|| {
             let mut out = std::io::stdout().lock();
             out.write_all(&[tag])?;

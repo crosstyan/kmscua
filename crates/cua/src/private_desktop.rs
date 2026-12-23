@@ -1,8 +1,3 @@
-//! First-class [`Backend`] for an isolated `private-desktop/start` Sway session.
-//!
-//! All capture and input stay on the session directory's `control.sock` Unix
-//! socket, never touching the physical seat, host compositor, or `cuad`.
-
 use std::io::{Cursor, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
@@ -29,7 +24,6 @@ use crate::handedness::Handedness;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME_BYTES: u64 = 80 << 20;
 
-/// Client for a `private-desktop/start` session directory.
 pub struct PrivateDesktop {
     dir: PathBuf,
     inode: u64,
@@ -41,10 +35,6 @@ pub struct PrivateDesktop {
 }
 
 impl PrivateDesktop {
-    /// Open and validate a `private-desktop/start` session directory.
-    ///
-    /// Requires the directory to be owned by the current user with mode `0700`
-    /// and pins the inode of `control.sock` against replacement.
     pub fn open(dir: &Path) -> Result<Self> {
         let metadata = dir
             .symlink_metadata()
@@ -95,22 +85,18 @@ impl PrivateDesktop {
         Ok(session)
     }
 
-    /// Geometry of the private Sway headless output (`0, 0, width, height`).
     pub fn region(&self) -> Rect {
         self.region
     }
 
-    /// Path to the session directory.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Send a raw command array over `control.sock` and read a bounded response.
     pub fn request(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         self.request_with_timeout(args, limit, DEFAULT_TIMEOUT)
     }
 
-    /// Send a raw command array with an explicit read/write timeout.
     pub fn request_with_timeout(
         &self,
         args: &[&str],
@@ -146,7 +132,6 @@ impl PrivateDesktop {
         Ok(response)
     }
 
-    /// Capture a frame and decode it as RGBA8 with strict dimension limits.
     pub fn decode_frame_rgba(&self) -> Result<RgbaImage> {
         Ok(self.frame()?.1.into_rgba8())
     }
@@ -167,19 +152,16 @@ impl PrivateDesktop {
         Ok((png, frame))
     }
 
-    /// Query the raw JSON from `["focus"]`.
     pub fn focus_json(&self) -> Result<serde_json::Value> {
         let raw = self.request(&["focus"], 65536)?;
         serde_json::from_slice(&raw).context("decode private desktop focus JSON")
     }
 
-    /// Return the currently focused Sway window ID, if any.
     pub fn focused_window_id(&self) -> Result<Option<u64>> {
         let info = self.focus_json()?;
         Ok(info["id"].as_u64())
     }
 
-    /// Send an input command guarded by an expected Sway window ID.
     pub fn guarded_request(&self, window_id: u64, args: &[&str]) -> Result<()> {
         let id = window_id.to_string();
         let mut cmd = Vec::with_capacity(args.len() + 2);
@@ -559,7 +541,6 @@ mod tests {
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
 
-            // Pre-encode a synthetic PNG with a red square at (40..80, 20..60).
             let img = image::RgbImage::from_fn(width, height, |x, y| {
                 if (40..80).contains(&x) && (20..60).contains(&y) {
                     image::Rgb([240, 20, 20])
@@ -697,11 +678,9 @@ mod tests {
         assert_eq!(displays.len(), 1);
         assert_eq!(displays[0].name, "SWAY-1");
 
-        // Initial cursor is (0, 0).
         let cur: CursorInfo = desk.call(&Request::Cursor)?.data()?;
         assert_eq!((cur.x, cur.y), (0, 0));
 
-        // Direct pointer/keyboard input without requiring focused window ID.
         desk.call(&Request::PointerMove { x: 50, y: 30 })?;
         let cur: CursorInfo = desk.call(&Request::Cursor)?.data()?;
         assert_eq!((cur.x, cur.y), (50, 30));
@@ -728,7 +707,6 @@ mod tests {
             keys: vec!["ctrl".into(), "s".into()],
         })?;
 
-        // Screenshot with crop and JPEG downscale.
         let reply = desk.call(&Request::Screenshot {
             max_side: Some(160),
             format: ImageFormat::Jpeg,
@@ -764,11 +742,9 @@ mod tests {
         assert_eq!((full_info.width, full_info.height), (160, 100));
         assert_eq!(full_info.source_width, 320);
 
-        // Focused text formatting.
         let focus = desk.focused().unwrap()?;
         assert!(focus.contains("demo.app") && focus.contains("Hello") && focus.contains("42"));
 
-        // Verify direct commands (no "guard" prefix) were sent to control.sock.
         let cmds = mock.commands.lock().unwrap();
         assert!(cmds.iter().any(|c| c == &["click", "60", "40", "right", "2"]));
         assert!(cmds.iter().any(|c| c == &["type", "héllo"]));

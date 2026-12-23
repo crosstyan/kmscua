@@ -19,23 +19,19 @@ SLOTS = (80, 480, 880)
 RNG = random.SystemRandom()
 START = time.monotonic()
 
-
 def event(name, **fields):
     print(
         json.dumps(dict(event=name, seconds=round(time.monotonic() - START, 2), **fields)),
         flush=True,
     )
 
-
 def color(ctx, hex_color):
     ctx.set_source_rgb(*(c / 255 for c in bytes.fromhex(hex_color)))
-
 
 def rect(ctx, x, y, w, h, fill):
     color(ctx, fill)
     ctx.rectangle(x, y, w, h)
     ctx.fill()
-
 
 def label(ctx, x, y, text, size, fill="f6f6ee", bold=False, mono=False):
     color(ctx, fill)
@@ -43,7 +39,6 @@ def label(ctx, x, y, text, size, fill="f6f6ee", bold=False, mono=False):
     ctx.set_font_size(size)
     ctx.move_to(x, y)
     ctx.show_text(text)
-
 
 def pattern():
     """Draw an asymmetric image with distinct corners and fine horizontal detail."""
@@ -82,17 +77,14 @@ def pattern():
     surface.flush()
     return bytes(surface.get_data())
 
-
 def orientation(pixels, x_flip, y_flip):
     rows = [pixels[i : i + PACKED] for i in range(0, len(pixels), PACKED)]
     if x_flip:
         rows = [b"".join(row[i : i + 4] for i in range(PACKED - 4, -1, -4)) for row in rows]
     return b"".join(reversed(rows) if y_flip else rows)
 
-
 def decode(buffer, stride):
     return b"".join(buffer[y * stride : y * stride + PACKED] for y in range(H))
-
 
 class Lab:
     def __init__(self):
@@ -168,7 +160,6 @@ class Lab:
         GLib.timeout_add(3000, self.sweep)
 
     def sweep(self):
-        # Generate a new padded framebuffer only after the first answer.
         self.pitches = RNG.sample(range(PACKED + 32, PACKED + 321, 32), 3)
         self.stride = RNG.choice(self.pitches)
         padding = bytes(self.stride - PACKED)
@@ -258,7 +249,6 @@ class Lab:
                 rect(c, 775, y + 21, 425, 1, "354456")
         if self.message:
             label(c, 80, 688, self.message, 20, "ffb390")
-
 
 LOOP = GLib.MainLoop()
 lab = Lab()

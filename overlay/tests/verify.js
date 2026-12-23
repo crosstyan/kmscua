@@ -1,5 +1,3 @@
-// Loaded only inside the test's private, headless GNOME Shell. Exercise the
-// actual St.Button signal handlers without generating input events.
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Overlay from './overlay.js';

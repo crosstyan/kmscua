@@ -1,17 +1,3 @@
-//! The X server side: connecting, reading the root window, the cursor, the
-//! monitors, and what a window is called.
-//!
-//! Everything goes through x11rb's pure-Rust `RustConnection`, so xcua links
-//! no libxcb and builds static. Capture is a core `GetImage` of the root
-//! window in ZPixmap, converted through the root visual's masks; the server
-//! leaves the software cursor out of it, so the cursor is read through
-//! XFIXES and composited the way cuad composites the DRM cursor plane.
-//!
-//! MIT-SHM is an opt-in fast path. The segment is a memfd passed over the
-//! X socket (`ShmAttachFd`, SHM 1.2), not a SysV segment, so it still works
-//! under `bwrap --unshare-ipc`; any failure to set it up or to use it drops
-//! back to `GetImage` for the rest of the connection's life.
-
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -29,9 +15,6 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::pixels::{self, Shot};
 
-/// x11rb's stream with a deadline on every wait: a server that is stopped
-/// (SIGSTOP) or wedged accepts the socket and then never answers, and a
-/// plain connection would wait for it forever.
 pub struct DeadlineStream {
     inner: DefaultStream,
     deadline: Instant,
@@ -78,19 +61,13 @@ impl Stream for DeadlineStream {
     }
 }
 
-/// What one probe of a display found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probe {
-    /// The server answered; its `_XCUA_NONCE`, if it has one.
     Answered(Option<String>),
-    /// Nothing listens there: no socket, or the connection was refused.
     Absent,
-    /// Something accepted the connection and did not answer in time.
     Silent,
 }
 
-/// Whether `e` is a reply that did not come in time, as opposed to a
-/// server that is gone or refused us.
 fn timed_out(e: &anyhow::Error) -> bool {
     use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
     let io = |io: &std::io::Error| io.kind() == std::io::ErrorKind::TimedOut;
@@ -102,13 +79,11 @@ fn timed_out(e: &anyhow::Error) -> bool {
     })
 }
 
-/// One probe, every step within `timeout`.
 pub fn probe(display: &str, timeout: Duration) -> Probe {
     use x11rb::errors::ConnectError;
     let (conn, root) = match connect_within(display, timeout) {
         Ok(c) => c,
         Err(e) if timed_out(&e) => return Probe::Silent,
-        // A server that refuses our setup (auth) is there and answering.
         Err(e) if e.chain().any(|c| {
             matches!(c.downcast_ref::<ConnectError>(), Some(ConnectError::SetupFailed(_) | ConnectError::SetupAuthenticate(_)))
         }) =>
@@ -124,9 +99,6 @@ pub fn probe(display: &str, timeout: Duration) -> Probe {
     }
 }
 
-/// A connection whose setup and every later reply must arrive within
-/// `timeout` of now, for liveness and identity probes. Same address order
-/// and authentication as `RustConnection::connect`.
 pub fn connect_within(display: &str, timeout: Duration) -> Result<(RustConnection<DeadlineStream>, Window)> {
     use x11rb::reexports::x11rb_protocol::{parse_display::parse_display, xauth::get_auth};
     let deadline = Instant::now() + timeout;
@@ -134,9 +106,6 @@ pub fn connect_within(display: &str, timeout: Duration) -> Result<(RustConnectio
     let screen = parsed.screen as usize;
     let mut last = None;
     for addr in parsed.connect_instruction() {
-        // connect(2) on a unix socket does not block on a stopped server
-        // (the kernel's backlog accepts), so only what follows needs the
-        // deadline.
         let (inner, (family, address)) = match DefaultStream::connect(&addr) {
             Ok(s) => s,
             Err(e) => {
@@ -153,17 +122,12 @@ pub fn connect_within(display: &str, timeout: Duration) -> Result<(RustConnectio
     Err(anyhow!("no X server on {display}: {}", last.map(|e| e.to_string()).unwrap_or_else(|| "no address".into())))
 }
 
-/// The root-window property that identifies an Xvfb xcua started, set
-/// right after the start and lost when the server goes. Never written on a
-/// display xcua only attached to.
 pub const NONCE_PROPERTY: &str = "_XCUA_NONCE";
 
-/// A fresh random identity.
 pub fn new_nonce() -> String {
     let mut b = [0u8; 16];
     let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
     if n != b.len() as isize {
-        // No getrandom: time and pid are unique enough for an identity.
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         b[..8].copy_from_slice(&(t.as_nanos() as u64).to_le_bytes());
         b[8..12].copy_from_slice(&std::process::id().to_le_bytes());
@@ -192,14 +156,6 @@ pub fn write_nonce<C: Connection>(conn: &C, root: Window, nonce: &str) -> Result
     Ok(())
 }
 
-/// An in-memory identity for whatever X server a connection reaches: a
-/// private atom (`_XCUA_SESSION_<random>`) interned at connect. Atoms live
-/// as long as the server and go with a restart or a server reset, so after
-/// a reconnect the same name either maps to the same atom (same server) or
-/// to nothing (a new one). Nothing is written to any window, so this is
-/// safe on a display xcua only attached to. (The setup's resource-id base
-/// cannot serve: it is assigned per client, so it changes on every
-/// reconnect; vendor, release and root id are the same across restarts.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerToken {
     name: String,
@@ -213,7 +169,6 @@ impl ServerToken {
         Ok(Self { name, atom })
     }
 
-    /// Whether `conn` reaches the server this token was made on.
     pub fn same_server<C: Connection>(&self, conn: &C) -> bool {
         conn.intern_atom(true, self.name.as_bytes())
             .ok()
@@ -222,7 +177,6 @@ impl ServerToken {
     }
 }
 
-/// Connect to `display` (":N"), returning the connection and its root.
 pub fn connect(display: &str) -> Result<(RustConnection, Window)> {
     let (conn, screen) = RustConnection::connect(Some(display))
         .with_context(|| format!("connect to X display {display}"))?;
@@ -230,9 +184,6 @@ pub fn connect(display: &str) -> Result<(RustConnection, Window)> {
     Ok((conn, root))
 }
 
-/// The root window's size, refusing an empty one: an X server with no
-/// output (Xwayland before its first monitor, say) reports 0x0, and no
-/// screenshot or pointer coordinate makes sense on it.
 pub fn root_size(conn: &RustConnection, root: Window, display: &str) -> Result<(u32, u32)> {
     let g = conn.get_geometry(root).context("GetGeometry on the root window")?.reply()?;
     if g.width == 0 || g.height == 0 {
@@ -241,7 +192,6 @@ pub fn root_size(conn: &RustConnection, root: Window, display: &str) -> Result<(
     Ok((g.width as u32, g.height as u32))
 }
 
-/// Which of the extensions xcua cares about the server has, in a fixed order.
 pub fn extensions(conn: &RustConnection) -> Vec<(&'static str, bool)> {
     ["XTEST", "XFIXES", "MIT-SHM", "RANDR", "GLX", "RENDER", "XKEYBOARD"]
         .into_iter()
@@ -249,7 +199,6 @@ pub fn extensions(conn: &RustConnection) -> Vec<(&'static str, bool)> {
         .collect()
 }
 
-/// How the root visual lays out a pixel in a ZPixmap.
 #[derive(Clone, Copy, Debug)]
 struct PixelFormat {
     bpp: u8,
@@ -259,7 +208,6 @@ struct PixelFormat {
 }
 
 impl PixelFormat {
-    /// Whether xcua can read a root of this depth, pixel size and visual.
     fn check(display: &str, depth: u8, bpp: u8, red_mask: u32, class: xproto::VisualClass) -> Result<()> {
         if !matches!(bpp, 16 | 24 | 32) || red_mask == 0 {
             bail!(
@@ -303,7 +251,6 @@ impl PixelFormat {
         bits.div_ceil(pad) * pad / 8
     }
 
-    /// ZPixmap bytes to tightly packed opaque RGBA.
     fn convert(&self, data: &[u8], w: u32, h: u32) -> Result<RgbaImage> {
         if w == 0 || h == 0 {
             bail!("cannot convert an empty {w}x{h} image");
@@ -315,7 +262,6 @@ impl PixelFormat {
         let mut img = RgbaImage::new(w, h);
         let out: &mut [u8] = img.as_mut();
         let row_out = w as usize * 4;
-        // The common case, little-endian x8r8g8b8: B,G,R,X in memory.
         if self.bpp == 32 && !self.msb_first && self.masks == [0xff0000, 0xff00, 0xff] {
             for (src, dst) in data.chunks(stride).zip(out.chunks_exact_mut(row_out)) {
                 for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
@@ -355,14 +301,12 @@ impl PixelFormat {
     }
 }
 
-/// A memfd mapped here and attached to the server.
 struct ShmSeg {
     seg: u32,
     ptr: *mut u8,
     size: usize,
 }
 
-// The mapping is owned by this struct and only touched through `&mut Capture`.
 unsafe impl Send for ShmSeg {}
 
 impl ShmSeg {
@@ -406,14 +350,12 @@ impl ShmSeg {
     }
 }
 
-/// Root-window capture on its own connection.
 pub struct Capture {
     conn: RustConnection,
     root: Window,
     display: String,
     format: PixelFormat,
     xfixes: bool,
-    /// Whether to try SHM at all (opt-in); cleared on the first failure.
     want_shm: bool,
     shm: Option<ShmSeg>,
 }
@@ -422,7 +364,6 @@ impl Capture {
     pub fn open(display: &str, shm: bool) -> Result<Self> {
         let (conn, root) = connect(display)?;
         let format = PixelFormat::of(&conn, root, display)?;
-        // XFIXES answers nothing before the client states its version.
         let xfixes = conn.extension_information("XFIXES")?.is_some()
             && conn.xfixes_query_version(5, 0)?.reply().is_ok();
         let want_shm = shm
@@ -436,22 +377,18 @@ impl Capture {
             log::info!("MIT-SHM 1.2 not available, using GetImage");
         }
         let cap = Self { conn, root, display: display.to_string(), format, xfixes, want_shm, shm: None };
-        // Fail at open, with the reason, rather than on the first request.
         cap.size()?;
         Ok(cap)
     }
 
-    /// Whether the connection still answers a round trip.
     pub fn alive(&self) -> bool {
         self.conn.get_input_focus().is_ok_and(|c| c.reply().is_ok())
     }
 
-    /// A token for the server this connection reaches.
     pub fn server_token(&self) -> Result<ServerToken> {
         ServerToken::new(&self.conn)
     }
 
-    /// Whether this connection reaches the server `t` was made on.
     pub fn same_server(&self, t: &ServerToken) -> bool {
         t.same_server(&self.conn)
     }
@@ -460,12 +397,10 @@ impl Capture {
         self.xfixes
     }
 
-    /// Whether the last grab went through shared memory.
     pub fn shm_active(&self) -> bool {
         self.shm.is_some()
     }
 
-    /// Root window size now (RandR may have changed it since connect).
     pub fn size(&self) -> Result<(u32, u32)> {
         root_size(&self.conn, self.root, &self.display)
     }
@@ -475,8 +410,6 @@ impl Capture {
         Ok(Rect { x: 0, y: 0, width: w, height: h })
     }
 
-    /// One frame of `region` (whole screen when None), cursor composited
-    /// when asked and XFIXES is there.
     pub fn grab(&mut self, with_cursor: bool, region: Option<Rect>) -> Result<Shot> {
         let t0 = Instant::now();
         let (fw, fh) = self.size()?;
@@ -517,7 +450,6 @@ impl Capture {
         self.format.convert(&reply.data, r.width, r.height)
     }
 
-    /// The SHM path, or None to fall back. A failure turns SHM off for good.
     fn grab_shm(&mut self, r: &Rect) -> Option<RgbaImage> {
         if !self.want_shm {
             return None;
@@ -541,7 +473,6 @@ impl Capture {
             if let Some(old) = self.shm.take() {
                 old.release(&self.conn);
             }
-            // Room for the whole screen, so regions never reallocate.
             let (fw, fh) = self.size()?;
             let size = need.max(self.format.stride(fw) * fh as usize);
             self.shm = Some(ShmSeg::new(&self.conn, size)?);
@@ -565,12 +496,9 @@ impl Capture {
         self.format.convert(data, r.width, r.height)
     }
 
-    /// Cursor image and position: `x, y` the image's top-left on screen.
     fn cursor_image(&self) -> Result<(CursorInfo, Vec<u32>)> {
         let c = self.conn.xfixes_get_cursor_image()?.reply()?;
         let info = CursorInfo {
-            // XFIXES hides nothing: a cursor that is "none" is a 1x1 or
-            // fully transparent image, which composites to nothing.
             visible: c.width > 0 && c.height > 0,
             x: c.x as i32 - c.xhot as i32,
             y: c.y as i32 - c.yhot as i32,
@@ -582,8 +510,6 @@ impl Capture {
         Ok((info, c.cursor_image))
     }
 
-    /// Where the pointer is, cuad's shape: top-left plus hotspot is the
-    /// pointer. Without XFIXES the hotspot is 0 and the size unknown.
     pub fn cursor(&self) -> Result<CursorInfo> {
         if self.xfixes {
             return Ok(self.cursor_image()?.0);
@@ -600,15 +526,11 @@ impl Capture {
         })
     }
 
-    /// Whether the layout comes from RandR monitors (else one screen).
     pub fn layout_source(&self) -> Option<String> {
         let d = self.displays().ok()?;
         (d.len() > 1 || d.first().is_some_and(|m| m.name != "screen")).then(|| "randr".to_string())
     }
 
-    /// RandR 1.5 monitors, else the one screen. Each is placed in desktop
-    /// space at its root-window position with scale 1.0, which is what
-    /// `switch_display` crops to.
     pub fn displays(&self) -> Result<Vec<DisplayInfo>> {
         let (w, h) = self.size()?;
         let screen = || DisplayInfo {
@@ -621,7 +543,6 @@ impl Capture {
             height: h,
             refresh_hz: 0,
             active: true,
-            // One screen: desktop pixels are its pixels.
             desktop: Some(Rect { x: 0, y: 0, width: w, height: h }),
             scale: 1.0,
         };
@@ -650,8 +571,6 @@ impl Capture {
                 height: mon.height as u32,
                 refresh_hz: 0,
                 active: true,
-                // The root window is the desktop; RandR monitors are already
-                // placed in it, 1:1.
                 desktop: Some(Rect { x: mon.x as i32, y: mon.y as i32, width: mon.width as u32, height: mon.height as u32 }),
                 scale: 1.0,
             })
@@ -692,8 +611,6 @@ fn property32(conn: &RustConnection, w: Window, prop: u32, ty: u32) -> Option<u3
     v
 }
 
-/// Whether a window manager runs: it sets `_NET_SUPPORTING_WM_CHECK` on
-/// the root, or holds SubstructureRedirect on it.
 pub fn has_wm(conn: &RustConnection, root: Window) -> bool {
     if let Ok(atom) = intern(conn, "_NET_SUPPORTING_WM_CHECK") {
         if property32(conn, root, atom, AtomEnum::WINDOW.into()).is_some_and(|w| w != 0) {
@@ -706,7 +623,6 @@ pub fn has_wm(conn: &RustConnection, root: Window) -> bool {
         .is_some_and(|a| u32::from(a.all_event_masks) & u32::from(xproto::EventMask::SUBSTRUCTURE_REDIRECT) != 0)
 }
 
-/// The child of root that holds `w` (w itself when it is one).
 pub fn toplevel(conn: &RustConnection, root: Window, mut w: Window) -> Result<Window> {
     for _ in 0..64 {
         let t = conn.query_tree(w)?.reply()?;
@@ -718,8 +634,6 @@ pub fn toplevel(conn: &RustConnection, root: Window, mut w: Window) -> Result<Wi
     bail!("window tree deeper than 64 under {w:#x}")
 }
 
-/// The window carrying the client properties: the top-level itself, or
-/// the child with `WM_STATE` that a reparenting WM put inside its frame.
 fn client_of(conn: &RustConnection, top: Window) -> Window {
     let Ok(wm_state) = intern(conn, "WM_STATE") else { return top };
     if property(conn, top, wm_state, AtomEnum::ANY.into()).is_some() {
@@ -778,8 +692,6 @@ pub fn describe(conn: &RustConnection, root: Window, w: Window) -> String {
     out
 }
 
-/// What has keyboard focus, as plain text: `_NET_ACTIVE_WINDOW` when a WM
-/// publishes it, else the core input focus.
 pub fn focused_text(conn: &RustConnection, root: Window) -> Result<String> {
     let active = intern(conn, "_NET_ACTIVE_WINDOW")
         .ok()
@@ -828,11 +740,9 @@ mod tests {
 
     #[test]
     fn convert_handles_other_layouts() {
-        // 16 bpp RGB565, little-endian: pure red.
         let f = PixelFormat { bpp: 16, pad: 32, msb_first: false, masks: [0xf800, 0x07e0, 0x001f] };
         let img = f.convert(&[0x00, 0xf8, 0, 0], 1, 1).unwrap();
         assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        // 32 bpp big-endian x8r8g8b8: pure blue.
         let f = PixelFormat { bpp: 32, pad: 32, msb_first: true, masks: [0xff0000, 0xff00, 0xff] };
         let img = f.convert(&[0, 0, 0, 0xff], 1, 1).unwrap();
         assert_eq!(img.get_pixel(0, 0).0, [0, 0, 255, 255]);

@@ -1,6 +1,4 @@
 #!/bin/sh
-# Build and install kmscua: cuad (root daemon) + cua (client/MCP).
-# Usage: [KMSCUA_SKYDIVE=1] packaging/install.sh [user-to-add-to-group]
 set -eu
 here="$(cd "$(dirname "$0")/.." && pwd)"
 user="${1:-${SUDO_USER:-$(id -un)}}"
@@ -17,7 +15,6 @@ if [ "$skydive" = 1 ]; then
     cargo build --release --locked --manifest-path "$here/skydive/Cargo.toml"
 fi
 
-# Public entry points in /usr/local/bin; internal helpers in /usr/local/libexec/kmscua.
 libexec=/usr/local/libexec/kmscua
 sudo install -m755 "$here/target/release/cuad" /usr/local/bin/cuad
 sudo install -m755 "$here/target/release/cua" /usr/local/bin/cua
@@ -43,15 +40,5 @@ sudo systemctl enable --now cuad.service
 sleep 2
 sudo systemctl --no-pager --lines=5 status cuad.service || true
 
-cat <<EOF
-
-Installed. '$user' was added to group kmscua; a new login (or 'sg kmscua -c "cua doctor"')
-is needed before the socket is reachable from an existing shell.
-
-MCP registration, Claude Code:
-  claude mcp add kmscua -- /usr/local/bin/cua mcp
-Codex (~/.codex/config.toml):
-  [mcp_servers.kmscua]
-  command = "/usr/local/bin/cua"
-  args = ["mcp"]
-EOF
+printf 'Installed for %s. Restart an existing daemon with sudo systemctl restart cuad.\n' "$user"
+printf 'codex mcp add kmscua -- /usr/local/bin/cua mcp\n'

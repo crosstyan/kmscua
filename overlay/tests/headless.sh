@@ -1,5 +1,4 @@
 #!/bin/sh
-# Exercise the real Shell and bridge on a virtual display, never the host session.
 set -eu
 overlay=$(cd "$(dirname "$0")/.." && pwd)
 exec bwrap --unshare-all --die-with-parent \

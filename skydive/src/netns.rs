@@ -1,6 +1,3 @@
-//! Fail-closed Cage L3 network namespace TUN validation.
-//! Refuses physical interfaces, missing or secondary default routes,
-//! and routes that bypass the named TUN device.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     net::Ipv4Addr,
@@ -271,45 +268,38 @@ mod tests {
     fn sysfs_guard_rejects_physical_loopback_and_tap_interfaces() {
         let root = temp_sysfs_dir("sysfs");
 
-        // Valid kernel TUN (ARPHRD_NONE + IFF_TUN flags)
         let tun0 = root.join("tun0");
         std::fs::create_dir_all(&tun0).unwrap();
         std::fs::write(tun0.join("type"), "65534\n").unwrap();
         std::fs::write(tun0.join("tun_flags"), "0x1001\n").unwrap();
         verify_tun_sysfs(&root, "tun0").unwrap();
 
-        // Valid L3 tunnel without tun_flags (e.g. WireGuard, ARPHRD_NONE)
         let wg0 = root.join("wg0");
         std::fs::create_dir_all(&wg0).unwrap();
         std::fs::write(wg0.join("type"), "65534\n").unwrap();
         verify_tun_sysfs(&root, "wg0").unwrap();
 
-        // Physical Ethernet / Wi-Fi (ARPHRD_ETHER = 1)
         let eth0 = root.join("eth0");
         std::fs::create_dir_all(&eth0).unwrap();
         std::fs::write(eth0.join("type"), "1\n").unwrap();
         assert!(verify_tun_sysfs(&root, "eth0").is_err());
 
-        // Loopback (ARPHRD_LOOPBACK = 772)
         let lo = root.join("lo");
         std::fs::create_dir_all(&lo).unwrap();
         std::fs::write(lo.join("type"), "772\n").unwrap();
         assert!(verify_tun_sysfs(&root, "lo").is_err());
 
-        // L2 TAP device (type=1, tun_flags=0x1002)
         let tap0 = root.join("tap0");
         std::fs::create_dir_all(&tap0).unwrap();
         std::fs::write(tap0.join("type"), "1\n").unwrap();
         std::fs::write(tap0.join("tun_flags"), "0x1002\n").unwrap();
         assert!(verify_tun_sysfs(&root, "tap0").is_err());
 
-        // Hardware PCI/USB device even if type were spoofed
         let hw = root.join("hw0");
         std::fs::create_dir_all(hw.join("device")).unwrap();
         std::fs::write(hw.join("type"), "65534\n").unwrap();
         assert!(verify_tun_sysfs(&root, "hw0").is_err());
 
-        // Missing interface
         assert!(verify_tun_sysfs(&root, "missing0").is_err());
 
         let _ = std::fs::remove_dir_all(&root);

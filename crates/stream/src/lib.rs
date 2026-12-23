@@ -1,11 +1,3 @@
-//! Local scanout streaming between cuad and a trusted user-session renderer.
-//!
-//! The initial request/reply uses the standard cuad framing. Each subsequent
-//! message is a little-endian u32 length and a JSON FrameHeader. SCM_RIGHTS
-//! on the first byte carries one fresh DMA-BUF fd, even when fb_id repeats.
-//! The consumer returns a one-byte requested frame rate per converted frame.
-//! A framing or conversion error ends the stream.
-
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
@@ -34,7 +26,6 @@ pub struct FrameHeader {
     pub captured_us: u64,
     pub render_node: Option<String>,
     pub desc: DmaBufDesc,
-    /// Desktop rectangle covered by this scanout.
     pub region: Rect,
 }
 
@@ -62,14 +53,11 @@ pub fn send_frame(mut socket: &UnixStream, header: &FrameHeader, fd: &OwnedFd) -
     })
     .context("send stream frame")?;
     ensure!(sent > 0, "stream socket closed while sending");
-    // A short send already transferred the fd. Never transmit it twice.
     socket
         .write_all(&bytes[sent..])
         .context("finish stream frame")
 }
 
-/// Receive the fd with exactly one byte so we never consume another
-/// frame's ancillary data. rustix closes unconsumed fds even on errors.
 fn recv_first_byte(socket: &UnixStream, first: &mut u8) -> Result<OwnedFd> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -136,8 +124,6 @@ pub fn recv_ack(mut socket: &UnixStream) -> Result<u8> {
     Ok(rate[0])
 }
 
-/// Blocking client. The render context and its cached EGL imports stay
-/// on the thread that opened this stream.
 pub struct Stream {
     socket: UnixStream,
     fps: u8,
@@ -176,24 +162,17 @@ impl Stream {
         })
     }
 
-    /// Change the requested rate on the next acknowledgement.
     pub fn set_fps(&mut self, fps: u8) {
         self.fps = fps.clamp(1, MAX_FPS);
     }
 
-    /// Duplicate the socket so the owner can call `shutdown(Shutdown::Both)`
-    /// while a render thread blocks on the next frame. Do not read or write
-    /// through this handle, as doing so would corrupt the stream framing.
     pub fn interrupter(&self) -> std::io::Result<UnixStream> {
         self.socket.try_clone()
     }
 
-    /// Materialize an owned, opaque RGBA image before returning credit.
     pub fn next_frame(&mut self) -> Result<(FrameHeader, RgbaImage)> {
         let result = self.read_and_render();
         if result.is_err() {
-            // A failed conversion cannot return credit. Wake the producer
-            // instead of making it wait for a timeout or for Stream::drop.
             let _ = self.socket.shutdown(std::net::Shutdown::Both);
         }
         result
@@ -206,7 +185,6 @@ impl Stream {
             .as_ref()
             .is_some_and(|(rev, node, _)| *rev == header.layout_rev && *node == header.render_node);
         if !reuse {
-            // Drop the old context before binding the new one on this thread.
             self.renderer = None;
             let ctx = RenderContext::open(header.render_node.as_deref())?;
             self.renderer = Some((header.layout_rev, header.render_node.clone(), ctx));

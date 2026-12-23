@@ -1,6 +1,3 @@
-//! Tablet gestures. One frame per sample, including a single frame for a
-//! simultaneous position/pressure/tilt change. Always lift before proximity out.
-
 use super::*;
 use kmscua_proto::{sample_stroke, PenPoint};
 
@@ -23,7 +20,6 @@ impl<D: Device> Input<D> {
         duration: Option<f32>,
         modifiers: &[String],
     ) -> Result<()> {
-        // Validate the entire gesture before pressing even a modifier.
         let samples = sample_stroke(points, smooth, duration)?;
         for (i, p) in points.iter().enumerate() {
             if self.clamp(p.x, p.y) != (p.x, p.y) {
@@ -47,12 +43,8 @@ impl<D: Device> Input<D> {
             KeyCode::BTN_TOOL_PEN
         };
 
-        // A tablet can move or hide the desktop cursor. A pending mouse
-        // motion is no longer a valid cursor hotspot measurement.
         self.motion.0.lock().unwrap().last = None;
 
-        // Hover can change the seat's keyboard focus. Press modifiers only
-        // after arriving at the target, and hold them through tip-up.
         let mut lift = Ok(());
         let result = approach(
             &mut pen,
@@ -67,7 +59,6 @@ impl<D: Device> Input<D> {
                 Duration::from_millis(12),
                 |input| {
                     let result = draw(&mut pen, input.client.as_ref(), &samples);
-                    // A failed SYN may still have pressed the tip.
                     lift = release(
                         &mut pen,
                         &[
@@ -77,8 +68,6 @@ impl<D: Device> Input<D> {
                         ],
                     );
                     if result.is_ok() && lift.is_ok() {
-                        // Let the client see motion with the tip up before the
-                        // mouse or next stroke moves to a distant position.
                         let x = points.last().unwrap().x;
                         for offset in [2, 4, 6] {
                             input.pause(Duration::from_millis(12))?;
@@ -94,8 +83,6 @@ impl<D: Device> Input<D> {
             )
         });
 
-        // Leave proximity even after a partial hover, failed modifier or
-        // failed lift. Drop the device if a release could not be confirmed.
         let out = release(&mut pen, &[key(tool, 0)]);
         lift.and(out).context("release pen, tablet disconnected")?;
         self.pen = Some(pen);
@@ -122,7 +109,6 @@ fn pressure(p: PenPoint) -> InputEvent {
     )
 }
 
-// Keep all hover samples inside the tablet even at its left edge.
 fn hover_x(desktop: Rect, x: i32, offset: i32) -> InputEvent {
     let value = if x.abs_diff(desktop.x) >= 6 {
         x - offset
@@ -150,9 +136,6 @@ fn approach(
         abs(AbsoluteAxisCode::ABS_PRESSURE, 0),
     ])
     .context("pen hover")?;
-    // Give tablet clients a real in-proximity axis update before tip-down.
-    // With proximity alone, Rebelle on XWayland sometimes started a new
-    // stroke at the previous tip position, even after a long pause.
     for offset in [4, 2, 0] {
         wait(socket, Duration::from_millis(12))?;
         pen.emit(&[
@@ -179,7 +162,6 @@ fn draw(
         return wait(socket, Duration::from_millis(40));
     }
 
-    // Absolute deadlines avoid accumulating scheduler latency on dense paths.
     wait(socket, Duration::from_millis(16))?;
     let start = Instant::now();
     for &(at, p) in &samples[1..] {
@@ -199,10 +181,6 @@ fn draw(
 fn create_pen(name: &str, desktop: Rect) -> Result<VirtualDevice> {
     let w = desktop.width.max(1) as i32;
     let h = desktop.height.max(1) as i32;
-    // libinput ignores a tablet whose axes report no resolution
-    // ("missing tablet capabilities: resolution").
-    // Axis resolution is units per mm. At 10 px/mm a 4K desktop is
-    // 384 x 216 mm. 10000 px/mm reported a tablet less than 1 mm wide.
     let abs_x = UinputAbsSetup::new(
         AbsoluteAxisCode::ABS_X,
         AbsInfo::new(0, desktop.x, desktop.x + w - 1, 0, 0, 10),

@@ -1,10 +1,7 @@
-//! Timed tablet frames shared by the physical and private input backends.
 use super::{validate_stroke, PenPoint};
 use anyhow::Result;
 use std::time::Duration;
 
-// Use a monotone cubic per axis so smooth strokes pass through all anchors
-// and never swing outside their bounding box, even on sharp reversals.
 fn axis(prev: i32, a: i32, b: i32, next: i32, t: f64, smooth: bool) -> i32 {
     let (a, b) = (f64::from(a), f64::from(b));
     let d = b - a;
@@ -25,9 +22,6 @@ fn axis(prev: i32, a: i32, b: i32, next: i32, t: f64, smooth: bool) -> i32 {
     value.round() as i32
 }
 
-/// Validate the stroke and generate the same timed frames for both the
-/// private compositor and uinput. The first point is the initial tip-down.
-/// At most one extra frame per segment is needed beyond 125 Hz for 10 s.
 pub fn sample_stroke(
     points: &[PenPoint],
     smooth: bool,
@@ -36,7 +30,6 @@ pub fn sample_stroke(
     validate_stroke(points, duration)?;
     let mut frames = Vec::with_capacity(points.len());
     frames.push((Duration::ZERO, points[0]));
-    // Reserve travel time for pressure-only changes at a stationary tip.
     let length = |pair: &[PenPoint]| {
         let [a, b] = [pair[0], pair[1]];
         f64::from(a.x.abs_diff(b.x))
@@ -53,7 +46,6 @@ pub fn sample_stroke(
         let prev = points[i.saturating_sub(1)];
         let next = points.get(i + 2).copied().unwrap_or(b);
         let dist = length(pair);
-        // About 125 Hz, always including the exact endpoint of each segment.
         let steps = (seconds * dist / total * 125.0).ceil() as u32;
         for j in 1..=steps {
             let t = f64::from(j) / f64::from(steps);
@@ -90,7 +82,6 @@ mod tests {
 
     #[test]
     fn smooth_path_hits_anchors_without_overshoot_or_timing_drift() {
-        // Two segments with a 1:2 length ratio and a sharp y reversal.
         let peak = PenPoint {
             x: 60,
             y: 80,

@@ -63,8 +63,6 @@ fn missing_fd_or_unexpected_eof() -> Result<()> {
     Ok(())
 }
 
-/// A UnixStream endpoint serves as the fd so we can check for EOF when its
-/// last copy closes. Also catches leaks on truncated ancillary messages.
 fn reject_and_check_close(bytes: &[u8], count: usize) -> Result<()> {
     let (sender, receiver) = UnixStream::pair()?;
     let (mut observer, fd) = UnixStream::pair()?;

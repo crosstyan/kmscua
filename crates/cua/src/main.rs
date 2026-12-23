@@ -18,10 +18,9 @@ use kmscua_proto::{
 #[derive(Parser, Debug)]
 #[command(name = "cua", version = env!("KMSCUA_BUILD"), about)]
 struct Args {
-    /// cuad socket (or KMSCUA_SOCKET).
-    #[arg(long, conflicts_with = "private")]
+    #[arg(long, conflicts_with = "private", help = "cuad socket (or KMSCUA_SOCKET)")]
     socket: Option<PathBuf>,
-    /// Use a private-desktop/start session directory (or KMSCUA_PRIVATE).
+    #[arg(help = "Use a private-desktop/start session directory (or KMSCUA_PRIVATE)")]
     #[arg(
         long,
         global = true,
@@ -36,55 +35,48 @@ struct Args {
 #[derive(Subcommand, Debug)]
 enum Cmd {
     #[cfg(feature = "skydive")]
+    #[command(about = "WebRTC video and controls. Local loopback unless --connect")]
     Skydive(skydive::Options),
-    /// Check the daemon (or private desktop), the session, and helper tools.
+    #[command(about = "Check the daemon (or private desktop), the session, and helper tools")]
     Doctor,
-    /// Daemon or private desktop status JSON.
+    #[command(about = "Daemon or private desktop status JSON")]
     Status,
-    /// Connected displays.
+    #[command(about = "Connected displays")]
     Displays,
-    /// Read the monitor arrangement from GNOME or Sway and push it
-    /// to cuad, so screenshots and input cover every monitor. The MCP
-    /// server does this at start; run it by hand after rearranging monitors.
+    #[command(about = "Read the monitor arrangement from GNOME or Sway and push it to cuad, so screenshots and input cover every monitor. The MCP server does this at start; run it by hand after rearranging monitors")]
     Layout {
-        /// Forget the layout: back to capturing the first display only.
-        #[arg(long)]
+        #[arg(long, help = "Forget the layout: back to capturing the first display only")]
         clear: bool,
-        /// Print the layout as read from the compositor without pushing it.
-        #[arg(long)]
+        #[arg(long, help = "Print the layout as read from the compositor without pushing it")]
         dry_run: bool,
     },
-    /// Save a screenshot.
+    #[command(about = "Save a screenshot")]
     Screenshot {
         #[arg(short, long, default_value = "screenshot.png")]
         out: PathBuf,
-        /// Longest side in pixels (default: native).
-        #[arg(long)]
+        #[arg(long, help = "Longest side in pixels (default: native)")]
         max_side: Option<u32>,
         #[arg(long)]
         jpeg: bool,
         #[arg(long)]
         no_cursor: bool,
-        /// Crop: x,y,w,h in scanout pixels.
-        #[arg(long, value_parser = parse_rect)]
+        #[arg(long, value_parser = parse_rect, help = "Crop: x,y,w,h in scanout pixels")]
         region: Option<Rect>,
     },
-    /// Where the cursor is.
+    #[command(about = "Where the cursor is")]
     Cursor,
-    /// Move the pointer.
+    #[command(about = "Move the pointer")]
     Move { x: i32, y: i32 },
-    /// Click at a point.
+    #[command(about = "Click at a point")]
     Click {
         x: i32,
         y: i32,
-        /// left|right|middle press that physical button; primary|secondary
-        /// follow the desktop's left-handed setting.
-        #[arg(long, default_value = "primary", value_parser = parse_button)]
+        #[arg(long, default_value = "primary", value_parser = parse_button, help = "left|right|middle press that physical button; primary|secondary follow the desktop's left-handed setting")]
         button: CliButton,
         #[arg(long, default_value_t = 1)]
         count: u32,
     },
-    /// Drag from one point to another.
+    #[command(about = "Drag from one point to another")]
     Drag {
         from_x: i32,
         from_y: i32,
@@ -93,27 +85,25 @@ enum Cmd {
         #[arg(long, default_value = "primary", value_parser = parse_button)]
         button: CliButton,
     },
-    /// Tap the uinput stylus at desktop pixel X Y.
+    #[command(about = "Tap the uinput stylus at desktop pixel X Y")]
     PenClick {
         x: i32,
         y: i32,
         #[command(flatten)]
         pen: PenOptions,
     },
-    /// Draw through x,y[,pressure[,tilt_x[,tilt_y]]] points. Point values override flags.
+    #[command(about = "Draw through x,y[,pressure[,tilt_x[,tilt_y]]] points. Point values override flags")]
     PenStroke {
         #[arg(required = true, value_name = "POINT")]
         points: Vec<String>,
         #[command(flatten)]
         pen: PenOptions,
-        /// Curve through the points. Straight segments by default.
-        #[arg(long)]
+        #[arg(long, help = "Curve through the points. Straight segments by default")]
         smooth: bool,
-        /// Travel time in seconds (0.01 to 10). By default, pace by path length.
-        #[arg(long, value_name = "SECONDS")]
+        #[arg(long, value_name = "SECONDS", help = "Travel time in seconds (0.01 to 10). By default, pace by path length")]
         duration: Option<f32>,
     },
-    /// Scroll wheel detents at a point (dy > 0 scrolls down).
+    #[command(about = "Scroll wheel detents at a point (dy > 0 scrolls down)")]
     Scroll {
         x: i32,
         y: i32,
@@ -122,25 +112,21 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         dy: i32,
     },
-    /// Key chord, e.g. "ctrl+shift+t" or "enter".
+    #[command(about = "Key chord, e.g. \"ctrl+shift+t\" or \"enter\"")]
     Key { combo: String },
-    /// Type text using the Wayland keyboard layout when available. Paste unmapped characters.
+    #[command(about = "Type text using the Wayland keyboard layout when available. Paste unmapped characters")]
     Type { text: String },
-    /// Wake a blanked display.
+    #[command(about = "Wake a blanked display")]
     Wake,
-    /// Which app, window and element have focus, with the element's text (AT-SPI or Sway).
+    #[command(about = "Which app, window and element have focus, with the element's text (AT-SPI or Sway)")]
     Focused,
-    /// Run the MCP server on stdio.
+    #[command(about = "Run the MCP server on stdio")]
     Mcp {
-        /// Longest side of screenshots sent to the model (default 2576, the
-        /// Claude-family image limit).
-        #[arg(long)]
+        #[arg(long, help = "Screenshot size limit in pixels (default 2576)")]
         max_side: Option<u32>,
     },
 }
 
-/// A button as the CLI names it: a physical one, or a role the desktop's
-/// handedness resolves.
 #[derive(Clone, Copy, Debug)]
 enum CliButton {
     Physical(Button),
@@ -178,20 +164,15 @@ fn parse_button(s: &str) -> Result<CliButton, String> {
 
 #[derive(clap::Args, Debug)]
 struct PenOptions {
-    /// Pressure from 0 to 1.
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 0.5, help = "Pressure from 0 to 1")]
     pressure: f32,
-    /// X tilt from -64 to 63.
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true, help = "X tilt from -64 to 63")]
     tilt_x: i32,
-    /// Y tilt from -64 to 63.
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true, help = "Y tilt from -64 to 63")]
     tilt_y: i32,
-    /// Use the eraser end.
-    #[arg(long)]
+    #[arg(long, help = "Use the eraser end")]
     eraser: bool,
-    /// Keys to hold throughout the gesture, e.g. ctrl+shift.
-    #[arg(long, value_name = "CHORD")]
+    #[arg(long, value_name = "CHORD", help = "Keys to hold throughout the gesture, e.g. ctrl+shift")]
     modifiers: Vec<String>,
 }
 
@@ -472,10 +453,6 @@ fn main() -> Result<()> {
                 if args.private.is_none() {
                     #[cfg(feature = "dbus")]
                     let c = client(&args);
-                    // The daemon cannot see how the monitors are arranged; tell it
-                    // before the model's first screenshot. Best effort: with one
-                    // monitor, or on a compositor we cannot ask yet, the
-                    // single-display default still works.
                     #[cfg(feature = "dbus")]
                     match layout::push(&c).await {
                         Ok(s) => log::info!("layout pushed:\n{}", layout::describe(&s)),

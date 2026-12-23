@@ -1,6 +1,3 @@
-//! A one-shot seat0 activity alarm. Only the opt-in worker opens evdev.
-//! It never grabs a device, logs events, or sends their content to a peer.
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
@@ -66,8 +63,6 @@ enum Role {
     Primary,
 }
 
-// A lid switch or power key alone cannot establish a healthy watch. Ignore
-// unrelated sensors and gamepad axis drift. udev defaults ID_SEAT to seat0.
 fn role(properties: &str) -> Role {
     let mut role = Role::Ignore;
     for line in properties.lines() {
@@ -95,9 +90,6 @@ fn role(properties: &str) -> Role {
 
 fn discover() -> Result<(OwnedFd, Vec<RawDevice>)> {
     const DIR: &str = "/dev/input";
-    // Install before enumeration so a hotplug during setup also invalidates
-    // the watch. Any topology change, including queue overflow, forces a
-    // fresh scan on re-arm instead of silently missing the new device.
     let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     inotify::add_watch(
         &changes,
@@ -128,12 +120,9 @@ fn discover() -> Result<(OwnedFd, Vec<RawDevice>)> {
         let device = RawDevice::from_fd(file.into()).context("inspect input device")?;
         let virtual_input = fs::canonicalize(format!("/sys/dev/char/{id}"))?
             .starts_with("/sys/devices/virtual/input");
-        // A USB device with the same name must still be monitored.
         if virtual_input && device.name().is_some_and(own_device) {
             continue;
         }
-        // Seat assignment and device classification can change in place.
-        // Watch ignored devices too, in case one moves onto seat0.
         let path = format!("/run/udev/data/c{id}");
         inotify::add_watch(
             &changes,
@@ -162,7 +151,6 @@ fn discover() -> Result<(OwnedFd, Vec<RawDevice>)> {
 fn activity(event: InputEvent) -> bool {
     match event.event_type() {
         EventType::KEY | EventType::RELATIVE | EventType::ABSOLUTE => true,
-        // Never continue across a kernel ring buffer overrun.
         EventType::SYNCHRONIZATION => event.code() == SynchronizationCode::SYN_DROPPED.0,
         _ => false,
     }
@@ -199,8 +187,6 @@ fn serve(socket: &mut UnixStream, changes: &impl AsFd, devices: &mut [impl Sourc
     Ok(())
 }
 
-// Probe immediately before declaring readiness, then block for the lifetime
-// of the watch. A lost source invalidates the watch even after readiness.
 fn wait(
     socket: &UnixStream,
     changes: &impl AsFd,
@@ -249,7 +235,6 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
-    // Fake evdev readiness, hotplug and peer shutdown with socket pairs.
     impl Source for UnixStream {
         fn active(&mut self) -> Result<bool> {
             let mut byte = [0];

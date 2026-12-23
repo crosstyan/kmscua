@@ -20,8 +20,6 @@ from pathlib import Path
 from pointer import Pointer
 from tablet import Tablet
 
-# No desktop service activation. In particular, starting the guest app must
-# never activate a singleton in the user's existing session.
 BUS = """<busconfig>
 <listen>{address}</listen><type>session</type><auth>EXTERNAL</auth>
 <policy context="default">
@@ -29,10 +27,7 @@ BUS = """<busconfig>
 </policy>
 </busconfig>"""
 
-
 def stop(child):
-    # A child can launch helpers that still live after its own exit. Signal
-    # the dedicated child process group, never the caller's group.
     try:
         os.killpg(child.pid, signal.SIGTERM)
         try:
@@ -43,7 +38,6 @@ def stop(child):
     except ProcessLookupError:
         pass
     child.wait()
-
 
 def focused(node):
     if node.get("focused") and "pid" in node:
@@ -57,7 +51,6 @@ def focused(node):
     for child in node.get("nodes", []) + node.get("floating_nodes", []):
         if match := focused(child):
             return match
-
 
 def chord(value, x11=False):
     key = value.split("+")
@@ -114,10 +107,7 @@ def chord(value, x11=False):
         return "+".join([*(aliases.get(m, m) for m in args[1::2]), name])
     return [*args, "-k", name]
 
-
 def xwayland_display(env, runtime):
-    # Ask only this Sway process. It chooses an unused display number
-    # and supplies it to its children when Xwayland is enabled.
     path = runtime / "display"
     subprocess.run(
         ["swaymsg", "-s", env["SWAYSOCK"], "-q", "exec", f"printenv DISPLAY > {path}"],
@@ -131,10 +121,7 @@ def xwayland_display(env, runtime):
         time.sleep(0.02)
     raise RuntimeError("private Sway did not provide an Xwayland display")
 
-
 def serve_preview(listener, env):
-    # Separate read-only socket so watching a 10-second pen stroke doesn't
-    # queue behind its completion. No images are produced without a viewer.
     while True:
         try:
             client, _ = listener.accept()
@@ -149,9 +136,7 @@ def serve_preview(listener, env):
                 )
                 client.sendall(frame.stdout)
             except (OSError, subprocess.SubprocessError):
-                # The viewer or the private compositor went away.
                 pass
-
 
 def serve(server, preview, env, sway, bus, app, width, height, tablet):
     def run(*cmd, data=None):
@@ -180,8 +165,6 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet):
     def x11_focused():
         if "DISPLAY" not in env:
             return False
-        # Xwayland reads a fixed XKB map. wtype's short-lived Wayland
-        # keymaps can turn text into unrelated X11 key presses.
         return (focused(query("get_tree")) or {}).get("shell") == "xwayland"
 
     def request(args, client):
@@ -256,7 +239,6 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet):
                 pass
     return app.returncode
 
-
 def main():
     parser = argparse.ArgumentParser(
         usage="start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] -- PROGRAM [ARG...]"
@@ -288,8 +270,6 @@ def main():
         preview = resources.enter_context(socket.socket(socket.AF_UNIX))
         preview.bind(str(preview_path))
         resources.callback(preview_path.unlink, missing_ok=True)
-        # Short paths independent of the working directory and of the host's
-        # WAYLAND_DISPLAY, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, etc.
         runtime = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cua-", dir="/tmp")))
         env = {k: os.environ[k] for k in ("PATH", "USER", "LANG", "LC_ALL", "TZ") if k in os.environ}
         env.update(
@@ -363,14 +343,11 @@ def main():
         if args.xwayland:
             env["DISPLAY"] = xwayland_display(env, runtime)
             if shutil.which("xdotool", path=env["PATH"]):
-                # Xwayland can consume the first XTEST event while initializing
-                # the input path. Prime it with a release before opening any app.
                 subprocess.run(["xdotool", "keyup", "Shift_L"], env=env, timeout=5, check=True)
             for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
                 del env[key]
         app = launch(*sys.argv[split + 1 :])
         return serve(server, preview, env, sway, bus, app, width, height, tablet)
-
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use image::{codecs::jpeg::JpegEncoder, ImageEncoder, RgbaImage};
 use kmscua_proto::{CursorInfo, ImageFormat, Rect, ScreenshotInfo};
 
-/// A captured region as tightly packed RGBA plus where it came from.
 pub struct Shot {
     pub rgba: RgbaImage,
     pub origin: (i32, i32),
@@ -12,8 +11,6 @@ pub struct Shot {
     pub grab_ms: f32,
 }
 
-/// Downscale to `max_side`, encode, and describe the result the way cuad
-/// does: `scale` source pixels per image pixel, `origin` the region offset.
 pub fn finish(
     shot: Shot,
     max_side: Option<u32>,
@@ -48,7 +45,6 @@ pub fn finish(
     Ok((info, buf))
 }
 
-/// PNG at the fast zlib level with the Sub filter, or JPEG (default q85).
 fn encode(img: RgbaImage, format: ImageFormat, quality: Option<u8>) -> Result<Vec<u8>> {
     let (w, h) = img.dimensions();
     let mut buf = Vec::with_capacity((w * h) as usize);
@@ -101,7 +97,6 @@ pub fn resample(src: &RgbaImage, dw: u32, dh: u32) -> RgbaImage {
     RgbaImage::from_raw(dw, dh, dst.into_vec()).expect("sized buffer")
 }
 
-/// `r` clipped to a `fw` x `fh` frame; None when nothing is left.
 pub fn clamp_rect(r: Rect, fw: u32, fh: u32) -> Option<Rect> {
     let x0 = r.x.max(0) as u32;
     let y0 = r.y.max(0) as u32;
@@ -118,10 +113,6 @@ pub fn clamp_rect(r: Rect, fw: u32, fh: u32) -> Option<Rect> {
     })
 }
 
-/// Premultiplied source-over of the cursor image into the RGBA region.
-/// `c.x, c.y` is the image's top-left on screen (pointer minus hotspot),
-/// `px` premultiplied ARGB, one u32 per pixel: what XFIXES returns and what
-/// the DRM cursor plane holds.
 pub fn composite_cursor(img: &mut RgbaImage, region: &Rect, c: &CursorInfo, px: &[u32]) {
     let (w, h) = img.dimensions();
     for row in 0..c.height {

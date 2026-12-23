@@ -1,6 +1,3 @@
-//! One demand-driven primary-output stream. No socket I/O on the DRM worker.
-//! Acknowledging a frame grants one new capture, never a backlog of old ones.
-
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
@@ -22,8 +19,6 @@ pub(super) struct Export {
 
 impl Daemon {
     pub(super) fn start_stream(&mut self, mut socket: UnixStream, fps: u8) -> Result<()> {
-        // A raw descriptor grants continued access to a reusable buffer.
-        // Permission to request stills is insufficient to receive one.
         let uid = rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw();
         if Some(uid) != self.stream_uid {
             return reply_err(
@@ -69,8 +64,6 @@ fn serve(
             .context("scanout export timed out")
             .and_then(|result| result);
         if seq == 1 {
-            // Only upgrade after the first successful export. In particular
-            // a CPU-only capture device should return a regular error header.
             if let Err(e) = &export {
                 return reply_err(&mut socket, format!("cannot export primary scanout: {e:#}"));
             }
@@ -99,8 +92,6 @@ fn serve(
         };
         send_frame(&socket, &header, &frame.fd)?;
         drop(frame);
-        // The initial request limits the first interval. Subsequent ACKs
-        // may lower the rate immediately or raise it for the next frame.
         let requested = recv_ack(&socket)?;
         let period = Duration::from_secs_f64(1.0 / f64::from(fps.min(requested)));
         std::thread::sleep(period.saturating_sub(at.elapsed()));

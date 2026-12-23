@@ -1,11 +1,3 @@
-//! cuad: the privileged half of kmscua.
-//!
-//! Runs as root (or with CAP_SYS_ADMIN for the DRM side and rw /dev/uinput).
-//! Owns one libdrmtap context per active CRTC and three uinput devices for its
-//! whole lifetime, and answers requests on a unix socket. It never talks to
-//! a compositor: the one thing only the compositor knows, how the monitors
-//! are arranged, the client reads there and pushes here (`cua layout`).
-
 mod capture;
 mod input;
 mod keymap;
@@ -19,44 +11,27 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(name = "cuad", version = env!("KMSCUA_BUILD"), about)]
 struct Args {
-    /// Unix socket to listen on.
-    #[arg(long, default_value = kmscua_proto::DEFAULT_SOCKET)]
+    #[arg(long, default_value = kmscua_proto::DEFAULT_SOCKET, help = "Unix socket to listen on")]
     socket: PathBuf,
-    /// Group that may connect (socket is chgrp'd to it, mode 0660).
-    #[arg(long, default_value = "kmscua")]
+    #[arg(long, default_value = "kmscua", help = "Group that may connect (socket is chgrp'd to it, mode 0660)")]
     group: String,
-    /// Do not chgrp the socket (keep it root-only, for testing with sudo).
-    #[arg(long)]
+    #[arg(long, help = "Do not chgrp the socket (keep it root-only, for testing with sudo)")]
     no_group: bool,
-    /// Also chown the socket to this user, so they can connect before their
-    /// next login picks up the group (env KMSCUA_OWNER).
-    #[arg(long, env = "KMSCUA_OWNER")]
+    #[arg(long, env = "KMSCUA_OWNER", help = "Also chown the socket to this user, so they can connect before their next login picks up the group (env KMSCUA_OWNER)")]
     owner: Option<String>,
-    /// Allow this trusted local user to receive raw primary scanout DMA-BUFs.
-    /// Disabled by default. The user must also have access to the socket.
-    #[arg(long, env = "KMSCUA_STREAM_USER")]
+    #[arg(long, env = "KMSCUA_STREAM_USER", help = "Allow this trusted local user to receive raw primary scanout DMA-BUFs. Disabled by default. The user must also have access to the socket")]
     stream_user: Option<String>,
-    /// DRM device (default: auto-detect the card with an active CRTC).
-    #[arg(long)]
+    #[arg(long, help = "DRM device (default: auto-detect the card with an active CRTC)")]
     device: Option<String>,
-    /// Capture only this CRTC (default: every active one, arranged by the
-    /// layout `cua layout` pushes; until then only the first is captured).
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, help = "Capture only this CRTC (default: every active one, arranged by the layout `cua layout` pushes; until then only the first is captured)")]
     crtc: u32,
-    /// libdrmtap privilege helper, for running without CAP_SYS_ADMIN.
-    #[arg(long)]
+    #[arg(long, help = "libdrmtap privilege helper, for running without CAP_SYS_ADMIN")]
     helper: Option<String>,
-    /// Name the uinput devices `kmscua@<seat> …` so a udev rule can give them
-    /// to a compositor on another seat (the virtual desktop). Default: the
-    /// plain names, which land on seat0 like a physical keyboard.
-    #[arg(long, env = "KMSCUA_SEAT")]
+    #[arg(long, env = "KMSCUA_SEAT", help = "Name the uinput devices `kmscua@<seat> …` so a udev rule can give them to a compositor on another seat (the virtual desktop). Default: the plain names, which land on seat0 like a physical keyboard")]
     seat: Option<String>,
-    /// Where the last pushed monitor layout is kept, so it survives a
-    /// daemon restart. It is re-checked against the connected displays.
-    #[arg(long, default_value = "/var/lib/kmscua/layout.json", env = "KMSCUA_LAYOUT_FILE")]
+    #[arg(long, default_value = "/var/lib/kmscua/layout.json", env = "KMSCUA_LAYOUT_FILE", help = "Where the last pushed monitor layout is kept, so it survives a daemon restart. It is re-checked against the connected displays")]
     layout_file: PathBuf,
-    /// Probe capture and input, print status JSON, exit.
-    #[arg(long)]
+    #[arg(long, help = "Probe capture and input, print status JSON, exit")]
     check: bool,
 }
 

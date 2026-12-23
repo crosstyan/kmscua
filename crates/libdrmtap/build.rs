@@ -1,5 +1,3 @@
-//! Copy the submodule's safe wrapper (bindings/rust/libdrmtap/src/lib.rs)
-//! into OUT_DIR minus inner attributes, so src/lib.rs can include! it.
 use std::path::PathBuf;
 fn main() {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -1,17 +1,3 @@
-//! Called from the binaries' `build.rs`: stamps the build so a running
-//! `cuad` and the `cua` talking to it can be told apart from the ones in
-//! `target/`. Sets, for `env!()` in the crate being built:
-//!
-//! - `KMSCUA_BUILD_ID`: `<12-hex git hash>[-dirty]`, or `unknown` outside a
-//!   checkout. Two binaries from the same tree share it, so it is what
-//!   `cua doctor` compares.
-//! - `KMSCUA_BUILD`: the long form for `--version`:
-//!   `0.1.0 (47a3e08415c1-dirty, 2026-10-05T21:02Z, release, x86_64-unknown-linux-gnu)`.
-//!
-//! The dirty flag covers tracked files only. `SOURCE_DATE_EPOCH` is honored
-//! for reproducible builds. No dependencies, so it adds nothing to the
-//! build-dependency graph but itself.
-
 use std::path::Path;
 use std::process::Command;
 
@@ -21,9 +7,6 @@ pub fn emit() {
     let profile = std::env::var("PROFILE").unwrap_or_default();
     let target = std::env::var("TARGET").unwrap_or_default();
 
-    // Re-run when the sources, the manifest or the git state change. Naming
-    // any path here turns off cargo's "any file in the package" default, so
-    // the package's own files are listed explicitly.
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src");
@@ -35,7 +18,6 @@ pub fn emit() {
                 for f in ["HEAD", "index", "packed-refs"] {
                     rerun_if_exists(Path::new(&git_dir).join(f));
                 }
-                // The branch's own ref file, so a commit on it re-stamps.
                 if let Some(r) = git(&manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
                     rerun_if_exists(Path::new(&git_dir).join(r));
                 }
@@ -81,7 +63,6 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `YYYY-MM-DDTHH:MMZ` from unix seconds (Howard Hinnant's civil-from-days).
 fn iso_minute_utc(epoch: i64) -> String {
     let days = epoch.div_euclid(86_400);
     let secs = epoch.rem_euclid(86_400);

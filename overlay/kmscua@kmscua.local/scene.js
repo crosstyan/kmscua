@@ -1,5 +1,3 @@
-// Validate inside the Shell process too. Any local session-bus peer can
-// attempt to call the endpoint without going through the stdin bridge.
 import Cairo from 'cairo';
 import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
@@ -11,7 +9,6 @@ function check(ok) {
 
 function plain(text, limit) {
     check(typeof text === 'string' && text.length <= limit && text.isWellFormed());
-    // No Pango markup, control characters or bidi override characters.
     return text.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, ' ').trim();
 }
 
@@ -29,8 +26,6 @@ export function monitorFor(m, lookup, primary) {
     check(m.controls_only === undefined || typeof m.controls_only === 'boolean');
     const monitor = m.connector === 'primary' ? primary :
         lookup(m.connector) ?? lookup(m.connector.replace(/^HDMI-[AB]-/, 'HDMI-'));
-    // Allow video encoder rounding. A rotated or cropped frame cannot
-    // safely be mapped by a pair of scale factors.
     check(monitor && monitor.width >= 320 && monitor.height >= 360);
     check(Math.abs((monitor.width * m.height) / (monitor.height * m.width) - 1) < 0.02);
     return monitor;
@@ -72,7 +67,6 @@ export class Scene {
         case 'label':
             m.text = plain(m.text, 2048);
             if (x === undefined && y === undefined) {
-                // Replace the running subtitle even when its ID changes.
                 for (const [k, shape] of this.shapes) {
                     if (shape.type === 'label' && shape.x === undefined)
                         this.shapes.delete(k);

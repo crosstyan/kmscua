@@ -1,5 +1,3 @@
-//! Translate Skydive geometry into the overlay's flat, video-coordinate objects.
-//! The receiver validates the geometry against the current video dimensions.
 use opendyv_protocol::{CommandBody, CommandKind, CommandPoint, InkGesture, InkTool};
 use serde_json::{Value, json};
 
@@ -56,8 +54,6 @@ pub(super) fn shape(cmd: &CommandBody) -> Option<Value> {
     let at = cmd.at.or(cmd.origin).or(xy);
     let shape = match &cmd.kind {
         ClearAnnotations => return with_id(json!({"type":"clear"}), id),
-        // The hosted service also sends the short DSL spelling as JSON.
-        // It clears annotations only, never application or terminal input.
         Other(name) if matches!(name.as_str(), "computer.clear" | "clear") => {
             return with_id(json!({"type":"clear"}), id);
         }

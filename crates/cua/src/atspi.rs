@@ -1,14 +1,3 @@
-//! One read-only AT-SPI2 question: what has focus right now?
-//!
-//! Vision models already read the screen; the tree is not their action space.
-//! What pixels cannot give reliably is the exact text of the focused field,
-//! the caret position, the active window's title and which application owns
-//! it. `get_focused` answers just that, in text, and nothing else.
-//!
-//! Coordinates AT-SPI reports on Wayland are relative to the window and in
-//! logical pixels; without the compositor they cannot be mapped to the
-//! screenshot, so they are not reported.
-
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
@@ -21,9 +10,7 @@ use futures_util::future::join_all;
 use zbus::proxy::CacheProperties;
 use zbus::Connection;
 
-/// Longest text excerpt returned for the focused element.
 const TEXT_LIMIT: usize = 2000;
-/// Upper bound on nodes visited while looking for the focused element.
 const WALK_LIMIT: usize = 4000;
 
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -75,7 +62,6 @@ impl Ui {
         })
     }
 
-    /// Every application on the bus with at least one window, with its windows.
     async fn apps(&self) -> Result<Vec<(Node, Vec<Node>)>> {
         let root = self.acc(REGISTRY, ROOT).await?;
         let refs = root.get_children().await.context("list applications")?;
@@ -91,9 +77,6 @@ impl Ui {
         Ok(out)
     }
 
-    /// Depth-first search under `win` for the node with the FOCUSED state,
-    /// pruning subtrees that are not showing. Uses the application's cache
-    /// (one round trip) when it has one, live calls otherwise.
     async fn find_focused(&self, win: &Node) -> Result<Option<Node>> {
         let mut cache: HashMap<String, Node> = HashMap::new();
         if let Ok(c) = CacheProxy::builder(&self.conn)
@@ -154,8 +137,6 @@ impl Ui {
         Ok(None)
     }
 
-    /// Local identity for comparing keyboard targets before and after planning.
-    /// Never include window titles, field names or values in the token.
     pub async fn focus_token(&self) -> Result<Option<(String, String, String)>> {
         for (_, windows) in self.apps().await? {
             for win in windows.into_iter().filter(|w| w.states.contains(State::Active)) {
@@ -168,7 +149,6 @@ impl Ui {
         Ok(None)
     }
 
-    /// The active window and its focused element, rendered as text.
     pub async fn get_focused(&self) -> Result<String> {
         let apps = self.apps().await?;
         let mut active: Option<(&Node, &Node)> = None;

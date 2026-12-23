@@ -1,77 +1,3 @@
-//! The X server's lifecycle: find xcua's Xvfb or start one, and leave a
-//! note where the agent's other processes can read it.
-//!
-//! State lives in one directory (`--state-dir`, else `$XCUA_STATE_DIR`,
-//! else `$XDG_STATE_HOME/xcua`, else `~/.local/state/xcua`):
-//!
-//! - `env`: `export DISPLAY=:N`, for `. ~/.local/state/xcua/env`.
-//! - `xvfb.pid`: the Xvfb's pid and its start time (field 22 of
-//!   `/proc/<pid>/stat`), only when xcua started it.
-//! - `nonce`: a random identity xcua sets as the `_XCUA_NONCE` property on
-//!   the root window of the Xvfb it starts. A display whose root carries it
-//!   is xcua's Xvfb, with or without `/proc` (bwrap `--tmpfs /proc`).
-//! - `owner`: `up`, or `mcp <pid>` for an Xvfb an `xcua mcp` started.
-//! - `users/<pid>`: one file per `xcua mcp` using xcua's Xvfb, holding that
-//!   process's start time.
-//! - `lock`: `flock`ed from every liveness check through the writes that
-//!   follow, so concurrent `xcua up`s start one Xvfb between them. Taken
-//!   with a 10 s deadline. Where the filesystem has no `flock`, `lock.excl`
-//!   (created O_EXCL, holding pid and start time) stands in, and is broken
-//!   when its holder is dead.
-//!
-//! Signals: with `/proc`, only when the pid is in 2..=i32::MAX, its `comm`
-//! reads `Xvfb` and its start time matches the pidfile. Without `/proc`,
-//! only when the pid is alive (`kill(pid, 0)`) and the display answers
-//! with xcua's nonce; SIGTERM is then not escalated to SIGKILL, and success
-//! means the display stopped answering. The residual risk without `/proc`:
-//! the nonce proves xcua's Xvfb is alive, not that the pidfile's pid is
-//! that Xvfb. They differ only if the state dir is shared between pid
-//! namespaces that share the X socket (two sandboxes over one home and one
-//! network namespace), where the pid may name another process.
-//!
-//! Every probe of a display has a 2 s deadline, so a stopped (SIGSTOP) or
-//! wedged Xvfb cannot hang `up`, `down` or an exiting `mcp`. Deciding that
-//! xcua's Xvfb is unresponsive takes repeated probes over 10 s, since a busy
-//! sandbox (a software-rendered browser, 4K grabs) can miss one. If it
-//! never answers, `up` (and an `mcp`'s re-up) kills it and starts a new one
-//! only when `/proc` shows it stopped (state T); a running but silent Xvfb
-//! is left alone and `up` fails with a message, so a slow moment never
-//! costs the agent its session.
-//!
-//! Which display a command uses: `--display :N` when given (`--display
-//! env` spells out the shell's `$DISPLAY`), else xcua's live Xvfb, else a
-//! display recorded by `xcua up --display`, else a new Xvfb. `$DISPLAY` is
-//! never used implicitly. `--display` on any command but `up` uses that
-//! display for the one run and leaves the state dir alone; `up --display`
-//! records the attach, and refuses while xcua's own Xvfb is running.
-//!
-//! Size: `xcua up --size WxH` refuses when xcua's display already runs at
-//! another size, unless `--restart` (which closes the apps on it). Commands
-//! that start a display on their own (`mcp`, the verbs) start it at
-//! `--size` (default 1920x1080) and otherwise use whatever runs. `doctor`
-//! never starts one.
-//!
-//! Window manager: none by default (xcua gives the clicked window the
-//! keyboard itself). `up --wm auto` starts the first installed of
-//! [`WM_CANDIDATES`] on xcua's display, `--wm <cmd>` that command, `--wm
-//! none` stops it. It is tracked like the Xvfb: `wm.pid` (pid and start
-//! time), `wm.cmd`, its output in `wm.log`; `down` stops it, `status` and
-//! `doctor` report it, and one that died is reported, never restarted
-//! behind the agent's back. With a WM running, focus is the WM's (twm,
-//! for one, gives it to the window under the pointer). twm is started with
-//! a generated `twmrc` in the state dir: its defaults place a new window
-//! interactively with the server grabbed, which stalls every screenshot
-//! until someone clicks. Without `/proc` a WM is never signalled (its pid
-//! cannot be told from a recycled one); it is forgotten, and ends with its
-//! X server.
-//!
-//! The ownership rule: an Xvfb started (or adopted) by `xcua up` stays
-//! until `xcua down`. One that an `xcua mcp` started is shared by every
-//! `xcua mcp` that finds it, and stopped when the last live user leaves.
-//! A user that died without leaving (SIGKILL) is pruned by the next one; an
-//! `mcp` that finds the starter dead adopts the Xvfb. A display xcua
-//! attached to and did not start is never stopped.
-
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -83,49 +9,32 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::x11::Probe;
 
-/// How long an Xvfb gets to report its display and answer.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a display gets to answer a probe.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a command waits for another xcua to let go of the state dir.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long xcua's own Xvfb may stay silent before `up` acts on it.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// Screen size when nothing says otherwise.
 pub const DEFAULT_SIZE: (u32, u32) = (1920, 1080);
-/// What `--wm auto` looks for, in this order.
 pub const WM_CANDIDATES: &[&str] = &["jwm", "openbox", "fluxbox", "icewm", "twm"];
 
-/// What `xcua up` asks for beyond "a display that answers".
 #[derive(Clone, Debug, Default)]
 pub struct UpOpts {
-    /// `--size` given explicitly: a running display of another size is
-    /// refused unless `restart`.
     pub size: Option<(u32, u32)>,
-    /// Stop xcua's running Xvfb (and WM) and start a new one.
     pub restart: bool,
-    /// `--wm`: "auto", "none" or a command. None leaves the WM as it is.
     pub wm: Option<String>,
 }
 
-/// What the state dir's Xvfb is doing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Liveness {
-    /// Answers, with xcua's nonce.
     Live(String, Proc),
-    /// Accepts connections but never answered within the patience.
     Silent(String, Proc),
-    /// Not there (or another server sits on its number).
     Gone,
 }
 
-/// Where xcua keeps its notes.
 #[derive(Clone, Debug)]
 pub struct State {
     pub dir: PathBuf,
 }
 
-/// Who asked for the Xvfb, recorded in `owner`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
     Up,
@@ -149,13 +58,9 @@ impl Owner {
     }
 }
 
-/// What `up` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Up {
-    /// A display xcua did not start: named by `--display`, or recorded by
-    /// an earlier `up --display`.
     Attached { display: String },
-    /// xcua's own Xvfb from earlier is still alive.
     Reused { display: String, pid: u32 },
     Started { display: String, pid: u32 },
 }
@@ -167,14 +72,11 @@ impl Up {
         }
     }
 
-    /// Whether the display is xcua's own Xvfb (so an `mcp` is its user).
     pub fn owned(&self) -> bool {
         !matches!(self, Up::Attached { .. })
     }
 }
 
-/// A process as the pidfile names it: pid plus start time, so a recycled
-/// pid is never mistaken for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proc {
     pub pid: u32,
@@ -182,7 +84,6 @@ pub struct Proc {
 }
 
 impl Proc {
-    /// `pid` as it is now, if it is a pid that may be signalled at all.
     pub fn now(pid: u32) -> Option<Self> {
         valid_pid(pid as u64)?;
         Some(Self { pid, start: start_time(pid) })
@@ -202,7 +103,6 @@ impl Proc {
         }
     }
 
-    /// Alive, an Xvfb, and the same process the pidfile recorded.
     pub fn is_xvfb(&self) -> bool {
         valid_pid(self.pid as u64).is_some()
             && alive(self.pid)
@@ -210,29 +110,21 @@ impl Proc {
             && self.start.is_none_or(|t| start_time(self.pid) == Some(t))
     }
 
-    /// Alive and the same process (any program): for `users/` entries.
     pub fn is_same(&self) -> bool {
         valid_pid(self.pid as u64).is_some() && alive(self.pid) && self.start.is_none_or(|t| start_time(self.pid) == Some(t))
     }
 }
 
-/// A pid that may be passed to kill(2): not 0 (our process group), not 1
-/// (init), not one that turns negative (-1 is every process we may signal).
 fn valid_pid(pid: u64) -> Option<i32> {
     (2..=i32::MAX as u64).contains(&pid).then_some(pid as i32)
 }
 
-/// Field 22 of `/proc/<pid>/stat`: start time in clock ticks since boot.
 fn start_time(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // comm (field 2) may hold spaces and parens; fields resume after the last ')'.
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
-/// Alive, zombies excluded. A dead child of ours (an Xvfb this `mcp`
-/// started through a re-up) is reaped here, so it does not linger as a
-/// zombie that `kill(pid, 0)` still finds.
 fn alive(pid: u32) -> bool {
     let Some(p) = valid_pid(pid as u64) else { return false };
     unsafe { libc::waitpid(p, std::ptr::null_mut(), libc::WNOHANG) };
@@ -240,7 +132,6 @@ fn alive(pid: u32) -> bool {
     exists && !zombie(pid)
 }
 
-/// State `Z` in `/proc/<pid>/stat` (false without /proc).
 fn zombie(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -248,13 +139,10 @@ fn zombie(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether this process can see `/proc` (bwrap `--tmpfs /proc` hides it).
 pub fn have_proc() -> bool {
     Path::new("/proc/self/stat").exists()
 }
 
-/// The state dir's lock, released on drop: a `flock`ed file, or an O_EXCL
-/// file removed on drop where the filesystem has no `flock`.
 pub enum StateLock {
     Flock(#[allow(dead_code)] fs::File),
     Excl(PathBuf),
@@ -305,8 +193,6 @@ impl State {
         self.dir.join("wm.log")
     }
 
-    /// The window manager xcua started: its command, process, and whether
-    /// it is still running.
     pub fn wm(&self) -> Option<(String, Proc, bool)> {
         let cmd = fs::read_to_string(self.wm_cmd_path()).ok()?.trim().to_string();
         let p = Proc::parse(&fs::read_to_string(self.wm_pid_path()).ok()?)?;
@@ -314,7 +200,6 @@ impl State {
         Some((cmd, p, alive))
     }
 
-    /// The identity of xcua's Xvfb, as set on its root window.
     pub fn nonce(&self) -> Option<String> {
         fs::read_to_string(self.nonce_path()).ok().map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
     }
@@ -325,7 +210,6 @@ impl State {
         self.dir.join("xvfb.log")
     }
 
-    /// Take the state dir's lock, waiting at most 10 s for another xcua.
     pub fn lock(&self) -> Result<StateLock> {
         self.lock_within(LOCK_TIMEOUT)
     }
@@ -334,8 +218,6 @@ impl State {
         fs::create_dir_all(&self.dir).with_context(|| format!("create {}", self.dir.display()))?;
         let deadline = Instant::now() + timeout;
         let path = self.dir.join("lock");
-        // std opens with O_CLOEXEC: an Xvfb started under the lock does not
-        // inherit it and hold it forever.
         let f = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -368,8 +250,6 @@ impl State {
         }
     }
 
-    /// The fallback lock: `lock.excl` created O_EXCL with our pid and start
-    /// time, waited on until `deadline`, broken when its holder is dead.
     pub fn lock_excl(&self, deadline: Instant) -> Result<StateLock> {
         use std::io::Write;
         let path = self.dir.join("lock.excl");
@@ -402,12 +282,10 @@ impl State {
         }
     }
 
-    /// The display in `env` (`export DISPLAY=:N` or `DISPLAY=:N`).
     pub fn display(&self) -> Option<String> {
         parse_env(&fs::read_to_string(self.env_path()).ok()?)
     }
 
-    /// The pidfile's Xvfb, if the pidfile names a pid that may be signalled.
     pub fn pid(&self) -> Option<Proc> {
         Proc::parse(&fs::read_to_string(self.pid_path()).ok()?)
     }
@@ -452,8 +330,6 @@ impl State {
         let _ = fs::remove_dir_all(self.users_dir());
     }
 
-    /// xcua's own Xvfb, if its display answers with xcua's nonce, probing
-    /// for up to 10 s before calling it silent.
     pub fn live(&self) -> Option<(String, Proc)> {
         match self.check(PATIENCE) {
             Liveness::Live(d, p) => Some((d, p)),
@@ -461,9 +337,6 @@ impl State {
         }
     }
 
-    /// Probe xcua's Xvfb until it answers, is gone, or `patience` runs out.
-    /// Without a recorded nonce (state from an older xcua), the pid and
-    /// start time stand in for it.
     pub fn check(&self, patience: Duration) -> Liveness {
         let (Some(display), Some(pid)) = (self.display(), self.pid()) else { return Liveness::Gone };
         let nonce = self.nonce();
@@ -477,13 +350,10 @@ impl State {
         }
     }
 
-    /// The display a command would use without starting one: xcua's live
-    /// Xvfb, or one recorded by `up --display`.
     pub fn current(&self) -> Option<String> {
         self.live().map(|(d, _)| d).or_else(|| self.attached())
     }
 
-    /// A display recorded by `up --display` (no pidfile) that answers.
     fn attached(&self) -> Option<String> {
         if self.pid_path().exists() {
             return None;
@@ -502,7 +372,6 @@ impl State {
         remove(&self.users_dir().join(pid.to_string()));
     }
 
-    /// The `xcua mcp`s still using xcua's Xvfb; entries of dead ones are removed.
     pub fn live_users(&self) -> Vec<u32> {
         let Ok(entries) = fs::read_dir(self.users_dir()) else { return Vec::new() };
         let mut live = Vec::new();
@@ -537,7 +406,6 @@ fn parse_env(text: &str) -> Option<String> {
         .filter(|d| !d.is_empty())
 }
 
-/// Write beside `path` under a name no other process uses, then rename.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -553,13 +421,10 @@ fn remove(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-/// Whether an X server answers on `display`: a full connection setup
-/// within 2 s, so a stopped server counts as not answering.
 pub fn answers(display: &str) -> bool {
     !display.is_empty() && crate::x11::connect_within(display, ANSWER_TIMEOUT).is_ok()
 }
 
-/// Probe `display` until it answers or is gone, for at most `patience`.
 fn probe_patiently(display: &str, patience: Duration) -> Probe {
     let end = Instant::now() + patience;
     loop {
@@ -572,7 +437,6 @@ fn probe_patiently(display: &str, patience: Duration) -> Probe {
     }
 }
 
-/// Whether `/proc` shows `pid` stopped (state T or t).
 fn stopped(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -580,16 +444,11 @@ fn stopped(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// The `_XCUA_NONCE` on `display`'s root, within 2 s.
 pub fn nonce_of(display: &str) -> Option<String> {
     let (conn, root) = crate::x11::connect_within(display, ANSWER_TIMEOUT).ok()?;
     crate::x11::read_nonce(&conn, root)
 }
 
-/// Start an Xvfb of `size` and wait until it answers, at most
-/// [`START_TIMEOUT`] in all. It picks its own display number, writes
-/// stderr to `log` (or nowhere) and runs in its own session. The caller
-/// owns the `Child`; dropping it does not stop Xvfb.
 pub fn spawn(size: (u32, u32), log: Option<&Path>) -> Result<(Child, String)> {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut fds = [0; 2];
@@ -610,16 +469,13 @@ pub fn spawn(size: (u32, u32), log: Option<&Path>) -> Result<(Child, String)> {
     let mut cmd = Command::new("Xvfb");
     cmd.args(["-displayfd", "3", "-screen", "0"])
         .arg(format!("{}x{}x24", size.0, size.1))
-        // -s 0: no screen saver, which would blank the root after 10 minutes.
         .args(["-nolisten", "tcp", "-noreset", "+extension", "GLX", "+render", "-s", "0"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
     unsafe {
         cmd.pre_exec(move || {
-            // Own session: no SIGHUP from our terminal, no group signals.
             libc::setsid();
-            // dup2 onto itself keeps O_CLOEXEC, so clear it by hand then.
             let r = if wr_raw == 3 { libc::fcntl(3, libc::F_SETFD, 0) } else { libc::dup2(wr_raw, 3) };
             if r < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -659,8 +515,6 @@ pub fn spawn(size: (u32, u32), log: Option<&Path>) -> Result<(Child, String)> {
     Ok((child, display))
 }
 
-/// One line from `fd`, waiting at most until `deadline`. None on EOF or
-/// timeout without a full line.
 fn read_line_until(fd: &OwnedFd, deadline: Instant) -> std::io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
@@ -698,8 +552,6 @@ fn read_line_until(fd: &OwnedFd, deadline: Instant) -> std::io::Result<Option<St
     }
 }
 
-/// The `--display` value as a display name: `env` means the shell's
-/// `$DISPLAY`, the one spelled-out way to reach it.
 pub fn explicit(display: Option<&str>) -> Result<Option<String>> {
     match display {
         None => Ok(None),
@@ -708,8 +560,6 @@ pub fn explicit(display: Option<&str>) -> Result<Option<String>> {
             .filter(|d| !d.is_empty())
             .map(Some)
             .ok_or_else(|| anyhow!("--display env, but $DISPLAY is not set")),
-        // x11rb 0.13 maps a socket-path display ("launchd mode") to
-        // /tmp/.X11-unix/X0, which would be the user's own display.
         Some(d) if d.starts_with('/') || d.starts_with("unix:") => {
             bail!("--display {d}: socket paths are not supported; use :N")
         }
@@ -717,21 +567,13 @@ pub fn explicit(display: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// `xcua up`, or the auto-up of `mcp`/`screenshot`/`doctor` (with
-/// `display` None): make sure a display answers, under the state lock (see
-/// the module doc for the order and the ownership rule). An `mcp` caller
-/// (`Owner::Mcp`) is registered as a user of xcua's Xvfb.
 pub fn up(state: &State, display: Option<&str>, size: (u32, u32), owner: Owner) -> Result<Up> {
     up_with(state, display, owner, size, &UpOpts::default()).map(|(up, _)| up)
 }
 
-/// `up` with the size check, `--restart` and `--wm` (see the module doc).
-/// `start_size` is used when a display has to be started and `opts.size`
-/// does not say. Answers what happened and notes for the user (the WM).
 pub fn up_with(state: &State, display: Option<&str>, owner: Owner, start_size: (u32, u32), opts: &UpOpts) -> Result<(Up, Vec<String>)> {
     let _lock = state.lock()?;
     let size = opts.size.unwrap_or(start_size);
-    // A restart brings back the WM that ran, unless --wm says otherwise.
     let mut wm_want = opts.wm.clone();
     if let Some(d) = display {
         if opts.restart {
@@ -781,8 +623,6 @@ pub fn up_with(state: &State, display: Option<&str>, owner: Owner, start_size: (
             state.clear();
         }
         Liveness::Silent(d, p) => {
-            // Never on one missed probe, never on a running process: only a
-            // stopped Xvfb that /proc confirms is xcua's is replaced.
             if have_proc() && p.is_xvfb() && stopped(p.pid) {
                 log::warn!("xcua's Xvfb on {d} (pid {}) is stopped and has not answered for {} s; killing it", p.pid, PATIENCE.as_secs());
                 stop(&p, None, None);
@@ -802,8 +642,6 @@ pub fn up_with(state: &State, display: Option<&str>, owner: Owner, start_size: (
         }
         return Ok((Up::Attached { display: d }, Vec::new()));
     }
-    // Whatever the state dir said is stale now. A WM that outlived its
-    // display goes with it.
     stop_wm(state);
     state.clear();
     let (mut child, display) = spawn(size, Some(&state.log_path()))?;
@@ -816,7 +654,6 @@ pub fn up_with(state: &State, display: Option<&str>, owner: Owner, start_size: (
         let _ = child.wait();
         return Err(e.context(format!("mark the new Xvfb on {display}")));
     }
-    // Not waited for: it outlives us, and init reaps it.
     drop(child);
     state.write(&display, Some((proc, &nonce)), Some(owner))?;
     if let Owner::Mcp(me) = owner {
@@ -826,14 +663,12 @@ pub fn up_with(state: &State, display: Option<&str>, owner: Owner, start_size: (
     Ok((Up::Started { display, pid: proc.pid }, notes))
 }
 
-/// A WM error after the display came up: say that the display is fine.
 fn display_is_up(e: anyhow::Error, display: &str) -> anyhow::Error {
     e.context(format!(
         "the display {display} itself is up and usable (export DISPLAY={display}); only the window manager failed"
     ))
 }
 
-/// The size of `display`'s root window, within 2 s.
 pub fn display_size(display: &str) -> Option<(u32, u32)> {
     use x11rb::protocol::xproto::ConnectionExt as _;
     let (conn, root) = crate::x11::connect_within(display, ANSWER_TIMEOUT).ok()?;
@@ -841,17 +676,14 @@ pub fn display_size(display: &str) -> Option<(u32, u32)> {
     Some((g.width as u32, g.height as u32))
 }
 
-/// The first of [`WM_CANDIDATES`] on PATH.
 pub fn find_wm() -> Option<&'static str> {
     WM_CANDIDATES.iter().copied().find(|w| on_path(w).is_some())
 }
 
-/// `bin`'s full path if it is on PATH.
 pub fn on_path(bin: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
 }
 
-/// Bring the WM in line with `--wm` (None: leave it, and say if it died).
 fn apply_wm(state: &State, display: &str, want: Option<&str>) -> Result<Vec<String>> {
     let current = state.wm();
     let Some(want) = want else {
@@ -870,7 +702,6 @@ fn apply_wm(state: &State, display: &str, want: Option<&str>) -> Result<Vec<Stri
     let cmd = if want == "auto" {
         match find_wm() {
             Some(w) => w.to_string(),
-            // Not fatal: the display is up and works without one.
             None => {
                 return Ok(vec![format!(
                     "warning: no window manager installed (looked for {}); continuing without one (keys go to the window under the pointer)",
@@ -892,13 +723,8 @@ fn apply_wm(state: &State, display: &str, want: Option<&str>) -> Result<Vec<Stri
     Ok(notes)
 }
 
-/// twm's defaults make it place each new window by hand with the server
-/// grabbed: nothing else, screenshots included, gets an answer until a
-/// click. This rc places windows at once and never grabs. (This twm has no
-/// click-to-focus; focus follows the pointer.)
 const TWMRC: &str = "# Written by xcua for `up --wm auto`.\nRandomPlacement\nNoGrabServer\nDontMoveOff\nUsePPosition \"on\"\n";
 
-/// `twm -f <state>/twmrc`, writing the rc.
 fn twm_with_rc(state: &State) -> Result<String> {
     let rc = state.dir.join("twmrc");
     write_atomic(&rc, TWMRC)?;
@@ -909,7 +735,6 @@ fn twm_with_rc(state: &State) -> Result<String> {
     Ok(format!("twm -f {path}"))
 }
 
-/// Start `cmd` (through `sh -c exec`, so the pid is the WM's) on `display`.
 fn start_wm(state: &State, display: &str, cmd: &str) -> Result<String> {
     let log = fs::File::create(state.wm_log_path()).with_context(|| format!("create {}", state.wm_log_path().display()))?;
     let mut c = Command::new("sh");
@@ -927,7 +752,6 @@ fn start_wm(state: &State, display: &str, cmd: &str) -> Result<String> {
     }
     let mut child = c.spawn().with_context(|| format!("start window manager {cmd:?}"))?;
     let p = Proc::now(child.id()).ok_or_else(|| anyhow!("window manager pid out of range"))?;
-    // One that cannot open the display or parse its config exits at once.
     std::thread::sleep(Duration::from_millis(400));
     if let Some(status) = child.try_wait()? {
         let text = fs::read_to_string(state.wm_log_path()).unwrap_or_default();
@@ -936,13 +760,10 @@ fn start_wm(state: &State, display: &str, cmd: &str) -> Result<String> {
     }
     write_atomic(&state.wm_pid_path(), &p.line())?;
     write_atomic(&state.wm_cmd_path(), &format!("{cmd}\n"))?;
-    // Not waited for: it outlives us, and init reaps it.
     drop(child);
     Ok(format!("started window manager {cmd} on {display} (pid {}); log {}", p.pid, state.wm_log_path().display()))
 }
 
-/// Stop the WM xcua started, if it still runs; forget it either way.
-/// Without `/proc` it is only forgotten: a live pid there may be anyone's.
 fn stop_wm(state: &State) -> Option<String> {
     let (cmd, p, alive) = state.wm()?;
     remove(&state.wm_pid_path());
@@ -968,8 +789,6 @@ fn stop_wm(state: &State) -> Option<String> {
     Some(format!("stopped window manager {cmd} (pid {})", p.pid))
 }
 
-/// `up` adopts any Xvfb so it stays; an `mcp` registers as a user and
-/// adopts one whose starter is dead.
 fn reuse(state: &State, owner: Owner, display: String, p: Proc) -> Result<Up> {
     match owner {
         Owner::Up => {
@@ -992,8 +811,6 @@ fn reuse(state: &State, owner: Owner, display: String, p: Proc) -> Result<Up> {
     Ok(Up::Reused { display, pid: p.pid })
 }
 
-/// Stop xcua's Xvfb (if it started one) and forget the display. With
-/// `/proc` this needs no X connection, so a stopped Xvfb is still killed.
 pub fn down(state: &State) -> Result<String> {
     let _lock = state.lock()?;
     let nonce = state.nonce();
@@ -1005,7 +822,6 @@ pub fn down(state: &State) -> Result<String> {
                 format!("pid {} in {} is not xcua's Xvfb any more; not signalled", p.pid, state.pid_path().display())
             }
             Stopped::StillAnswering => {
-                // Keep the state: the Xvfb may still be there.
                 return Ok(format!(
                     "sent SIGTERM to pid {} but {} still answers; without /proc xcua does not escalate (kill it yourself)",
                     p.pid,
@@ -1023,8 +839,6 @@ pub fn down(state: &State) -> Result<String> {
     Ok(format!("{wm}{msg}"))
 }
 
-/// What `xcua mcp` calls on exit: leave the users list, and stop xcua's
-/// Xvfb when this was its last live user and `up` does not own it.
 pub fn release(state: &State, me: u32) {
     let Ok(_lock) = state.lock() else { return };
     state.remove_user(me);
@@ -1042,14 +856,10 @@ pub fn release(state: &State, me: u32) {
 #[derive(Debug, PartialEq, Eq)]
 enum Stopped {
     Yes,
-    /// Not provably xcua's Xvfb: nothing was signalled.
     NotOurs,
-    /// Without /proc: SIGTERM sent, the display still answers.
     StillAnswering,
 }
 
-/// Stop xcua's Xvfb (see the module doc for when a signal is sent).
-/// `display` and `nonce` identify it where `/proc` cannot.
 fn stop(p: &Proc, display: Option<&str>, nonce: Option<&str>) -> Stopped {
     let Some(pid) = valid_pid(p.pid as u64) else { return Stopped::NotOurs };
     if have_proc() {
@@ -1059,11 +869,9 @@ fn stop(p: &Proc, display: Option<&str>, nonce: Option<&str>) -> Stopped {
         unsafe { libc::kill(pid, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(3);
         while p.is_xvfb() && Instant::now() < deadline {
-            // Reap it if it is our child; harmless otherwise.
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
             std::thread::sleep(Duration::from_millis(50));
         }
-        // SIGKILL also ends a stopped (SIGSTOP) process.
         if p.is_xvfb() {
             unsafe { libc::kill(pid, libc::SIGKILL) };
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
@@ -1086,7 +894,6 @@ fn stop(p: &Proc, display: Option<&str>, nonce: Option<&str>) -> Stopped {
     Stopped::StillAnswering
 }
 
-/// One paragraph for `xcua status`.
 pub fn status(state: &State) -> String {
     let mut s = format!("state dir: {}\n", state.dir.display());
     match state.display() {
@@ -1133,7 +940,6 @@ pub fn status(state: &State) -> String {
     s
 }
 
-/// "1920x1080" to (1920, 1080).
 pub fn parse_size(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s.split_once(['x', 'X']).ok_or_else(|| anyhow!("size must be WxH, not {s}"))?;
     let (w, h): (u32, u32) = (w.trim().parse()?, h.trim().parse()?);
@@ -1172,7 +978,6 @@ mod tests {
         assert_eq!(parse_env("DISPLAY=:3\n").as_deref(), Some(":3"));
         assert_eq!(parse_env("# x\nexport DISPLAY=\":4\"\n").as_deref(), Some(":4"));
         assert_eq!(parse_env("export FOO=1\n"), None);
-        // No temp file is left behind.
         let left: Vec<_> = fs::read_dir(&st.dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert!(left.iter().all(|n| !n.to_string_lossy().ends_with(".tmp")), "{left:?}");
         fs::remove_dir_all(&st.dir).unwrap();
@@ -1187,15 +992,12 @@ mod tests {
             let msg = down(&st).unwrap();
             assert!(msg.contains("not signalled"), "{bad}: {msg}");
         }
-        // Our own pid: alive, but not an Xvfb, so not signalled (this test
-        // would die otherwise).
         let me = Proc::now(std::process::id()).unwrap();
         assert!(me.start.is_some());
         assert!(!me.is_xvfb());
         st.write(":99", Some((me, "n")), Some(Owner::Up)).unwrap();
         let msg = down(&st).unwrap();
         assert!(msg.contains("not signalled"), "{msg}");
-        // A recorded start time that no longer matches is another process.
         let other = Proc { pid: me.pid, start: me.start.map(|t| t + 1) };
         assert!(!other.is_same());
         assert!(me.is_same());
@@ -1207,7 +1009,6 @@ mod tests {
         let st = tmp_state("users");
         st.add_user(std::process::id()).unwrap();
         fs::create_dir_all(st.users_dir()).unwrap();
-        // A pid with a start time that cannot match, and garbage.
         fs::write(st.users_dir().join(std::process::id().to_string() + "0"), "1 1\n").unwrap();
         fs::write(st.users_dir().join("notapid"), "").unwrap();
         assert_eq!(st.live_users(), vec![std::process::id()]);
@@ -1228,21 +1029,16 @@ mod tests {
         drop(held);
         drop(st.lock_within(Duration::from_millis(300)).unwrap());
 
-        // The O_EXCL fallback: exclusive, freed on drop, broken when stale.
         let a = st.lock_excl(Instant::now()).unwrap();
         let e = st.lock_excl(Instant::now() + Duration::from_millis(200)).err().expect("excl lock while held");
         assert!(format!("{e:#}").contains(&format!("pid {}", std::process::id())), "{e:#}");
         drop(a);
         assert!(!st.dir.join("lock.excl").exists());
-        // A holder that is not alive (start time cannot match): broken.
         fs::write(st.dir.join("lock.excl"), format!("{} 1\n", std::process::id())).unwrap();
         drop(st.lock_excl(Instant::now()).unwrap());
         fs::remove_dir_all(&st.dir).unwrap();
     }
 
-    /// A socket that accepts and never answers is silent, not gone, for as
-    /// long as the patience runs; a missing socket is gone at once. The fake
-    /// server is an abstract socket on a free high display number.
     #[test]
     fn silent_and_absent_servers_are_told_apart() {
         use std::os::linux::net::SocketAddrExt;
@@ -1261,8 +1057,6 @@ mod tests {
         let t0 = Instant::now();
         assert!(matches!(st.check(Duration::from_millis(2500)), Liveness::Silent(..)));
         assert!(t0.elapsed() >= Duration::from_millis(2500), "gave up after {:?}", t0.elapsed());
-        // up never kills on silence it cannot prove is a stopped Xvfb of
-        // ours: here the pid is this test (running, not an Xvfb).
         assert!(!stopped(std::process::id()));
         let e = up(&st, None, (320, 240), Owner::Up).expect_err("up started a second server over a silent one");
         assert!(format!("{e:#}").contains("not stopped"), "{e:#}");

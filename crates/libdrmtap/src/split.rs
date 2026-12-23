@@ -1,5 +1,3 @@
-//! Pass a scanout between processes without mapping its pixels in the exporter.
-
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr;
@@ -8,8 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{check, ffi, DrmTap, Error, Frame, Result};
 
-/// Serializable metadata for one scanout. All its planes share the same DMA-BUF.
-/// The file descriptor itself travels separately via SCM_RIGHTS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DmaBufDesc {
@@ -39,10 +35,7 @@ fn invalid(message: &str) -> Error {
 }
 
 impl DmaBufDesc {
-    /// Bound the staging allocation before conversion. libdrmtap additionally
-    /// verifies the FD type, backing size and plane extents before importing.
     fn buffer_size(&self) -> Result<usize> {
-        // Same limits as drmtap_validate_fb_dims and validate_fb_size.
         const MAX_DIM: u32 = 32768;
         const MAX_BYTES: u64 = 7680 * 4320 * 4;
         let bpp = match &self.format.to_le_bytes() {
@@ -81,10 +74,8 @@ impl DmaBufDesc {
 }
 
 impl DrmTap {
-    /// The GPU that owns this scanout, if it has a render node.
     pub fn render_node(&self) -> Option<String> {
         let node = unsafe { ffi::drmtap_render_node(self.ctx) };
-        // The string belongs to the context. Copy it before the next call.
         (!node.is_null()).then(|| {
             unsafe { CStr::from_ptr(node) }
                 .to_string_lossy()
@@ -92,16 +83,12 @@ impl DrmTap {
         })
     }
 
-    /// Export a fresh FD on every grab, even if the framebuffer ID was reused.
-    /// The compositor can repaint this buffer. Convert it promptly.
     pub fn export(&mut self) -> Result<ExportedFrame> {
         let mut desc = unsafe { std::mem::zeroed::<ffi::drmtap_dmabuf_desc>() };
         let mut raw = unsafe { std::mem::zeroed::<ffi::drmtap_frame_info>() };
         check(self.ctx, unsafe {
             ffi::drmtap_grab_desc(self.ctx, &mut desc, &mut raw)
         })?;
-        // Frame::drop releases the original FD, mapping and GEM handle, even
-        // if duplicating the FD fails. Never take ownership of the alias in desc.
         let frame = Frame { ctx: self.ctx, raw };
         if desc.dma_buf_fd < 0 || desc.dma_buf_fd != frame.dma_buf_fd() {
             return Err(invalid("no transferable DMA-BUF"));
@@ -119,7 +106,6 @@ impl DrmTap {
             hdr_max_nits: desc.hdr_max_nits,
         };
         desc.buffer_size()?;
-        // SAFETY: the captured frame owns the FD until the end of this call.
         let fd = unsafe { BorrowedFd::borrow_raw(frame.dma_buf_fd()) }
             .try_clone_to_owned()
             .map_err(|e| Error {
@@ -130,15 +116,11 @@ impl DrmTap {
     }
 }
 
-/// Conversion and cleanup use thread-local EGL state. The raw pointer keeps
-/// this context !Send and !Sync.
 pub struct RenderContext {
     ctx: *mut ffi::drmtap_ctx,
     pixels: Vec<u8>,
 }
 
-/// Linear 8-bit scanout pixels, valid until the next conversion. Observe the
-/// returned fourcc and row stride, which may differ from the input.
 #[derive(Debug)]
 pub struct ConvertedFrame<'a> {
     pub width: u32,
@@ -149,9 +131,7 @@ pub struct ConvertedFrame<'a> {
 }
 
 impl RenderContext {
-    /// Open the exporter's render node, or let libdrmtap select one.
     pub fn open(node: Option<&str>) -> Result<Self> {
-        // A node name can come from IPC. Restrict what the library opens R/W.
         let node = node
             .map(|path| {
                 let suffix = path.strip_prefix("/dev/dri/renderD").unwrap_or("");
@@ -173,23 +153,16 @@ impl RenderContext {
     }
 
     pub fn convert(&mut self, desc: &DmaBufDesc, fd: &OwnedFd) -> Result<ConvertedFrame<'_>> {
-        // The CPU detiler can retain the source pitch. Use initialized storage
-        // so even untouched row padding is safe to expose as a byte slice.
         let size = desc.buffer_size()?;
         if self.pixels.len() < size {
             self.pixels.resize(size, 0);
         }
-        // The CPU reducers access rows as uint32_t words. Check the base as
-        // well as the pitch because a custom allocator may byte-align a Vec<u8>.
         if !self.pixels.as_ptr().cast::<u32>().is_aligned() {
             return Err(invalid("unaligned conversion buffer"));
         }
         let dst = self.pixels.as_mut_ptr().cast();
         let input = desc.with_fd(fd);
         let mut out = unsafe { std::mem::zeroed::<ffi::drmtap_frame_info>() };
-        // SAFETY: pixels and fd remain live across the synchronous call. Clear
-        // the output pointer on either result before the Vec can move or grow.
-        // A converted output never owns the FD and must not go through Frame::drop.
         unsafe {
             check(self.ctx, ffi::drmtap_set_output_buffer(self.ctx, dst, size))?;
             let ret = ffi::drmtap_convert_dmabuf(self.ctx, &input, &mut out);
@@ -318,8 +291,6 @@ mod tests {
 
     #[test]
     fn conversion_rejects_non_dmabuf_and_keeps_fd_owned_by_caller() {
-        // Use a harmless stand-in for the render node. The converter must
-        // reject the non-DMA-BUF before trying to initialize EGL.
         let ctx = unsafe { ffi::drmtap_open_render(c"/dev/null".as_ptr()) };
         assert!(!ctx.is_null());
         let mut renderer = RenderContext {

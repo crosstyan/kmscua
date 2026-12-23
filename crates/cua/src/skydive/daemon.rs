@@ -1,11 +1,3 @@
-//! Idle-standby resident daemon and JSONL UDS control client for `cua skydive`.
-//!
-//! In `standby` mode the daemon captures 0 FPS and opens no network sockets.
-//! `cua skydive send <PROMPT>` wakes a warm `cua-skydive` session (or injects
-//! a follow-up prompt into the running session with zero WebRTC cold-start).
-//! After `--idle-ttl` seconds of inactivity, the daemon cleanly terminates the
-//! child session and returns to 0-FPS `standby`.
-
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -42,7 +34,6 @@ fn install_signal_handlers() {
     unsafe extern "C" {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
-    // SAFETY: `handle_signal` only performs a lock-free atomic store.
     unsafe {
         signal(SIGINT, handle_signal);
         signal(SIGTERM, handle_signal);
@@ -53,7 +44,6 @@ fn current_uid() -> u32 {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
-    // SAFETY: `getuid` has no preconditions on Linux.
     unsafe { getuid() }
 }
 
@@ -78,92 +68,74 @@ fn resolve_socket_path_with(
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("serve_source").required(true).args(["display","synthetic","private"])))]
 pub(crate) struct ServeArgs {
-    /// Control socket path (default $XDG_RUNTIME_DIR/kmscua/skydive.sock).
-    #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+    #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Control socket path (default $XDG_RUNTIME_DIR/kmscua/skydive.sock)")]
     pub socket: Option<PathBuf>,
-    /// Seconds of inactivity before dropping back to 0-FPS standby (0 disables).
-    #[arg(long, default_value_t = 180, value_name = "SECS")]
+    #[arg(long, default_value_t = 180, value_name = "SECS", help = "Seconds of inactivity before dropping back to 0-FPS standby (0 disables)")]
     pub idle_ttl: u64,
-    /// Share the primary output by connector name. Requires a DMA-BUF grant.
-    #[arg(long)]
+    #[arg(long, help = "Share the primary output by connector name. Requires a DMA-BUF grant")]
     pub display: Option<String>,
-    /// Generate a moving shape without opening the desktop or daemon.
-    #[arg(long)]
+    #[arg(long, help = "Generate a moving shape without opening the desktop or daemon")]
     pub synthetic: bool,
-    /// Permit real input on the selected desktop. Physical input also requires seat monitoring.
-    #[arg(long, requires = "connect", conflicts_with = "synthetic")]
+    #[arg(long, requires = "connect", conflicts_with = "synthetic", help = "Permit real input on the selected desktop. Physical input also requires seat monitoring")]
     pub execute: bool,
-    /// Optional attempt cap per session (default: unlimited).
+    #[arg(help = "Optional attempt cap per session (default: unlimited)")]
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=5000))]
     pub max_actions: Option<u16>,
-    /// GNOME Shell controls or visible annotations. Ink is captured in outgoing video.
-    #[arg(long, conflicts_with_all = ["private", "synthetic"])]
+    #[arg(long, conflicts_with_all = ["private", "synthetic"], help = "GNOME Shell controls or visible annotations. Ink is captured in outgoing video")]
     pub overlay: Option<OverlayMode>,
-    /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
-    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN")]
+    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN", help = "Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface")]
     pub netns_tun: Option<String>,
-    /// Contact Skydive using the Codex ChatGPT sign-in. Shares video and consumes usage.
-    #[arg(long)]
+    #[arg(long, help = "Contact Skydive using the Codex ChatGPT sign-in. Shares video and consumes usage")]
     pub connect: bool,
-    /// Declare macOS in the hosted computer protocol.
-    #[arg(long, requires = "connect")]
+    #[arg(long, requires = "connect", help = "Declare macOS in the hosted computer protocol")]
     pub macos_compat: bool,
-    /// Tell Skydive this display uses GNOME on Linux, including the Super shortcut.
-    #[arg(long, requires = "connect", conflicts_with_all = ["private", "synthetic"])]
+    #[arg(long, requires = "connect", conflicts_with_all = ["private", "synthetic"], help = "Tell Skydive this display uses GNOME on Linux, including the Super shortcut")]
     pub gnome: bool,
-    /// Show the last label as a native notification after a session ends.
-    #[arg(long)]
+    #[arg(long, help = "Show the last label as a native notification after a session ends")]
     pub notify: bool,
-    /// Maximum video frame rate.
+    #[arg(help = "Maximum video frame rate")]
     #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..=30))]
     pub fps: u8,
 }
 
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum Subcmd {
-    /// Run a resident idle-standby Skydive daemon listening on a Unix socket.
+    #[command(about = "Run a resident idle-standby Skydive daemon listening on a Unix socket")]
     Serve(ServeArgs),
-    /// Wake the daemon or send a follow-up prompt into the warm session.
+    #[command(about = "Wake the daemon or send a follow-up prompt into the warm session")]
     Send {
-        /// Daemon control socket (or KMSCUA_SKYDIVE_SOCK).
-        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Daemon control socket (or KMSCUA_SKYDIVE_SOCK)")]
         socket: Option<PathBuf>,
-        /// Prompt text to send.
+        #[arg(help = "Prompt text to send")]
         prompt: String,
     },
-    /// Pause frames and actions in the active session.
+    #[command(about = "Pause frames and actions in the active session")]
     Pause {
-        /// Daemon control socket (or KMSCUA_SKYDIVE_SOCK).
-        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Daemon control socket (or KMSCUA_SKYDIVE_SOCK)")]
         socket: Option<PathBuf>,
     },
-    /// Resume a paused session (optionally with a new prompt).
+    #[command(about = "Resume a paused session (optionally with a new prompt)")]
     Resume {
-        /// Daemon control socket (or KMSCUA_SKYDIVE_SOCK).
-        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Daemon control socket (or KMSCUA_SKYDIVE_SOCK)")]
         socket: Option<PathBuf>,
-        /// Optional replacement instruction.
+        #[arg(help = "Optional replacement instruction")]
         prompt: Option<String>,
     },
-    /// Stop the active WebRTC session and return the daemon to 0-FPS standby.
+    #[command(about = "Stop the active WebRTC session and return the daemon to 0-FPS standby")]
     Stop {
-        /// Daemon control socket (or KMSCUA_SKYDIVE_SOCK).
-        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Daemon control socket (or KMSCUA_SKYDIVE_SOCK)")]
         socket: Option<PathBuf>,
     },
-    /// Query daemon state, session duration, idle time, and counters.
+    #[command(about = "Query daemon state, session duration, idle time, and counters")]
     Status {
-        /// Daemon control socket (or KMSCUA_SKYDIVE_SOCK).
-        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Daemon control socket (or KMSCUA_SKYDIVE_SOCK)")]
         socket: Option<PathBuf>,
-        /// Print raw JSON status.
-        #[arg(long)]
+        #[arg(long, help = "Print raw JSON status")]
         json: bool,
     },
-    /// Stop any active session and shut down the daemon cleanly.
+    #[command(about = "Stop any active session and shut down the daemon cleanly")]
     Shutdown {
-        /// Daemon control socket (or KMSCUA_SKYDIVE_SOCK).
-        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH")]
+        #[arg(long, env = "KMSCUA_SKYDIVE_SOCK", value_name = "PATH", help = "Daemon control socket (or KMSCUA_SKYDIVE_SOCK)")]
         socket: Option<PathBuf>,
     },
 }
@@ -438,10 +410,8 @@ fn handle_send(
         }));
     }
 
-    // Reap any stale finished handle before waking a fresh session.
     stop_active_session(state);
 
-    // Cold path: wake from standby into a new warm session.
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
     let session_id = {
         let mut st = state.lock().unwrap();
@@ -863,18 +833,15 @@ mod tests {
         ));
         let sock = dir.join("skydive.sock");
 
-        // Create and drop a listener without unlinking -> stale socket file.
         fs::create_dir_all(&dir)?;
         let stale = UnixListener::bind(&sock)?;
         drop(stale);
         assert!(sock.exists());
 
-        // bind_listener must unlink the stale socket and bind cleanly.
         let (live, guard) = bind_listener(&sock)?;
         assert_eq!(fs::metadata(&sock)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
 
-        // A second bind_listener while `live` is active must fail loudly.
         let err = bind_listener(&sock).unwrap_err();
         assert!(format!("{err:#}").contains("already listening"));
 

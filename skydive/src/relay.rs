@@ -1,8 +1,3 @@
-//! SOCKS5 UDP ASSOCIATE or direct Cage L3 TUN UDP relay for a bundled IPv4
-//! WebRTC peer. The peer binds exclusively to loopback. Each remote candidate
-//! gets a connected local socket, and all candidates share one outbound UDP
-//! socket, including STUN. The relay forwards opaque datagrams. ICE, DTLS and
-//! SRTP stay end-to-end.
 use crate::netns;
 use anyhow::{Context, Result, bail, ensure};
 use rtc::stun::{
@@ -89,8 +84,6 @@ pub(crate) fn rewrite(
             } else {
                 "host"
             };
-            // Preserve the server's candidate ordering across the loopback
-            // translation. Local ephemeral ports are not remote priorities.
             let priority = if outbound {
                 1694498815
             } else {
@@ -138,7 +131,6 @@ impl Association {
         control.read_exact(&mut reply).await?;
         ensure!(reply[..4] == [5, 0, 0, 1], "SOCKS5 UDP associate failed");
         let port = u16::from_be_bytes([reply[8], reply[9]]);
-        // Never allow the proxy response to redirect UDP off the host.
         let udp = UdpSocket::bind((LOCAL, 0)).await?;
         udp.connect((*proxy.ip(), port)).await?;
         Ok(Self {
@@ -196,8 +188,6 @@ impl Association {
     }
 }
 
-// Classify only the public record headers. No addresses, payloads or
-// transaction IDs are logged. Counts are per datagram, not per record.
 #[derive(Default)]
 struct Counts {
     total: AtomicUsize,
@@ -588,7 +578,6 @@ mod tests {
             let listener = TcpListener::bind((LOCAL, 0)).await?;
             let proxy = v4(listener.local_addr()?);
             let udp = UdpSocket::bind((LOCAL, 0)).await?;
-            // These public addresses appear only inside simulated packets.
             let dst: SocketAddrV4 = "1.1.1.1:4000".parse()?;
             let stun: SocketAddrV4 = "1.1.1.1:3478".parse()?;
             let server = tokio::spawn(async move {
@@ -704,13 +693,11 @@ mod tests {
                 Relay::start_direct_with_socket(direct_udp, None, stun_addr, &offer).await?;
             let stun_sock = stun_task.await??;
 
-            // Offer must contain only the public STUN srflx mapping and zero local/private IPs.
             let expected_mapped: SocketAddrV4 = "1.1.1.2:5000".parse()?;
             check_offer(&rewritten_offer, expected_mapped)?;
             assert!(!rewritten_offer.contains("127.0.0.1"));
             assert!(rewritten_offer.contains("typ srflx raddr 0.0.0.0 rport 0"));
 
-            // Production route() must reject non-public remote candidates in direct mode too.
             assert!(
                 relay
                     .route("a=candidate:2 1 udp 1 127.0.0.1 4000 typ host\r\n")
@@ -724,7 +711,6 @@ mod tests {
                     .is_err()
             );
 
-            // Exercise full bidirectional direct UDP forwarding strictly on loopback.
             let answer_sdp = format!(
                 "a=candidate:2 1 udp 77 {} {} typ host\r\n",
                 remote_addr.ip(),
@@ -743,7 +729,6 @@ mod tests {
             assert_eq!(v4(from), direct_addr);
             assert_eq!(&buf[..n], b"hello-tun");
 
-            // Stray datagram from an unknown peer must be ignored, not forwarded.
             stun_sock.send_to(b"unmatched", direct_addr).await?;
             remote_peer.send_to(b"reply-tun", direct_addr).await?;
 

@@ -1,5 +1,3 @@
-//! One fixed production target. Use the peer API because the pinned
-//! high-level signaling client rewrites Linux to macOS on this endpoint.
 use anyhow::{Context, Result, bail, ensure};
 use opendyv_auth::{codex::codex_auth_json_path, resolve_from_auth_file};
 use opendyv_protocol::{
@@ -36,8 +34,6 @@ fn offer(sdp: String, macos_compat: bool, gnome: bool) -> OfferRequest {
     }
 }
 
-// Only return fixed diagnostics. Service messages can contain private
-// account, SDP or request details and should never reach the terminal.
 fn diagnostic(text: &[u8]) -> &'static str {
     let detail = String::from_utf8_lossy(text).to_ascii_lowercase();
     if detail.contains("platform")
@@ -98,7 +94,6 @@ fn build_client(transport: Transport) -> Result<reqwest::Client> {
         .timeout(std::time::Duration::from_secs(15));
     match transport {
         Transport::Proxy(proxy) => {
-            // Pin the same listener as UDP. Ignore NO_PROXY and system proxy fallbacks.
             ensure!(
                 proxy.ip().is_loopback() && proxy.port() != 0,
                 "expected local proxy"
@@ -106,8 +101,6 @@ fn build_client(transport: Transport) -> Result<reqwest::Client> {
             builder = builder.proxy(reqwest::Proxy::all(format!("http://{proxy}"))?);
         }
         Transport::Direct(local_ip) => {
-            // Direct HTTPS over the verified Cage L3 TUN interface. Ignore ambient proxy
-            // env vars and pin outbound TCP to the TUN IPv4 address.
             ensure!(
                 !local_ip.is_loopback() && !local_ip.is_unspecified(),
                 "expected non-loopback TUN IPv4 address"

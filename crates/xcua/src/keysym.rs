@@ -1,25 +1,8 @@
-//! Key names and characters to X keysyms, and keysyms to the server's
-//! keycodes.
-//!
-//! The names are the ones cuad's `keymap.rs` accepts (xdotool/Anthropic
-//! style, case-insensitive), so a chord means the same thing on both
-//! backends. Where cuad maps a name to a key rather than a symbol ("plus" is
-//! the `=` key, "meta" is left Alt, "kp_enter" is Return) this does too.
-//!
-//! Keycodes come from the server's own `GetKeyboardMapping`, never from
-//! "evdev + 8". A keysym the map does not hold is not an error: the input
-//! layer binds it to a spare keycode for the duration of a request, the way
-//! xdotool types characters outside the layout.
-
-/// `NoSymbol`.
 pub const NO_SYMBOL: u32 = 0;
 pub const SHIFT_L: u32 = 0xffe1;
 pub const RETURN: u32 = 0xff0d;
 pub const TAB: u32 = 0xff09;
 
-/// The keysym a character types: ASCII and Latin-1 are their own code
-/// point, Return and Tab for `\n` and `\t`, everything else the Unicode
-/// keysym `0x0100_0000 + code point`. Control characters have none.
 pub fn char_to_keysym(ch: char) -> Option<u32> {
     let cp = ch as u32;
     match ch {
@@ -32,8 +15,6 @@ pub fn char_to_keysym(ch: char) -> Option<u32> {
     }
 }
 
-/// Key name to keysym. Single characters are accepted whatever they are;
-/// the rest of the list is cuad's.
 pub fn name_to_keysym(name: &str) -> Option<u32> {
     let n = name.trim().to_lowercase();
     let k = match n.as_str() {
@@ -93,14 +74,12 @@ pub fn name_to_keysym(name: &str) -> Option<u32> {
             if chars.next().is_some() {
                 return None;
             }
-            // `name` lowercased: "A" is the a key, as on cuad.
             return char_to_keysym(ch);
         }
     };
     Some(k)
 }
 
-/// `parse_combo`, saying which name it did not know.
 pub fn parse_combo_named(keys: &[String]) -> Result<Vec<u32>, String> {
     if let Some(v) = parse_combo(keys) {
         return Ok(v);
@@ -116,8 +95,6 @@ pub fn parse_combo_named(keys: &[String]) -> Result<Vec<u32>, String> {
     })
 }
 
-/// Parse "ctrl+shift+t" or ["ctrl","shift","t"] style chords into keysyms.
-/// A lone "+" is the plus key.
 pub fn parse_combo(keys: &[String]) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     for k in keys {
@@ -136,8 +113,6 @@ pub fn parse_combo(keys: &[String]) -> Option<Vec<u32>> {
     }
 }
 
-/// The server's core keyboard mapping: `per` keysyms for each keycode from
-/// `min` up. Column 0 is the unshifted symbol, column 1 the shifted one.
 #[derive(Clone, Debug)]
 pub struct KeyMap {
     pub min: u8,
@@ -155,9 +130,6 @@ impl KeyMap {
         self.syms.get(i..i + self.per as usize).unwrap_or(&[])
     }
 
-    /// `(keycode, shift)` that types `keysym` on group 1, unshifted
-    /// preferred. A lowercase-only entry also answers for its uppercase
-    /// letter with shift, which is how Xlib reads a one-symbol keycode.
     pub fn lookup(&self, keysym: u32) -> Option<(u8, bool)> {
         if keysym == NO_SYMBOL {
             return None;
@@ -182,8 +154,6 @@ impl KeyMap {
         None
     }
 
-    /// Keycodes with no symbol at all: free to bind for a moment. Highest
-    /// first, away from the keys a layout is likely to fill in later.
     pub fn spare(&self) -> Vec<u8> {
         (self.min..=self.max)
             .rev()
@@ -221,7 +191,6 @@ mod tests {
 
     #[test]
     fn lookup_and_spare() {
-        // keycodes 10..=13: [a A] [1 exclam] [b] [empty]
         let m = KeyMap { min: 10, max: 13, per: 2, syms: vec![0x61, 0x41, 0x31, 0x21, 0x62, 0, 0, 0] };
         assert_eq!(m.lookup(0x41), Some((10, true)));
         assert_eq!(m.lookup(0x21), Some((11, true)));

@@ -28,7 +28,6 @@ impl State {
 
     fn poll(&mut self) {
         if let Phase::Running { watch: Some(watch), .. } = &mut self.phase {
-            // The daemon closes the pipe on device loss or monitor failure.
             if !matches!(watch.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
                 self.enter(Phase::Paused);
                 eprintln!(
@@ -105,7 +104,6 @@ impl Control {
             ensure!(matches!(s.phase, Phase::Paused), "session already running");
             let generation = s.generation;
             drop(s);
-            // Let the human's initiating click/Enter key release first.
             if self.physical.is_some() {
                 thread::sleep(Duration::from_millis(250));
             }

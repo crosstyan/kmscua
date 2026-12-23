@@ -1,6 +1,4 @@
 #!/bin/sh
-# Run as an ordinary user *inside* a dedicated Cage L3 TUN namespace.
-# Uses native Rust cua-skydive --netns-tun tun0 directly without an inner proxy.
 set -eu
 case "$*" in
     "") set -- --check-proxy ;;

@@ -1,7 +1,3 @@
-//! Skydive-specific guarded wrapper around [`kmscua_mcp::private_desktop::PrivateDesktop`].
-//!
-//! Keeps Skydive's window-ID focus guard and move-then-click deadline contract.
-
 use super::gesture::Gesture;
 use anyhow::{ensure, Context, Result};
 use image::RgbaImage;
@@ -79,9 +75,6 @@ impl Desktop {
         ))
     }
 
-    /// Skydive can send a move and its positionless click before the
-    /// next video tick. Take an extra local frame and require the same
-    /// focused Sway window across the pair. Never reuse a consumed frame.
     pub fn refresh_click(&mut self, gesture: &Gesture, size: (u32, u32)) -> Result<bool> {
         let Focus::Consumed { moved_at, .. } = &mut self.focus else { return Ok(false) };
         let Some(moved_at) = moved_at.take() else {
@@ -202,8 +195,6 @@ mod tests {
             assert!(!d.refresh_click(&click, size)?);
             assert!(d.execute(&click).is_err());
         }
-        // A regular frame can land between requests. Keep the coordinates
-        // in the original window but consume the extra-capture allowance.
         d.next(size, true)?;
         d.execute(&Gesture::Move { x: 40, y: 40 })?;
         d.next(size, true)?;

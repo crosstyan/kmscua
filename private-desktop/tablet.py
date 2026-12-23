@@ -5,7 +5,6 @@ import select
 import time
 from contextlib import suppress
 
-
 def parse_stroke(body, width, height):
     stroke = json.loads(body)
     if not isinstance(stroke, dict) or stroke.keys() != {"eraser", "samples"}:
@@ -31,7 +30,6 @@ def parse_stroke(body, width, height):
         previous = t
     return eraser, samples
 
-
 class Tablet:
     def __init__(self, channel, width, height):
         self.channel = channel
@@ -49,8 +47,6 @@ class Tablet:
 
     def stroke(self, body, client):
         eraser, samples = parse_stroke(body, self.width, self.height)
-        # The request ends with shutdown(SHUT_WR). Only a full close or
-        # socket error cancels input. poll reports HUP/ERR even with mask 0.
         peer = select.poll()
         peer.register(client, 0)
 
@@ -75,13 +71,10 @@ class Tablet:
                     self.send(f"move {x / self.width} {y / self.height} {pressure} {tx} {ty}")
                 wait_until(time.monotonic_ns() + 20_000_000)
             self.send("up")
-            # Keep tip-up and proximity-out in distinct display frames.
-            # Rebelle via Xwayland sometimes drops a rapid following stroke.
             wait_until(time.monotonic_ns() + 20_000_000)
             self.send("out")
             wait_until(time.monotonic_ns() + 35_000_000)
         except BaseException:
-            # Also release on failed acknowledgements or launcher shutdown.
             with suppress(OSError, RuntimeError):
                 self.send("cancel")
             raise

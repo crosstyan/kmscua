@@ -1,27 +1,3 @@
-//! Which physical button is the primary one for our virtual pointer.
-//!
-//! The daemon injects raw BTN_LEFT / BTN_RIGHT through uinput, and the
-//! compositor's libinput applies the user's left-handed setting to that
-//! device like to any other mouse. With it on, a raw BTN_LEFT arrives as a
-//! secondary click: `left_click` on a dock icon opens its context menu.
-//!
-//! Agents mean "primary" when they say left (the vendor tool vocabulary has
-//! no other word for it, and Windows tools honour SM_SWAPBUTTON the same
-//! way), so the client asks the compositor and swaps before sending. The
-//! wire protocol stays physical.
-//!
-//! Sources, first answer wins:
-//! 1. `KMSCUA_BUTTONS=swapped|normal`, for setups nothing below can read.
-//! 2. KWin: the live `leftHanded` of our device over D-Bus (per device).
-//! 3. GNOME (Mutter on the bus): `org.gnome.desktop.peripherals.mouse
-//!    left-handed`, which Mutter applies to every mouse including ours.
-//! 4. sway: `swaymsg -t get_inputs`, our device's `libinput.left_handed`.
-//! 5. Hyprland: `hyprctl getoption input:left_handed`.
-//!
-//! Without the `dbus` feature, 2 and 3 are skipped. A backend whose buttons
-//! no desktop setting touches (an X server driven through XTEST) answers
-//! through `Backend::handedness` instead and this is not asked at all.
-
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -30,15 +6,11 @@ use serde::Serialize;
 #[cfg(feature = "dbus")]
 use zbus::zvariant::OwnedValue;
 
-/// Every name cuad gives its pointer contains this (`kmscua absolute
-/// pointer`, `kmscua@seat1 absolute pointer`).
 const POINTER_SUFFIX: &str = "absolute pointer";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Handedness {
-    /// Primary is the physical right button.
     pub swapped: bool,
-    /// Where the answer came from, for doctor.
     pub source: String,
 }
 
@@ -47,8 +19,6 @@ impl Handedness {
         Self { swapped: false, source: source.into() }
     }
 
-    /// The physical button that does what `logical` means: Left is the
-    /// primary button, Right the secondary.
     pub fn physical(&self, logical: Button) -> Button {
         match (self.swapped, logical) {
             (true, Button::Left) => Button::Right,
@@ -115,7 +85,6 @@ async fn get_prop(conn: &zbus::Connection, path: &str, iface: &str, prop: &str) 
     reply.body().deserialize::<OwnedValue>().ok()
 }
 
-/// KWin keeps left-handed per device; ask for ours by name.
 #[cfg(feature = "dbus")]
 async fn kwin(conn: &zbus::Connection) -> Option<Handedness> {
     let names: Vec<String> = get_prop(
@@ -139,8 +108,6 @@ async fn kwin(conn: &zbus::Connection) -> Option<Handedness> {
         let left = get_prop(conn, &path, iface, "leftHanded").await.and_then(|v| bool::try_from(v).ok())?;
         return Some(Handedness { swapped: left, source: format!("KWin device {sys} ({name}) leftHanded={left}") });
     }
-    // KWin is running but has not picked our device up (cuad down?):
-    // nothing it says applies to us, and the GNOME key would not either.
     Some(Handedness::normal("KWin lists no kmscua pointer; assuming right-handed"))
 }
 

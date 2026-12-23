@@ -1,10 +1,3 @@
-//! Build libdrmtap from the submodule at third_party/libdrmtap.
-//!
-//! The submodule stays pristine: its C sources are copied into OUT_DIR, the
-//! patches under patches/ are applied there with `patch -p1`, and that copy
-//! is compiled. The FFI declarations are the submodule's own lib.rs, copied
-//! with its inner attributes stripped so it can be `include!`d.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,7 +35,6 @@ fn main() {
     println!("cargo:rerun-if-changed={}", sub.join("src").display());
     println!("cargo:rerun-if-changed={}", sub.join("include").display());
 
-    // Apply every patch in patches/ that names libdrmtap.
     let patches = root.join("patches");
     println!("cargo:rerun-if-changed={}", patches.display());
     let mut names: Vec<PathBuf> = std::fs::read_dir(&patches)
@@ -71,7 +63,6 @@ fn main() {
         assert!(status.success(), "failed to apply {}", p.display());
     }
 
-    // FFI declarations from the submodule, minus inner attributes.
     let ffi_src = sub.join("bindings/rust/libdrmtap-sys/src/lib.rs");
     println!("cargo:rerun-if-changed={}", ffi_src.display());
     let ffi: String = std::fs::read_to_string(&ffi_src)
@@ -111,8 +102,6 @@ fn main() {
         .flag("-std=c11")
         .flag("-Wno-unused-parameter")
         .flag("-Wno-sign-compare");
-    // The sources define _GNU_SOURCE themselves; defining it here too only
-    // produces a redefinition warning per file.
     let drm_includes: Vec<PathBuf> = match pkg_config::Config::new().cargo_metadata(false).probe("libdrm") {
         Ok(lib) => lib.include_paths,
         Err(_) => vec![PathBuf::from("/usr/include/libdrm")],

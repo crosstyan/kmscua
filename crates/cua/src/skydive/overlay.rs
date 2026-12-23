@@ -28,8 +28,6 @@ pub(crate) struct Overlay {
     closing: Arc<AtomicBool>,
 }
 
-/// A label has a text representation even on a desktop without a canvas.
-/// Report delivery only after the enabled outputs have accepted it.
 pub(crate) fn present(
     ui: Option<&mut Overlay>,
     data: Value,
@@ -52,8 +50,6 @@ pub(crate) fn present(
         None => false,
     };
     if let Some(text) = label {
-        // Repeated labels can have different positions or IDs. Still
-        // deliver those to Shell, but print the escaped text only once.
         if last_text.as_ref() != Some(&text) {
             writeln!(terminal, "Skydive  {text:?}")?;
             *last_text = Some(text);
@@ -61,7 +57,6 @@ pub(crate) fn present(
         return Ok(true);
     }
     if clear {
-        // Forget visible feedback without erasing the terminal's history.
         *last_text = None;
         return Ok(true);
     }

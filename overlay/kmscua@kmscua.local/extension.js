@@ -103,8 +103,6 @@ export default class KmscuaOverlay extends Extension {
             Main.layoutManager.addTopChrome(this._canvas);
         }
 
-        // Keep the complete bar inside the controller's top 12% mask,
-        // including at fractional scales. Stay clear of the GNOME panel.
         const w = Math.min(width - 16, 530);
         const h = Math.min(Math.floor(height * 0.10), 44);
         const top = Math.min(Math.floor(height * 0.11) - h, 36);

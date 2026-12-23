@@ -1,16 +1,3 @@
-//! Virtual input through uinput: an absolute pointer, keyboard and pen.
-//! The pointer and pen are rebuilt when the desktop rect changes.
-//!
-//! The pointer's `ABS_X`/`ABS_Y` range equals the desktop rect, so
-//! `ABS(x, y)` lands at desktop pixel `(x, y)`: the same space the screenshot
-//! is in. Compositors map an absolute device linearly across the whole
-//! logical desktop, which is why desktop space has to be a uniform scaling of
-//! the compositor's layout (see `capture.rs`) and why the range must track it.
-//!
-//! Composite gestures release their own presses on error or client disconnect.
-//! Explicit key/button down requests can span calls. Other physical and
-//! virtual devices can send events at any time.
-
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -33,9 +20,6 @@ pub const POINTER_NAME: &str = "kmscua absolute pointer";
 pub const KEYBOARD_NAME: &str = "kmscua keyboard";
 pub const PEN_NAME: &str = "kmscua pen";
 
-/// Device names carry the seat so a udev rule can route them:
-/// `kmscua@<seat> absolute pointer`, `kmscua@<seat> keyboard`,
-/// `kmscua@<seat> pen`.
 pub fn device_names(seat: Option<&str>) -> (String, String, String) {
     match seat {
         Some(s) => (
@@ -52,11 +36,8 @@ pub fn device_names(seat: Option<&str>) -> (String, String, String) {
 }
 
 const KEY_MAX_CODE: u16 = 0x2ff;
-/// KEY_MICMUTE, the last plain keyboard code before the BTN_* ranges.
 const KEYBOARD_MAX_CODE: u16 = 248;
 
-/// One successful absolute motion. Keep only the latest, so a drag cannot
-/// leave a queue of old positions for the capture thread to measure against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Motion {
     pub position: (i32, i32),
@@ -65,7 +46,6 @@ pub struct Motion {
 
 #[derive(Default)]
 struct MotionState {
-    /// The ABS range expected by capture, or None without a reliable mapping.
     desktop: Option<Rect>,
     last: Option<Motion>,
 }
@@ -74,8 +54,6 @@ struct MotionState {
 pub struct MotionTracker(Arc<Mutex<MotionState>>);
 
 impl MotionTracker {
-    /// Serialize emission with layout invalidation. A failed or still
-    /// incorrectly ranged pointer must never provide a calibration sample.
     fn emit(&self, desktop: Rect, position: (i32, i32), send: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         state.last = None;
@@ -94,7 +72,6 @@ impl MotionTracker {
         self.0.lock().unwrap().last
     }
 
-    /// An injection may have arrived while the capture thread read the plane.
     pub fn consume(&self, motion: Motion) -> bool {
         let mut state = self.0.lock().unwrap();
         if state.last != Some(motion) {
@@ -105,9 +82,6 @@ impl MotionTracker {
     }
 }
 
-/// An empty interest mask still wakes on POLLHUP, POLLERR or POLLNVAL.
-/// Don't request POLLRDHUP: a caller may close its write half while
-/// continuing to wait for the response.
 fn wait(socket: Option<&UnixStream>, duration: Duration) -> Result<()> {
     let Some(socket) = socket else {
         if !duration.is_zero() {
@@ -153,12 +127,10 @@ pub struct Input<D = VirtualDevice> {
     motion: MotionTracker,
     client: Option<UnixStream>,
     held: Vec<Control>,
-    /// Pause between press and release, and between clicks.
     tap_ms: u64,
 }
 
 impl Input {
-    /// The uinput device names, as udev and the compositor see them.
     pub fn names(&self) -> (String, String, String) {
         let (pointer, keyboard, mut pen) = self.names.clone();
         if self.pen.is_none() {
@@ -172,10 +144,6 @@ impl Input {
         let pointer = build_pointer(&pointer_name, desktop)?;
         let pen = build_pen(&pen_name, desktop);
 
-        // KEY_ESC..=KEY_MICMUTE: every keyboard key including media keys, and
-        // nothing from the BTN_* ranges. Advertising joystick buttons makes
-        // udev tag the device ID_INPUT_JOYSTICK and libinput then ignores it
-        // as a keyboard (measured: Escape never arrived).
         let mut keys: AttributeSet<KeyCode> = AttributeSet::new();
         for code in 1..=KEYBOARD_MAX_CODE {
             keys.insert(KeyCode(code));
@@ -187,8 +155,6 @@ impl Input {
             .build()
             .context("create uinput keyboard")?;
 
-        // udev and libinput need a moment to bind the new devices; RustDesk
-        // measured ~400 ms. We pay it once, at start, never per request.
         sleep(Duration::from_millis(600));
 
         Ok(Self {
@@ -212,10 +178,6 @@ impl Input {
         self.motion.clone()
     }
 
-    /// Rebuild the pointer and pen for a new desktop rect. The ABS range is fixed at
-    /// device creation, so this is a new uinput device; the compositor binds
-    /// it like a freshly plugged mouse (the same ~600 ms as at start). The
-    /// keyboard is untouched. No-op when the rect is unchanged.
     pub fn set_desktop(&mut self, desktop: Rect) -> Result<()> {
         if desktop == self.desktop {
             return Ok(());
@@ -246,8 +208,6 @@ impl<D: Device> Input<D> {
         !self.held.is_empty()
     }
 
-    /// The requesting connection, for this request only. Poll it directly
-    /// during pauses so even a long hold is interrupted without a timer loop.
     pub fn watch(&mut self, socket: Option<UnixStream>) {
         self.client = socket;
     }
@@ -294,8 +254,6 @@ impl<D: Device> Input<D> {
             if self.held.contains(&control) {
                 return Ok(());
             }
-            // emit writes the event and SYN separately. Track a possible
-            // press before either write and forget it only on a successful up.
             self.held.push(control);
         }
         let (device, code) = match control {
@@ -308,7 +266,6 @@ impl<D: Device> Input<D> {
                 self.set(control, false)?;
                 return Err(e).context("emit key or button press");
             }
-            // Up is idempotent, including if only the final SYN failed.
             device.emit(&[event]).context("retry key or button release")?;
         }
         if !down {
@@ -317,8 +274,6 @@ impl<D: Device> Input<D> {
         Ok(())
     }
 
-    /// Nested scopes (e.g. a modified drag) release only the controls
-    /// they acquired. Never check cancellation before sending releases.
     fn with_pressed<T>(
         &mut self,
         controls: impl IntoIterator<Item = Control>,
@@ -365,7 +320,6 @@ impl<D: Device> Input<D> {
         self.with_pressed(codes.into_iter().map(Control::Key), Duration::from_millis(12), f)
     }
 
-    /// Hold a chord for `seconds`, then release. Bounded to 100 s.
     pub fn hold(&mut self, keys: &[String], seconds: f32) -> Result<()> {
         let secs = seconds.clamp(0.0, 100.0);
         self.with_modifiers(keys, |input| input.pause(Duration::from_secs_f32(secs)))
@@ -407,7 +361,6 @@ impl<D: Device> Input<D> {
         })
     }
 
-    /// Wheel detents; `dy > 0` scrolls down (content moves up).
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
         self.move_to(x, y)?;
         self.pause(Duration::from_millis(self.tap_ms))?;
@@ -423,7 +376,6 @@ impl<D: Device> Input<D> {
             self.pause(Duration::from_millis(15))?;
         }
         for _ in 0..dy.unsigned_abs().min(50) {
-            // REL_WHEEL positive is "up" in evdev.
             self.pointer
                 .emit(&[InputEvent::new_now(
                     EventType::RELATIVE.0,
@@ -436,7 +388,6 @@ impl<D: Device> Input<D> {
         Ok(())
     }
 
-    /// Press the chord in order, release in reverse. Always releases.
     pub fn combo(&mut self, keys: &[String]) -> Result<()> {
         if keys.is_empty() {
             bail!("empty key combo");
@@ -444,7 +395,6 @@ impl<D: Device> Input<D> {
         self.with_modifiers(keys, |input| input.pause(Duration::from_millis(input.tap_ms)))
     }
 
-    /// ASCII only. Returns the index of the first character it could not type.
     pub fn type_text(&mut self, text: &str, delay_ms: u32) -> Result<()> {
         let delay = Duration::from_millis(delay_ms.max(4) as u64);
         for (i, ch) in text.chars().enumerate() {
@@ -458,7 +408,6 @@ impl<D: Device> Input<D> {
         Ok(())
     }
 
-    /// One-pixel nudge and back, to wake a blanked output. Harmless otherwise.
     pub fn wake(&mut self) -> Result<()> {
         self.pause(Duration::ZERO)?;
         self.pointer
@@ -476,7 +425,6 @@ impl<D: Device> Input<D> {
         self.move_to(cx, cy)
     }
 
-    /// Release all controls owned by this virtual device on shutdown.
     pub fn release_all(&mut self) {
         if let Err(e) = self.release_since(0, Duration::ZERO) {
             log::warn!("shutdown: {e:#}");

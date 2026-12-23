@@ -1,6 +1,3 @@
-//! Convert a Skydive command to one complete gesture. Coordinates are bound to
-//! the selected scanout. The transport cannot send arbitrary cuad requests.
-
 use super::seat;
 use anyhow::{bail, ensure, Context, Result};
 use kmscua_mcp::{handedness, type_text_direct};
@@ -37,8 +34,6 @@ fn focus(_: &Runtime) -> Result<Focus> {
 
 type Point = (i32, i32);
 
-/// Desktop pixels, logical buttons and Linux key names. An omitted position
-/// requires a successful earlier gesture on the same display.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Gesture {
     Move {
@@ -55,7 +50,6 @@ pub(crate) enum Gesture {
         to: Point,
         button: Button,
     },
-    /// Wheel detents, positive right and down.
     Scroll {
         at: Option<Point>,
         dx: i32,
@@ -108,8 +102,6 @@ fn axis(value: f64, video: u32, desktop: u32, origin: i32) -> Result<i32> {
 }
 
 fn detents(px: Option<f64>) -> Result<i32> {
-    // OpenDyv uses 120 pixels per wheel tick, including a minimum tick for
-    // fractional scrolls. Apply the same gesture bound as the live controller.
     let px = px.unwrap_or_default();
     ensure!(px.abs() <= 6000.0, "scroll exceeds 50 wheel detents");
     let ticks = (px / 120.0).round() as i32;
@@ -213,7 +205,6 @@ impl Gesture {
                     (1..=256).contains(&text.chars().count()),
                     "expected 1-256 characters"
                 );
-                // Submitting or moving focus requires a separate guarded key.
                 ensure!(
                     !text.chars().any(char::is_control),
                     "control character in text"
@@ -337,15 +328,12 @@ impl<'a> Executor<'a> {
         })
     }
 
-    /// A takeover invalidates all implicit destinations.
     pub(crate) fn clear(&mut self) {
         self.cursor = None;
         self.target = None;
         self.observed = None;
     }
 
-    /// An unavailable focus token blocks keyboard input, but pointer
-    /// navigation and the GNOME launcher can still establish a target.
     pub(crate) fn observe(&mut self) {
         self.observed = self.target().ok().flatten();
     }
@@ -361,8 +349,6 @@ impl<'a> Executor<'a> {
         Ok((x, y))
     }
 
-    // Shell search may leave the underlying application marked active in
-    // AT-SPI. Verify the real overview immediately before each chunk.
     fn target(&self) -> Result<Option<Target>> {
         if self.gnome {
             #[cfg(feature = "dbus")]
@@ -481,7 +467,6 @@ impl Gesture {
             Self::Text(text) => {
                 for req in type_text_direct(text)? {
                     if let Request::Type { text, .. } = req {
-                        // These are physical US key positions, always ASCII.
                         for chunk in text.as_bytes().chunks(16) {
                             send(Request::Type {
                                 text: std::str::from_utf8(chunk)?.into(),
@@ -496,8 +481,6 @@ impl Gesture {
             }
             Self::Keys(keys) => {
                 send(Request::KeyCombo { keys: keys.clone() })?;
-                // After opening Activities, never type into the previous app
-                // while waiting for the shell to finish taking focus.
                 e.target = if launcher && target != Some(Target::Overview) {
                     Some(Target::Overview)
                 } else if (keys.len() == 1
@@ -515,8 +498,6 @@ impl Gesture {
     }
 }
 
-// A dropped request socket tells cuad to unwind its own held inputs. Poll the
-// cancellation flag even while waiting for a partially received frame.
 fn guarded(
     mut socket: UnixStream,
     revision: u64,
@@ -728,7 +709,6 @@ mod tests {
             cancelled.store(true, Ordering::Release);
             let error = worker.join().unwrap().unwrap_err();
             assert!(format!("{error:#}").contains("cancelled"));
-            // Unread reply bytes cause a reset instead of a clean EOF.
             match server.read(&mut [0]) {
                 Ok(n) => assert_eq!(n, 0),
                 Err(err) => assert_eq!(err.kind(), io::ErrorKind::ConnectionReset),

@@ -1,27 +1,3 @@
-//! Scanout capture through libdrmtap, one context per CRTC, stitched into a
-//! single desktop image with the hardware cursor composited in.
-//!
-//! DRM knows each CRTC's mode and nothing about where the monitors sit next
-//! to each other: compositors give every CRTC its own framebuffer, so every
-//! display reports offset (0,0). The layout lives in the compositor, and
-//! `cua layout` pushes it here ([`Capturer::set_layout`]). From it every
-//! display gets a rectangle in *desktop space*, the one space screenshots and
-//! input share: the primary display is 1:1 with its scanout, the others are
-//! resampled by the ratio of their pixel densities. With one display, or
-//! before a layout arrives, desktop space is the primary scanout, so the
-//! single-display case is unchanged.
-//!
-//! Why desktop space is a uniform scaling of the compositor's logical layout:
-//! compositors map an absolute pointer device's range linearly across the
-//! whole logical desktop. Setting the uinput range to desktop space therefore
-//! makes `ABS(x, y)` land on desktop pixel `(x, y)`, the pixel the screenshot
-//! shows, on every monitor at once.
-//!
-//! The cursor is not in the scanout: it sits on its own KMS plane, visible on
-//! exactly one CRTC at a time. Frame bytes come back from libdrmtap as
-//! little-endian BGRX (DRM `XR24`), cursor pixels as premultiplied ARGB8888,
-//! both B,G,R,(A) in memory.
-
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
@@ -33,14 +9,13 @@ use libdrmtap::{Config, DrmTap};
 use crate::input::MotionTracker;
 mod hotspot;
 
-const FOURCC_XR24: u32 = 0x3432_5258; // 'XR24' BGRX little-endian
-const FOURCC_AR24: u32 = 0x3432_5241; // 'AR24' BGRA
-const FOURCC_XB24: u32 = 0x3432_4258; // 'XB24' RGBX
-const FOURCC_AB24: u32 = 0x3432_4241; // 'AB24' RGBA
+const FOURCC_XR24: u32 = 0x3432_5258;
+const FOURCC_AR24: u32 = 0x3432_5241;
+const FOURCC_XB24: u32 = 0x3432_4258;
+const FOURCC_AB24: u32 = 0x3432_4241;
 
 pub const LAYOUT_COMPOSITOR: &str = "compositor";
 
-/// One CRTC: its capture context and where it sits in desktop space.
 struct Head {
     tap: DrmTap,
     info: DisplayInfo,
@@ -48,14 +23,10 @@ struct Head {
 }
 
 impl Head {
-    /// Keep the cursor origin unchanged for compositing. The learned hotspot
-    /// affects only where the pointer is reported inside the sprite.
     fn read_cursor(&mut self, tracker: &MotionTracker) -> Result<(libdrmtap::Cursor, CursorInfo)> {
         let motion = tracker.latest();
         let c = self.tap.get_cursor().map_err(|e| anyhow!("get_cursor({}): {e}", self.info.name))?;
         let mut info = cursor_info(&c);
-        // The direct path marks missing properties. Older helpers have no
-        // such marker, so treat even their (0, 0) answer as authoritative.
         if c.visible() && (c.hot_x(), c.hot_y()) == (-1, -1) {
             if let (Some(px), Some(d)) = (c.pixels(), self.info.desktop) {
                 let size = (self.info.width, self.info.height);
@@ -74,14 +45,12 @@ impl Head {
 pub struct Capturer {
     device: Option<String>,
     helper: Option<String>,
-    /// `--crtc`: capture only this CRTC. 0 = every active one.
     only_crtc: u32,
     retry_hotplug: bool,
     heads: Vec<Head>,
     primary: usize,
     cursor_ok: bool,
     gpu_driver: Option<String>,
-    /// The layout last pushed; re-applied after a hotplug re-enumeration.
     monitors: Vec<LayoutMonitor>,
     layout: Option<String>,
     motion: MotionTracker,
@@ -116,10 +85,6 @@ impl Capturer {
         DrmTap::open(Some(cfg)).map_err(|e| anyhow!("drmtap_open(crtc {crtc_id}): {e}"))
     }
 
-    /// Enumerate the active CRTCs and open one context on each. The first
-    /// context only enumerates: libdrmtap's auto-selection (crtc 0) takes
-    /// the first active CRTC, which on a two-monitor desktop is as likely the
-    /// side monitor as the main one, so every head is opened by explicit id.
     fn open_heads(&mut self) -> Result<()> {
         let mut probe = self.open_tap(self.only_crtc)?;
         self.gpu_driver = probe.gpu_driver();
@@ -141,8 +106,6 @@ impl Capturer {
                     continue;
                 }
             };
-            // Pre-warm: the first grab pays for EGL context and detile setup
-            // (44 ms measured on the Orin); nobody should pay that on a request.
             match tap.grab_mapped() {
                 Ok(frame) => log::info!(
                     "{}: {}x{} stride={} fourcc={:#x} modifier={:#x}",
@@ -176,10 +139,6 @@ impl Capturer {
         if heads.is_empty() {
             bail!("no active display");
         }
-        // A new context has no topology hash yet, so its first
-        // `displays_changed()` answers "changed" whatever the state. Prime it
-        // now, or every later check would re-enumerate (and re-open fresh,
-        // unprimed contexts: a loop).
         for h in &mut heads {
             let _ = h.tap.displays_changed();
         }
@@ -195,8 +154,6 @@ impl Capturer {
         Ok(())
     }
 
-    /// Single-display default: the first head is desktop space, nothing
-    /// else is placed.
     fn apply_default(&mut self) {
         for (i, h) in self.heads.iter_mut().enumerate() {
             h.info.scale = 1.0;
@@ -220,7 +177,6 @@ impl Capturer {
         }
     }
 
-    /// Place the heads from the compositor's layout. Returns the desktop rect.
     pub fn set_layout(&mut self, monitors: Vec<LayoutMonitor>) -> Result<Rect> {
         if monitors.is_empty() {
             self.apply_default();
@@ -272,7 +228,6 @@ impl Capturer {
     }
 
     fn reset_motion(&mut self) {
-        // A partial desktop can map an ABS point to the wrong output.
         let complete = self.heads.iter().all(|h| h.info.desktop.is_some());
         let desktop = if complete { self.desktop_rect().ok() } else { None };
         self.invalidate_hotspots(desktop);
@@ -289,9 +244,6 @@ impl Capturer {
         self.motion.latest().is_some_and(|m| m.at.elapsed() <= hotspot::MAX_AGE)
     }
 
-    /// Re-enumerate after a monitor was plugged, unplugged or re-moded.
-    /// Returns true when the heads were rebuilt (the desktop rect may have
-    /// changed and the pointer range must follow).
     pub fn check_hotplug(&mut self) -> Result<bool> {
         let changed = self.heads.get_mut(self.primary).map(|h| h.tap.displays_changed()).unwrap_or(false);
         if !changed && !self.retry_hotplug {
@@ -299,8 +251,6 @@ impl Capturer {
         }
         log::info!("display topology changed, re-enumerating");
         self.invalidate_hotspots(None);
-        // displays_changed updates its topology hash before we can reopen.
-        // A failed enumeration must not make the next check report success.
         self.retry_hotplug = true;
         self.open_heads()?;
         self.retry_hotplug = false;
@@ -319,13 +269,10 @@ impl Capturer {
         Ok(self.heads.iter().map(|h| h.info.clone()).collect())
     }
 
-    /// Union of the placed displays, in desktop pixels.
     pub fn desktop_rect(&mut self) -> Result<Rect> {
         union(self.heads.iter().filter_map(|h| h.info.desktop)).ok_or_else(|| anyhow!("no placed display"))
     }
 
-    /// Where the cursor is, in desktop pixels: the one CRTC showing it, or
-    /// the primary's (invisible) plane when none does.
     pub fn cursor(&mut self) -> Result<CursorInfo> {
         let mut hidden = None;
         let primary = self.primary;
@@ -343,8 +290,6 @@ impl Capturer {
         hidden.ok_or_else(|| anyhow!("no placed display"))
     }
 
-    /// Grab one frame of every display the region touches, composite each
-    /// one's cursor, resample it into desktop space and paste.
     pub fn grab(&mut self, with_cursor: bool, region: Option<Rect>) -> Result<Shot> {
         let t0 = Instant::now();
         let desktop = self.desktop_rect()?;
@@ -359,9 +304,6 @@ impl Capturer {
             let Some(d) = h.info.desktop else { continue };
             let Some(inter) = intersect(region, d) else { continue };
             let (w, hgt) = (h.info.width, h.info.height);
-            // The native sub-rect covering `inter`; floor/ceil so a fractional
-            // scale never leaves a gap. The resampled piece is sized to `inter`,
-            // which shifts it by under one desktop pixel on a scaled display.
             let fx = w as f64 / d.width as f64;
             let fy = hgt as f64 / d.height as f64;
             let nx0 = (((inter.x - d.x) as f64) * fx).floor().max(0.0) as u32;
@@ -403,7 +345,6 @@ impl Capturer {
         })
     }
 
-    /// Export the primary head for conversion on the GPU that owns it.
     pub fn export(&mut self) -> Result<(libdrmtap::ExportedFrame, Option<String>, Rect)> {
         let head = self.heads.get_mut(self.primary).ok_or_else(|| anyhow!("no display"))?;
         let region = head.info.desktop.ok_or_else(|| anyhow!("primary head is not placed"))?;
@@ -414,7 +355,6 @@ impl Capturer {
         Ok((frame, head.tap.render_node(), region))
     }
 
-    /// Grab and encode. `max_side` bounds the longest side of the result.
     pub fn screenshot(
         &mut self,
         with_cursor: bool,
@@ -427,7 +367,6 @@ impl Capturer {
     }
 }
 
-/// Grab one frame of a CRTC and convert `rect` of it to RGBA.
 fn grab_native(tap: &mut DrmTap, name: &str, rect: Rect) -> Result<RgbaImage> {
     let frame = tap.grab_mapped().map_err(|e| anyhow!("grab_mapped({name}): {e}"))?;
     let (fw, fh, stride) = (frame.width(), frame.height(), frame.stride() as usize);
@@ -439,7 +378,6 @@ fn grab_native(tap: &mut DrmTap, name: &str, rect: Rect) -> Result<RgbaImage> {
         FOURCC_XB24 | FOURCC_AB24 => false,
         other => bail!("unsupported scanout fourcc {other:#x}"),
     };
-    // The mode can change under us between enumeration and grab.
     let rect = clamp_rect(rect, fw, fh).ok_or_else(|| anyhow!("region outside the {name} scanout"))?;
     let mut rgba = RgbaImage::new(rect.width, rect.height);
     let out = rgba.as_mut();
@@ -470,7 +408,6 @@ fn cursor_info(c: &libdrmtap::Cursor) -> CursorInfo {
         visible: c.visible(),
         x: c.x(),
         y: c.y(),
-        // The build patch marks absent driver properties with -1 internally.
         hot_x: c.hot_x().max(0),
         hot_y: c.hot_y().max(0),
         width: c.width(),
@@ -478,7 +415,6 @@ fn cursor_info(c: &libdrmtap::Cursor) -> CursorInfo {
     }
 }
 
-/// A cursor read on one CRTC, moved into desktop space.
 fn to_desktop(c: &CursorInfo, d: &Rect, scan_w: u32, scan_h: u32) -> CursorInfo {
     let fx = d.width as f64 / scan_w.max(1) as f64;
     let fy = d.height as f64 / scan_h.max(1) as f64;
@@ -488,15 +424,12 @@ fn to_desktop(c: &CursorInfo, d: &Rect, scan_w: u32, scan_h: u32) -> CursorInfo 
         visible: c.visible,
         x: d.x + sx(c.x),
         y: d.y + sy(c.y),
-        // Scale the actual pointer point once, avoiding two rounding errors.
         hot_x: sx(c.x.saturating_add(c.hot_x)) - sx(c.x),
         hot_y: sy(c.y.saturating_add(c.hot_y)) - sy(c.y),
         width: ((c.width as f64 * fx).round() as u32).max(1),
         height: ((c.height as f64 * fy).round() as u32).max(1),
     }
 }
-
-// ---------- layout planning (pure, tested below) ----------
 
 pub struct HeadMode {
     pub name: String,
@@ -506,18 +439,13 @@ pub struct HeadMode {
 
 pub struct Plan {
     pub primary: usize,
-    /// Per head, in the heads' order.
     pub placement: Vec<Option<Rect>>,
 }
 
-/// Match the compositor's monitors to the DRM heads and scale the layout so
-/// the primary head is 1:1. Heads the layout does not mention stay unplaced;
-/// monitors with no head are ignored with a warning.
 pub fn plan_layout(heads: &[HeadMode], monitors: &[LayoutMonitor]) -> Result<Plan> {
     if heads.is_empty() {
         bail!("no active display");
     }
-    // head index -> monitor index
     let mut pair: Vec<Option<usize>> = vec![None; heads.len()];
     let mut used = vec![false; monitors.len()];
     for (hi, h) in heads.iter().enumerate() {
@@ -527,7 +455,6 @@ pub fn plan_layout(heads: &[HeadMode], monitors: &[LayoutMonitor]) -> Result<Pla
             used[mi] = true;
         }
     }
-    // One head and one monitor left over: they are each other's.
     let free_heads: Vec<usize> = (0..heads.len()).filter(|&i| pair[i].is_none()).collect();
     let free_mons: Vec<usize> = (0..monitors.len()).filter(|&i| !used[i]).collect();
     if free_heads.len() == 1 && free_mons.len() == 1 {
@@ -595,8 +522,6 @@ pub fn plan_layout(heads: &[HeadMode], monitors: &[LayoutMonitor]) -> Result<Pla
     Ok(Plan { primary, placement })
 }
 
-/// The kernel says "HDMI-A-1" where Mutter and xrandr say "HDMI-1"; every
-/// other connector type is spelled the same on both sides.
 pub fn connector_key(name: &str) -> String {
     let n = name.trim().to_ascii_uppercase();
     match n.strip_prefix("HDMI-A-") {
@@ -638,8 +563,6 @@ mod tests {
         LayoutMonitor { connector: c.into(), x, y, width: w, height: h, primary }
     }
 
-    /// The machine this was written on: a 4K 32" at 1.25x as primary and a
-    /// 4K 18" at 1.667x to its right, as Mutter reports them in logical px.
     #[test]
     fn two_scales_primary_is_one_to_one() {
         let heads = [head("HDMI-A-1", 3840, 2160), head("DP-2", 3840, 2160)];
@@ -647,12 +570,9 @@ mod tests {
         let p = plan_layout(&heads, &mons).unwrap();
         assert_eq!(p.primary, 1);
         assert_eq!(p.placement[1], Some(Rect { x: 0, y: 0, width: 3840, height: 2160 }));
-        // k = 3840/3072 = 1.25: the side monitor is 2304*1.25 = 2880 wide at x 3840.
         assert_eq!(p.placement[0], Some(Rect { x: 3840, y: 0, width: 2880, height: 1620 }));
     }
 
-    /// xrandr under Xwayland reports the same layout at a uniform 2x; the
-    /// result must not change.
     #[test]
     fn uniform_scale_of_the_layout_is_irrelevant() {
         let heads = [head("HDMI-A-1", 3840, 2160), head("DP-2", 3840, 2160)];
@@ -679,7 +599,6 @@ mod tests {
 
     #[test]
     fn leftover_pair_matches_by_elimination() {
-        // The proprietary X driver spells connectors its own way.
         let heads = [head("DP-2", 3840, 2160), head("HDMI-A-1", 3840, 2160)];
         let mons = [mon("DP-2", 0, 0, 3840, 2160, true), mon("HDMI-0", 3840, 0, 3840, 2160, false)];
         let p = plan_layout(&heads, &mons).unwrap();
@@ -690,7 +609,6 @@ mod tests {
     fn unmentioned_head_stays_unplaced_and_unknown_monitor_is_ignored() {
         let heads = [head("DP-1", 1920, 1080), head("DP-2", 1920, 1080), head("DP-3", 1920, 1080)];
         let mons = [mon("DP-1", 0, 0, 1920, 1080, true), mon("VGA-1", 1920, 0, 1024, 768, false)];
-        // Two free heads, one free monitor: no elimination.
         let p = plan_layout(&heads, &mons).unwrap();
         assert_eq!(p.placement[1], None);
         assert_eq!(p.placement[2], None);
@@ -704,7 +622,6 @@ mod tests {
 
     #[test]
     fn nothing_matches_is_an_error() {
-        // Two of each and no name in common: elimination cannot pair them.
         let heads = [head("DP-1", 1920, 1080), head("DP-2", 1920, 1080)];
         let mons = [mon("HDMI-1", 0, 0, 1920, 1080, true), mon("HDMI-2", 1920, 0, 1920, 1080, false)];
         assert!(plan_layout(&heads, &mons).is_err());

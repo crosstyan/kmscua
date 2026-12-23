@@ -1,5 +1,3 @@
-//! opendyv drops unparseable messages before they reach its event receiver.
-//! Count them without enabling transport logs, which can include SDP.
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use tracing::{Event, Metadata, Subscriber, field, span};
 

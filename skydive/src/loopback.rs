@@ -1,4 +1,3 @@
-//! Offline WebRTC answerer. Only the server's decisions are scripted.
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -35,7 +34,6 @@ impl PeerConnectionEventHandler for Events {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        // The driver queues the first RTP packet after this callback returns.
         if track
             .codings()
             .await
@@ -196,7 +194,6 @@ async fn simulate(
         Scenario::SetupOnly => 0,
         #[cfg(test)]
         Scenario::RejectPlatform => {
-            // A service error can be the first and only channel message.
             dc.send_text(r#"{"type":"error","error":{"code":"invalid_value","message":"Invalid value for session.computer.platform for private@example.com"}}"#).await?;
             sleep(Duration::from_millis(200)).await;
             return Ok(());
@@ -205,7 +202,6 @@ async fn simulate(
     dc.send_text(r#"{"type":"session.created","session":{"id":"offline"}}"#)
         .await?;
     if frames == 0 {
-        // The probe closes after verifying session.created. Never request media.
         while let Some(event) = dc.poll().await {
             match event {
                 DataChannelEvent::OnClose | DataChannelEvent::OnClosing => break,
@@ -226,7 +222,6 @@ async fn simulate(
     );
 
     let track = tracks.recv().await.context("missing H.264 track")?;
-    // The last packet of each H.264 access unit carries the RTP marker.
     let mut timestamps = std::collections::HashSet::new();
     while timestamps.len() < usize::from(frames) {
         match track.poll().await {

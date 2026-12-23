@@ -16,8 +16,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
 
-MAX_FRAME = 80 << 20  # Same limit as PrivateDesktop for a 4096 x 4096 PNG.
-
+MAX_FRAME = 80 << 20
 
 def capture(path, inode):
     if path.lstat().st_ino != inode:
@@ -32,7 +31,6 @@ def capture(path, inode):
     if len(png) > MAX_FRAME:
         raise RuntimeError("oversized preview")
     return Gdk.Texture.new_from_bytes(GLib.Bytes.new(png))
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -68,7 +66,6 @@ def main():
         window.fullscreen_on_monitor(monitor)
         monitor.connect("invalidate", lambda *_: loop.quit())
 
-    # Keep one frame in flight so slow captures never build up a backlog.
     ready = threading.Event()
     failed = False
 
@@ -98,7 +95,6 @@ def main():
     threading.Thread(target=watch, daemon=True).start()
     loop.run()
     return int(failed)
-
 
 if __name__ == "__main__":
     try:

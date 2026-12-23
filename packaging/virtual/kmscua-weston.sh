@@ -1,7 +1,4 @@
 #!/bin/sh
-# Start weston on the vkms card for the kmscua virtual desktop.
-# Runs as the desktop's user (group kmscua for the seat's input devices, video
-# for the card). libseat's noop backend opens devices directly, no logind, no VT.
 set -eu
 card=$(basename "$(readlink -f /dev/dri/by-path/platform-vkms-card)")
 [ -n "$card" ] || { echo "vkms card not found (modprobe vkms?)" >&2; exit 1; }

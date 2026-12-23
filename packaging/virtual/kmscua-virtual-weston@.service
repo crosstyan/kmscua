@@ -2,8 +2,6 @@
 Description=kmscua virtual desktop: weston on vkms for %i
 Documentation=https://github.com/crosstyan/kmscua
 After=systemd-udevd.service systemd-modules-load.service
-# The socket lives at /run/kmscua-virtual/wayland/wayland-0; clients set
-# WAYLAND_DISPLAY to that absolute path.
 
 [Service]
 Type=simple

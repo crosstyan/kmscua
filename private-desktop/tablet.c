@@ -1,5 +1,3 @@
-// Private Sway only. Wayland tablet-v2 delivers events to clients but has no
-// virtual tablet input protocol, so add one input backend at wlroots startup.
 #define _GNU_SOURCE
 #define WLR_USE_UNSTABLE
 #include <dlfcn.h>
@@ -70,8 +68,6 @@ static bool position(double x, double y, double tx, double ty) {
            tx >= -90 && tx <= 90 && ty >= -90 && ty <= 90;
 }
 
-// tablet.py paces the packets. X, Y and pressure are normalized, tilt is
-// in degrees. A malformed packet or lost channel ends the current stroke.
 static bool event(const char *packet) {
     char name[7], extra;
     double x, y, p, tx, ty;
@@ -164,7 +160,6 @@ static void tool_init(struct wlr_tablet_tool *tool, enum wlr_tablet_tool_type ty
     wl_signal_init(&tool->events.destroy);
 }
 
-// Consume the launcher-only environment before Sway can start any children.
 __attribute__((constructor)) static void take_channel(void) {
     const char *value = getenv("KMSCUA_TABLET_FD");
     if (!value)

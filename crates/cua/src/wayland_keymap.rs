@@ -1,9 +1,3 @@
-//! Read the Wayland seat's XKB map without opening a surface or taking focus.
-//! Re-query for each typing operation so layout changes affect long-lived MCP
-//! sessions. Only the unprivileged client connects to the user's session.
-//! KMSCUA_WAYLAND_SEAT selects the wl_seat whose keymap to read. It does
-//! not change which seat receives events from the daemon's uinput devices.
-
 use std::{
     collections::HashMap,
     fs::File,
@@ -105,17 +99,15 @@ impl Probe {
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut probe = Self::default();
         conn.display().get_registry(&qh, ());
-        probe.sync(&conn, &mut queue, deadline)?; // globals
-        probe.sync(&conn, &mut queue, deadline)?; // seat names and capabilities, in either order
+        probe.sync(&conn, &mut queue, deadline)?;
+        probe.sync(&conn, &mut queue, deadline)?;
         let seat = probe.keyboard(requested)?.proxy.clone();
         seat.get_keyboard(&qh, ());
-        probe.sync(&conn, &mut queue, deadline)?; // keymap and optional modifiers
+        probe.sync(&conn, &mut queue, deadline)?;
         ensure!(probe.keyboard(requested)?.proxy == seat, "Wayland keyboard changed during query");
         Ok(probe)
     }
 
-    // EventQueue::roundtrip has no deadline. A stopped compositor must not
-    // hang a client that can still talk to cuad.
     fn sync(&mut self, conn: &Connection, queue: &mut EventQueue<Self>, deadline: Instant) -> Result<()> {
         self.synced = false;
         conn.display().sync(&queue.handle(), ());
@@ -209,7 +201,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                 fd,
                 size,
             } if (1..=4 * 1024 * 1024).contains(&size) => {
-                // Read the bounded file rather than mapping a compositor-owned fd.
                 let mut text = vec![0; size as usize];
                 s.keymap = File::from(fd).read_exact_at(&mut text, 0).ok().map(|()| text);
             }
@@ -229,15 +220,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
     }
 }
 
-// The characters Request::Type uses to produce the physical keys in each
-// evdev row. XKB's evdev keycodes are offset by eight from Linux input codes.
 const ROWS: &[(u32, &[u8], &[u8])] = &[
     (2, b"1234567890-=", b"!@#$%^&*()_+"),
     (16, b"qwertyuiop[]", b"QWERTYUIOP{}"),
     (30, b"asdfghjkl;'`", b"ASDFGHJKL:\"~"),
     (43, b"\\zxcvbnm,./", b"|ZXCVBNM<>?"),
     (57, b" ", b" "),
-    (86, b"\0", b"\0"), // ISO 102nd, no US equivalent
+    (86, b"\0", b"\0"),
 ];
 
 struct Keyboard<'a> {
@@ -248,15 +237,12 @@ struct Keyboard<'a> {
 
 impl Drop for Keyboard<'_> {
     fn drop(&mut self) {
-        // SAFETY: this instance owns exactly one reference.
         unsafe { (self.lib.xkb_state_unref)(self.state) }
     }
 }
 
 impl<'a> Keyboard<'a> {
     fn compile(lib: &'a xkb::XkbCommon, text: &[u8]) -> Result<Self> {
-        // SAFETY: the input lives through the compile call. Each returned
-        // handle is checked and holds its own reference to its parent.
         unsafe {
             let ctx = (lib.xkb_context_new)(xkb::xkb_context_flags::XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
             ensure!(!ctx.is_null(), "could not create XKB context");
@@ -279,12 +265,10 @@ impl<'a> Keyboard<'a> {
     }
 
     fn key(&self, code: u32) -> u32 {
-        // SAFETY: self keeps the XKB state and its keymap alive.
         unsafe { (self.lib.xkb_state_key_get_one_sym)(self.state, code + 8) }
     }
 
     fn select(&mut self, group: u32, locked: u32, pressed: u32) {
-        // SAFETY: the XKB state is valid and exclusively owned.
         unsafe { (self.lib.xkb_state_update_mask)(self.state, pressed, 0, locked, 0, 0, group) };
     }
 
@@ -299,13 +283,11 @@ impl<'a> Keyboard<'a> {
             if (shift && !has_shift) || (altgr && !has_altgr) {
                 continue;
             }
-            // XKB core modifier bits: Shift and Mod5 (AltGr).
             let mods = u32::from(shift) | (u32::from(altgr) << 7);
             self.select(group, locked, mods);
             for &(start, normal, shifted) in ROWS {
                 for (i, (&base, &upper)) in normal.iter().zip(shifted).enumerate() {
                     let sym = self.key(start + i as u32);
-                    // SAFETY: the conversion accepts any keysym, returning 0 for non-text keys.
                     let code = unsafe { (self.lib.xkb_keysym_to_utf32)(sym) };
                     let Some(ch) = char::from_u32(code).filter(|c| !c.is_control()) else {
                         continue;
@@ -334,7 +316,6 @@ impl<'a> Keyboard<'a> {
                 }
             }
         }
-        // Some non-Latin layouts rely on the physical US shortcut.
         result.paste_key.get_or_insert_with(|| "ctrl+v".into());
         result
     }
@@ -345,9 +326,6 @@ fn map_keys(lib: &xkb::XkbCommon, text: &[u8], group: Option<u32>, locked: u32) 
     let first = group.unwrap_or(0);
     ensure!(first < keyboard.groups, "invalid Wayland keyboard group");
     let mut result = keyboard.mapping(first, locked);
-    // An unfocused wl_keyboard need not get a modifiers event. In that
-    // case only trust strokes that agree across groups. Never switch the
-    // user's input source to type a character.
     if group.is_none() {
         for g in 1..keyboard.groups {
             let other = keyboard.mapping(g, locked);
@@ -472,7 +450,6 @@ mod tests {
 
     #[test]
     fn wayland_keyboard_requires_one_exact_match() {
-        // Exercise both event orders over a local connection without a compositor.
         let (stream, _peer) = UnixStream::pair().unwrap();
         let conn = Connection::from_socket(stream).unwrap();
         let queue = conn.new_event_queue::<Probe>();

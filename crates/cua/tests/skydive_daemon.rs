@@ -1,7 +1,3 @@
-//! End-to-end loopback UDS daemon test for `cua skydive serve` / `send` /
-//! `pause` / `resume` / `stop` / `status` / `shutdown` and `--idle-ttl`
-//! auto-standby using the real `cua-skydive` WebRTC loopback helper.
-
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -114,7 +110,6 @@ fn idle_standby_daemon_lifecycle_warm_reuse_pause_stop_idle_ttl_and_shutdown() {
             .unwrap(),
     );
 
-    // Wait for daemon socket to come online.
     let start_deadline = Instant::now() + Duration::from_secs(5);
     while !sock.exists() {
         assert!(
@@ -126,14 +121,12 @@ fn idle_standby_daemon_lifecycle_warm_reuse_pause_stop_idle_ttl_and_shutdown() {
         thread::sleep(Duration::from_millis(25));
     }
 
-    // 1. Starts in 0-FPS standby with 0 sessions started.
     let st = status_json(&sock);
     assert_eq!(st["state"], "standby", "{st}");
     assert_eq!(st["sessions_started"], 0, "{st}");
     assert_eq!(st["source"], "synthetic", "{st}");
     assert_eq!(st["idle_ttl_secs"], 2, "{st}");
 
-    // 2. First `send` wakes daemon into a warm running session.
     let out = run_ctl(&sock, &["send", "first"]);
     assert!(out.status.success(), "{out:?}");
     let st = status_json(&sock);
@@ -141,10 +134,8 @@ fn idle_standby_daemon_lifecycle_warm_reuse_pause_stop_idle_ttl_and_shutdown() {
     assert_eq!(st["sessions_started"], 1, "{st}");
     assert_eq!(st["prompt"], "first", "{st}");
 
-    // Let the loopback WebRTC handshake settle before sending follow-up.
     thread::sleep(Duration::from_millis(400));
 
-    // 3. Second `send` reuses the SAME warm session (sessions_started stays 1!).
     let out = run_ctl(&sock, &["send", "second"]);
     assert!(out.status.success(), "{out:?}");
     let st = status_json(&sock);
@@ -152,7 +143,6 @@ fn idle_standby_daemon_lifecycle_warm_reuse_pause_stop_idle_ttl_and_shutdown() {
     assert_eq!(st["sessions_started"], 1, "{st}");
     assert_eq!(st["prompt"], "second", "{st}");
 
-    // 4. Pause -> status paused -> resume "third" -> running -> stop -> standby.
     let out = run_ctl(&sock, &["pause"]);
     assert!(out.status.success(), "{out:?}");
     let st = status_json(&sock);
@@ -171,7 +161,6 @@ fn idle_standby_daemon_lifecycle_warm_reuse_pause_stop_idle_ttl_and_shutdown() {
     assert!(st["prompt"].is_null(), "{st}");
     assert_eq!(st["sessions_started"], 1, "{st}");
 
-    // 5. Wake again and verify automatic return to standby after --idle-ttl 2.
     let out = run_ctl(&sock, &["send", "idle test"]);
     assert!(out.status.success(), "{out:?}");
     let st = status_json(&sock);
@@ -193,7 +182,6 @@ fn idle_standby_daemon_lifecycle_warm_reuse_pause_stop_idle_ttl_and_shutdown() {
         thread::sleep(Duration::from_millis(200));
     }
 
-    // 6. Shutdown exits 0 cleanly and unlinks the socket file.
     let out = run_ctl(&sock, &["shutdown"]);
     assert!(out.status.success(), "{out:?}");
     let exit_deadline = Instant::now() + Duration::from_secs(5);

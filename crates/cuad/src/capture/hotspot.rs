@@ -1,7 +1,3 @@
-//! Passive calibration for KMS cursor planes without HOTSPOT_X/Y.
-//! Each head has its own cache. Measurements use native scanout pixels,
-//! regardless of the crop, desktop origin or screenshot scale.
-
 use std::collections::{hash_map::DefaultHasher, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -10,8 +6,6 @@ use kmscua_proto::{CursorInfo, Rect};
 
 use crate::input::{Motion, MotionTracker};
 
-// Allow time for the compositor to consume the ABS event, then require a
-// second read of the same sprite at the same origin before taking a sample.
 pub(super) const LAG: Duration = Duration::from_millis(35);
 const STABLE: Duration = Duration::from_millis(20);
 pub(super) const MAX_AGE: Duration = Duration::from_millis(350);
@@ -140,8 +134,6 @@ impl Calibration {
 }
 
 impl Reading {
-    /// Map the injected desktop position into this head. Discard samples
-    /// outside its placement, or when the point misses the entire sprite.
     fn offset(&self, desktop: Rect, native: (u32, u32)) -> Option<Point> {
         let axis = |position: i32, origin: i32, size: u32, scan: u32, plane: i32, width: u32| {
             let local = i64::from(position) - i64::from(origin);

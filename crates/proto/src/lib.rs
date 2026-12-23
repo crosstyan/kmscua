@@ -1,17 +1,3 @@
-//! Wire protocol between `cua` (unprivileged, in the user session) and `cuad`
-//! (root, owns the DRM scanout and the uinput devices).
-//!
-//! Framing, both directions: `u32` little-endian length, then that many bytes
-//! of JSON. A response may carry a binary payload after its JSON header; the
-//! header's `bytes` field says how many bytes follow.
-//!
-//! Every coordinate in this protocol is a desktop pixel: the same space the
-//! screenshot is in. With one display, desktop pixels are its scanout pixels.
-//! With several, the daemon places each display's scanout in one desktop
-//! space ([`DisplayInfo::desktop`]) using the layout `SetLayout` pushes to it;
-//! the primary display stays 1:1 and the others are resampled by their own
-//! factor. There is no logical/physical scale anywhere else.
-
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -60,7 +46,6 @@ pub struct Rect {
     pub height: u32,
 }
 
-/// One sample of a stylus stroke: desktop pixel, pressure 0..1, tilt -64..63.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PenPoint {
     pub x: i32,
@@ -73,7 +58,6 @@ pub struct PenPoint {
     pub tilt_y: i32,
 }
 
-/// Bound daemon work per gesture, including requests sent directly over the socket.
 pub const MAX_PEN_POINTS: usize = 1024;
 
 impl PenPoint {
@@ -111,40 +95,23 @@ fn half() -> f32 {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping,
-    /// Daemon status: backend, displays, uinput devices, uptime.
     Status,
     Displays,
-    /// Upgrade the connection to a cursorless primary-output DMA-BUF stream.
-    /// Use kmscua_stream::Stream for the handshake and subsequent FD transfer.
     Stream { fps: u8 },
-    /// Watch seat0 once on a dedicated connection. A normal success header
-    /// with payload [0] means armed. One raw byte [1] means activity.
-    /// Any error or EOF also requires the controller to stop. Reconnect
-    /// to re-arm. No raw input events cross the socket.
     ActivityWatch,
-    /// Perform one complete input gesture only if the display layout still
-    /// matches the screenshot. Older daemons reject this entire request.
     Guarded { layout_rev: u64, action: Box<Request> },
-    /// One frame of the scanout with the hardware cursor composited in.
     Screenshot {
-        /// Upper bound on the longest side of the returned image. The
-        /// daemon downscales by an integer factor, so 3840 -> 1920 for 1920
-        /// and 3840 -> 1280 for 1568. None = native.
         #[serde(default)]
         max_side: Option<u32>,
         #[serde(default)]
         format: ImageFormat,
-        /// JPEG quality 1-100 (ignored for PNG).
         #[serde(default)]
         quality: Option<u8>,
-        /// Composite the cursor (default true).
         #[serde(default)]
         cursor: Option<bool>,
-        /// Crop to this desktop rect before resizing.
         #[serde(default)]
         region: Option<Rect>,
     },
-    /// Where the hardware cursor is right now, in desktop pixels.
     Cursor,
     PointerMove {
         x: i32,
@@ -161,7 +128,6 @@ pub enum Request {
         button: Button,
         #[serde(default = "one")]
         count: u32,
-        /// Key names held for the duration of the click, e.g. ["ctrl","shift"].
         #[serde(default)]
         modifiers: Vec<String>,
     },
@@ -172,13 +138,11 @@ pub enum Request {
         to_y: i32,
         #[serde(default)]
         button: Button,
-        /// Intermediate motion events between the endpoints.
         #[serde(default = "drag_steps")]
         steps: u32,
         #[serde(default)]
         modifiers: Vec<String>,
     },
-    /// Stylus tap: hover, touch down at `pressure` (0..1), lift.
     PenClick {
         x: i32,
         y: i32,
@@ -193,13 +157,10 @@ pub enum Request {
         #[serde(default)]
         modifiers: Vec<String>,
     },
-    /// Stylus stroke through `points`, interpolating pressure and tilt.
     PenStroke {
         points: Vec<PenPoint>,
-        /// Curve through the points instead of joining them with straight lines.
         #[serde(default)]
         smooth: bool,
-        /// Travel time in seconds. By default, pace by path length.
         #[serde(default)]
         duration: Option<f32>,
         #[serde(default)]
@@ -207,7 +168,6 @@ pub enum Request {
         #[serde(default)]
         modifiers: Vec<String>,
     },
-    /// Wheel detents. `dy > 0` scrolls down, `dx > 0` scrolls right.
     Scroll {
         x: i32,
         y: i32,
@@ -218,50 +178,30 @@ pub enum Request {
         #[serde(default)]
         modifiers: Vec<String>,
     },
-    /// Raw evdev key code (`KEY_*` from linux/input-event-codes.h).
     Key {
         code: u16,
         down: bool,
     },
-    /// Chord by name: `["ctrl", "shift", "t"]`. Pressed in order, released in
-    /// reverse, always fully released before the reply.
     KeyCombo {
         keys: Vec<String>,
     },
-    /// Hold a chord down for `seconds` (max 100), then release it.
     KeyHold {
         keys: Vec<String>,
         seconds: f32,
     },
-    /// Type text through the virtual keyboard. ASCII only in this version;
-    /// callers paste anything else through the clipboard.
     Type {
         text: String,
-        /// Delay between key events in milliseconds.
         #[serde(default)]
         delay_ms: Option<u32>,
     },
-    /// Nudge the pointer by one pixel and back, to wake a blanked output.
     Wake,
-    /// Tell the daemon how the compositor arranges the displays. DRM only
-    /// knows each CRTC's mode; where a monitor sits next to another, and at
-    /// what scale, lives in the compositor. `cua layout` reads it there and
-    /// pushes it here. An empty list resets to the single-display default.
     SetLayout {
         monitors: Vec<LayoutMonitor>,
     },
 }
 
-/// One monitor of the compositor's layout, as a rectangle in the
-/// compositor's logical space. Only the rectangles' proportions and
-/// positions relative to each other matter: the daemon rescales the whole
-/// layout so the primary display is 1:1 with its scanout, so the same
-/// numbers work whether they come from Mutter (logical pixels) or from
-/// xrandr under Xwayland (a uniform multiple of them).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LayoutMonitor {
-    /// Connector name as the compositor spells it ("HDMI-1", "DP-2"); the
-    /// daemon normalizes it against the kernel's spelling ("HDMI-A-1").
     pub connector: String,
     pub x: i32,
     pub y: i32,
@@ -283,23 +223,14 @@ pub struct DisplayInfo {
     pub name: String,
     pub crtc_id: u32,
     pub connector_id: u32,
-    /// CRTC offset into its framebuffer. Compositors give every CRTC its own
-    /// framebuffer, so this is 0 and says nothing about the desktop layout;
-    /// `desktop` does.
     pub x: u32,
     pub y: u32,
-    /// Current mode, in scanout pixels.
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
     pub active: bool,
-    /// Where this display sits in desktop space (the space screenshots and
-    /// input coordinates are in). None: not placed, so not captured and not
-    /// reachable by the pointer, until a layout places it.
     #[serde(default)]
     pub desktop: Option<Rect>,
-    /// Scanout pixels per desktop pixel: 1.0 for the primary display, the
-    /// ratio of the two displays' pixel densities for the others.
     #[serde(default = "one_f32")]
     pub scale: f32,
 }
@@ -319,19 +250,13 @@ pub struct CursorInfo {
     pub height: u32,
 }
 
-/// Header of a screenshot reply; the encoded image follows as the payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotInfo {
-    /// Size of the returned image.
     pub width: u32,
     pub height: u32,
-    /// Size of the desktop region the image was taken from. Multiply an image
-    /// coordinate by `scale` to get a desktop coordinate.
     pub source_width: u32,
     pub source_height: u32,
     pub scale: f32,
-    /// Desktop offset of the region (the desktop rect's origin for a
-    /// full-screen shot).
     pub origin_x: i32,
     pub origin_y: i32,
     pub mime: String,
@@ -342,30 +267,21 @@ pub struct ScreenshotInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
-    /// Generation of the KMS desktop mapping. Zero if unknown.
     #[serde(default)]
     pub layout_rev: u64,
     pub version: String,
-    /// `<git hash>[-dirty]` of the daemon's build; `cua doctor` compares it
-    /// with its own to catch a daemon that was not restarted after an
-    /// install. Empty from daemons older than this field.
     #[serde(default)]
     pub build_id: String,
-    /// The long build description, as `cuad --version` prints it.
     #[serde(default)]
     pub build: String,
     pub uptime_s: u64,
     pub gpu_driver: Option<String>,
     pub displays: Vec<DisplayInfo>,
-    /// Union rect of the placed displays in desktop space; the uinput ABS range.
     pub desktop: Rect,
-    /// Where the layout came from: "compositor" after `SetLayout`, None for
-    /// the single-display default (only the primary CRTC is placed).
     #[serde(default)]
     pub layout: Option<String>,
     pub pointer_device: String,
     pub keyboard_device: String,
-    /// Stylus/tablet device name, empty on backends without one.
     #[serde(default)]
     pub pen_device: String,
     pub cursor_supported: bool,
@@ -406,7 +322,6 @@ pub fn read_json_frame<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// A reply from the daemon: decoded header plus the raw payload (if any).
 #[derive(Debug)]
 pub struct Reply {
     pub header: Header,
@@ -432,8 +347,6 @@ impl Reply {
     }
 }
 
-/// Blocking client. One connection per request keeps the daemon stateless
-/// per peer and lets it enforce per-request atomicity.
 pub struct Client {
     socket: std::path::PathBuf,
     timeout: Duration,
@@ -473,8 +386,6 @@ impl Client {
         self.request(req).map(|(_, reply)| reply)
     }
 
-    /// Arm a one-shot watch. Keep the returned socket open and stop automation
-    /// on any byte, EOF or read error. Close it to stop watching.
     pub fn activity_watch(&self) -> Result<UnixStream> {
         let (stream, reply) = self.request(&Request::ActivityWatch)?;
         if reply.payload != [0] {

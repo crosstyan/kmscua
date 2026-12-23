@@ -28,22 +28,13 @@ impl Out {
     about = "kmscua's computer-use tools over X11 (Xvfb), in one unprivileged process"
 )]
 struct Cli {
-    /// Directory for the env file and PID
-    /// [default: $XDG_STATE_HOME/xcua or ~/.local/state/xcua].
-    #[arg(long, global = true, env = "XCUA_STATE_DIR")]
+    #[arg(long, global = true, env = "XCUA_STATE_DIR", help = "Directory for the env file and PID [default: $XDG_STATE_HOME/xcua or ~/.local/state/xcua]")]
     state_dir: Option<PathBuf>,
-    /// X display to use: ":N", or "env" for the shell's $DISPLAY. Without
-    /// it xcua uses its own Xvfb (started if needed) and never $DISPLAY.
-    /// Only `up` records it in the state dir; other commands use it for the
-    /// one run.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Attach to :N, or use env for $DISPLAY. Only up persists the choice")]
     display: Option<String>,
-    /// Screen size WxH if an Xvfb has to be started [default: 1920x1080].
-    /// `up` refuses when xcua's display already runs at another size.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Screen size WxH if an Xvfb has to be started [default: 1920x1080]. `up` refuses when xcua's display already runs at another size")]
     size: Option<String>,
-    /// Print the result as JSON (errors too, as {"ok": false, "error": …}).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Print the result as JSON (errors too, as {\"ok\": false, \"error\": …})")]
     json: bool,
     #[command(subcommand)]
     cmd: Cmd,
@@ -51,41 +42,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Make sure a display answers: start (or adopt) xcua's Xvfb, which
-    /// stays until `xcua down`, or record --display as the one to use.
-    /// Idempotent.
+    #[command(about = "Make sure a display answers: start (or adopt) xcua's Xvfb, which stays until `xcua down`, or record --display as the one to use. Idempotent")]
     Up {
-        /// Stop xcua's running Xvfb (and its window manager) and start a
-        /// new one, at --size. Apps on the old one close.
-        #[arg(long)]
+        #[arg(long, help = "Stop xcua's running Xvfb (and its window manager) and start a new one, at --size. Apps on the old one close")]
         restart: bool,
-        /// Window manager: `auto` (the first installed of jwm, openbox,
-        /// fluxbox, icewm, twm), `none` (stop it), or a command. Default:
-        /// leave it as it is (none on a new display). Browsers want one.
-        #[arg(long)]
+        #[arg(long, help = "Window manager: `auto` (the first installed of jwm, openbox, fluxbox, icewm, twm), `none` (stop it), or a command. Default: leave it as it is (none on a new display). Browsers want one")]
         wm: Option<String>,
     },
-    /// Stop the Xvfb xcua started and forget the display.
+    #[command(about = "Stop the Xvfb xcua started and forget the display")]
     Down,
-    /// Display, Xvfb pid and owner, env file.
+    #[command(about = "Display, Xvfb pid and owner, env file")]
     Status,
-    /// Serve the MCP tools on stdio. Starts an Xvfb when none answers; one
-    /// started here stops when this process exits (run `xcua up` first to
-    /// keep it).
+    #[command(about = "Serve the MCP tools on stdio. Starts an Xvfb when none answers; one started here stops when this process exits (run `xcua up` first to keep it)")]
     Mcp {
-        /// Longest side of screenshots sent to the model.
-        #[arg(long)]
+        #[arg(long, help = "Longest side of screenshots sent to the model")]
         max_side: Option<u32>,
-        /// Capture through MIT-SHM (memfd), falling back to GetImage.
-        /// XCUA_SHM=1 turns it on, 0/false/no/off or empty leave it off.
+        #[arg(help = "Capture through MIT-SHM (memfd), falling back to GetImage. XCUA_SHM=1 turns it on, 0/false/no/off or empty leave it off")]
         #[arg(long, env = "XCUA_SHM", value_parser = clap::builder::FalseyValueParser::new())]
         shm: bool,
     },
+    #[command(about = "Save a PNG or JPEG from the X display")]
     Screenshot {
         #[arg(short, long, default_value = "screenshot.png")]
         output: PathBuf,
-        /// Longest side of the image; coordinates scale with it.
-        #[arg(long)]
+        #[arg(long, help = "Longest side of the image; coordinates scale with it")]
         max_side: Option<u32>,
         #[arg(long)]
         jpeg: bool,
@@ -94,7 +74,7 @@ enum Cmd {
         #[arg(long, env = "XCUA_SHM", value_parser = clap::builder::FalseyValueParser::new())]
         shm: bool,
     },
-    /// Display, extensions, capture path, focus, window manager.
+    #[command(about = "Display, extensions, capture path, focus, window manager")]
     Doctor,
 }
 
@@ -105,7 +85,6 @@ fn main() {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
-            // Usage errors honour --json too; help and --version do not.
             let wants_json = std::env::args().any(|a| a == "--json");
             if wants_json && e.use_stderr() {
                 println!("{}", json!({ "ok": false, "error": e.to_string().trim() }));
@@ -204,11 +183,6 @@ fn describe_up(up: &Up) -> String {
     }
 }
 
-/// The display for a one-shot command. `--display` is used as given and
-/// the state dir is not touched; otherwise `up`, with a line on stderr when
-/// an Xvfb had to be started (it stays, as after `xcua up`). A running
-/// display is used whatever its size; an explicit `--size` that differs
-/// gets a warning, since only `up --restart` changes it.
 fn ensure(state: &State, display: Option<&str>, size: (u32, u32), size_explicit: bool) -> Result<String> {
     if let Some(d) = display {
         if !xvfb::answers(d) {
@@ -236,8 +210,6 @@ fn ensure(state: &State, display: Option<&str>, size: (u32, u32), size_explicit:
 
 fn mcp(state: &State, display: Option<&str>, size: (u32, u32), shm: bool, max_side: Option<u32>) -> Result<()> {
     let me = std::process::id();
-    // Before the runtime: the Xvfb must not inherit tokio's threads' state.
-    // With --display the state dir is not touched and nothing is released.
     let d = match display {
         Some(d) => ensure(state, Some(d), size, false)?,
         None => {
@@ -249,8 +221,6 @@ fn mcp(state: &State, display: Option<&str>, size: (u32, u32), shm: bool, max_si
     let run = || -> Result<()> {
         let mut backend = XBackend::open(&d, shm)?;
         if display.is_none() {
-            // Our Xvfb went away (another mcp stopped it, it crashed): find
-            // or start one again, as a user of it.
             let st = state.clone();
             backend = backend.with_reup(Box::new(move || Ok(xvfb::up(&st, None, size, Owner::Mcp(me))?.display().to_string())));
         }
@@ -275,8 +245,6 @@ fn mcp(state: &State, display: Option<&str>, size: (u32, u32), shm: bool, max_si
                 _ = int.recv() => Ok(()),
             }
         });
-        // Cut a running hold_key short, give it a moment to let go of the
-        // input, release everything; never wait out a 100 s hold.
         backend.shutdown(Duration::from_secs(2));
         rt.shutdown_timeout(Duration::from_secs(1));
         served
@@ -308,7 +276,6 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ("doctor", "Report the X display, its extensions, the capture path, keyboard focus, with what to do about anything missing."),
 ];
 
-/// An on/off environment variable: unset, empty, 0, false, no, off are off.
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"))
@@ -326,7 +293,6 @@ fn doctor(state: &State, display: Option<&str>, size: (u32, u32)) -> Result<Out>
         Err(why) => {
             let xvfb_bin = xvfb::on_path("Xvfb");
             let wm = xvfb::find_wm();
-            // status already said "display: none"; an explicit one gets its reason.
             if display.is_some() {
                 out.push_str(&format!("display: {why}\n"));
             }

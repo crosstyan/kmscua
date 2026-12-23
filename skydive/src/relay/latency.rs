@@ -1,5 +1,3 @@
-//! Two real WebRTC peers separated by a delayed, local-only SOCKS datagram
-//! forwarder. The existing proxy test separately covers authentication and STUN.
 use super::*;
 use crate::loopback::Scenario;
 use opendyv_transceiver::TransceiverPeer;
@@ -11,7 +9,6 @@ fn local_candidate(sdp: &str) -> SocketAddrV4 {
     addr
 }
 
-// Queue datagrams in arrival order so a whole flight incurs one link delay.
 async fn forward(
     src: Arc<UdpSocket>,
     dst: Arc<UdpSocket>,
@@ -28,8 +25,6 @@ async fn forward(
             _ = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {
                 let packet = pending.pop_front().unwrap().1;
                 if let Some(server) = server {
-                    // A local ICMP port-unreachable after server shutdown must
-                    // not discard its last in-flight message on the reverse leg.
                     dst.send_to(&packet, server).await?;
                 } else {
                     dst.send(&packet).await?;

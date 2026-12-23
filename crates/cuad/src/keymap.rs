@@ -1,13 +1,5 @@
-//! Character and key-name to evdev keycode mapping.
-//!
-//! This assumes a US QWERTY layout on the virtual keyboard, which is what
-//! every compositor assigns to an unknown evdev keyboard unless the user has
-//! configured something else. Non-ASCII text is refused here; the client
-//! pastes it through the clipboard instead.
-
 use evdev::KeyCode as K;
 
-/// (keycode, needs_shift) for a printable ASCII character.
 pub fn char_to_key(ch: char) -> Option<(u16, bool)> {
     let (k, shift) = match ch {
         'a'..='z' => (letter(ch), false),
@@ -94,7 +86,6 @@ fn letter(ch: char) -> K {
     }
 }
 
-/// Key name (xdotool/Anthropic style, case-insensitive) to evdev keycode.
 pub fn name_to_key(name: &str) -> Option<u16> {
     let n = name.trim().to_ascii_lowercase();
     let k = match n.as_str() {
@@ -167,7 +158,6 @@ pub fn name_to_key(name: &str) -> Option<u16> {
     Some(k.0)
 }
 
-/// Parse "ctrl+shift+t" or ["ctrl","shift","t"] style chords.
 pub fn parse_combo(keys: &[String]) -> Option<Vec<u16>> {
     let mut out = Vec::new();
     for k in keys {

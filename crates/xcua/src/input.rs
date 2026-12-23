@@ -1,23 +1,3 @@
-//! Input through XTEST on its own connection: motion, buttons, wheel
-//! (buttons 4-7) and keys, with cuad's timings and cuad's atomicity.
-//!
-//! Every public method releases whatever it pressed before it returns,
-//! including on error. The keys and buttons down are tracked, so when a
-//! request fails `Backend` releases exactly what that request pressed
-//! ([`Input::held`], [`Input::release_since`]) and a button held by an
-//! earlier `left_mouse_down` stays held, as on cuad. [`Input::release_all`]
-//! is for a panic and for exit. Holds, typing and drags sleep in short
-//! slices and stop when the cancel flag is raised, so a shutdown does not
-//! wait out a 100 s `hold_key`. A keysym the keyboard map does not hold is bound to a spare
-//! keycode for the request and unbound before it answers (xdotool's trick),
-//! so any Unicode character can be typed whatever the layout.
-//!
-//! There is no window manager in a sandbox cell, so nothing would give a
-//! clicked window the keyboard. Every press (click, drag start,
-//! `left_mouse_down`) therefore sets the input focus to the top-level
-//! window under the pointer, the way a click-to-focus WM does, unless a
-//! window manager is running, in which case focus is its business.
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,25 +18,19 @@ pub struct Input {
     conn: RustConnection,
     root: Window,
     display: String,
-    /// Pause between press and release, and between clicks.
     tap_ms: u64,
-    /// Spare keycodes currently bound by us, to unbind on any exit path.
     borrowed: Vec<u8>,
-    /// Keycodes and buttons we pressed and have not released.
     down_keys: BTreeSet<u8>,
     down_buttons: BTreeSet<u8>,
-    /// Raised at shutdown: long sleeps end early with an error.
     cancel: Arc<AtomicBool>,
 }
 
-/// What was down before a request, for [`Input::release_since`].
 #[derive(Clone, Debug, Default)]
 pub struct Held {
     keys: BTreeSet<u8>,
     buttons: BTreeSet<u8>,
 }
 
-/// Keysyms resolved for one request: `(keycode, shift)` each.
 struct Bound {
     codes: HashMap<u32, (u8, bool)>,
 }
@@ -81,18 +55,14 @@ impl Input {
         })
     }
 
-    /// The flag that cuts holds, typing and drags short; shared with the
-    /// signal handler, which must not wait for the input lock to raise it.
     pub fn canceller(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
     }
 
-    /// Use `cancel` as this input's flag (kept across a reconnect).
     pub fn set_canceller(&mut self, cancel: Arc<AtomicBool>) {
         self.cancel = cancel;
     }
 
-    /// Sleep `d` in slices, failing as soon as the cancel flag is up.
     fn pause(&self, d: Duration) -> Result<()> {
         let end = Instant::now() + d;
         loop {
@@ -107,13 +77,10 @@ impl Input {
         }
     }
 
-    /// What is down now (pressed by us and not released).
     pub fn held(&self) -> Held {
         Held { keys: self.down_keys.clone(), buttons: self.down_buttons.clone() }
     }
 
-    /// Release what was pressed since `before` and unbind borrowed
-    /// keycodes, leaving down whatever was already down then.
     pub fn release_since(&mut self, before: &Held) {
         let keys: Vec<u8> = self.down_keys.difference(&before.keys).copied().collect();
         for kc in keys.into_iter().rev() {
@@ -143,9 +110,6 @@ impl Input {
         Ok(())
     }
 
-    /// Round trip: every event sent so far has been processed by the
-    /// server. Also drains the errors and MappingNotify events the server
-    /// sends unasked, which would otherwise pile up.
     pub fn sync(&self) -> Result<()> {
         self.conn.get_input_focus()?.reply().context("X round trip")?;
         while let Some(ev) = self.conn.poll_for_event()? {
@@ -154,7 +118,6 @@ impl Input {
         Ok(())
     }
 
-    /// Whether the connection still answers a round trip.
     pub fn alive(&self) -> bool {
         self.conn.get_input_focus().is_ok_and(|c| c.reply().is_ok())
     }
@@ -180,8 +143,6 @@ impl Input {
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)
     }
 
-    /// Give the top-level window under the pointer the keyboard, when no
-    /// window manager does it.
     fn focus_under_pointer(&self) {
         if x11::has_wm(&self.conn, self.root) {
             return;
@@ -193,8 +154,6 @@ impl Input {
         if child == x11rb::NONE {
             return;
         }
-        // Menus and tooltips are override-redirect: focusing one would take
-        // the keyboard from the window that opened it.
         let override_redirect = self
             .conn
             .get_window_attributes(child)
@@ -233,8 +192,6 @@ impl Input {
         self.sync()
     }
 
-    /// Resolve keysyms to keycodes, binding spare keycodes for the ones the
-    /// map lacks. Unbind with [`Self::unbind`] on every path.
     fn bind(&mut self, syms: &[u32]) -> Result<Bound> {
         let map = self.keymap()?;
         let mut codes = HashMap::new();
@@ -265,7 +222,6 @@ impl Input {
         let per = map.per.max(2);
         for s in missing {
             let kc = spare.remove(0);
-            // Same symbol unshifted and shifted, as xdotool binds it.
             let mut row = vec![NO_SYMBOL; per as usize];
             row[0] = s;
             row[1] = s;
@@ -276,17 +232,11 @@ impl Input {
             self.borrowed.push(kc);
             codes.insert(s, (kc, false));
         }
-        // Every client gets a MappingNotify for each change, ours included:
-        // once ours is here the server has sent them all, ahead of the key
-        // events that follow. The pause then covers toolkits that refresh
-        // their XKB state lazily.
         self.await_mapping_notify(missing_count);
         sleep(Duration::from_millis(20));
         Ok(Bound { codes })
     }
 
-    /// Give back every borrowed keycode (after a pause so the last key
-    /// event is read with the binding it was sent under).
     fn unbind(&mut self) {
         if self.borrowed.is_empty() {
             return;
@@ -307,9 +257,6 @@ impl Input {
         let _ = self.sync();
     }
 
-    /// Wait (at most 250 ms) for `n` MappingNotify events on our own
-    /// connection, after a round trip that makes the server process our
-    /// ChangeKeyboardMapping requests.
     fn await_mapping_notify(&self, n: usize) {
         let _ = self.conn.get_input_focus().map(|c| c.reply());
         let end = Instant::now() + Duration::from_millis(250);
@@ -327,11 +274,6 @@ impl Input {
         }
     }
 
-    /// Wait until the input focus has stayed on one window for 150 ms (at
-    /// most 500 ms in all). A click hands the keyboard over asynchronously:
-    /// a window manager's click-to-focus, an app moving focus into its
-    /// text field. Keys sent before that land in the old window, which is
-    /// how a `type` right after a click loses all but its first letters.
     fn settle_focus(&self) {
         let focus = || self.conn.get_input_focus().ok().and_then(|c| c.reply().ok()).map(|r| r.focus);
         let end = Instant::now() + Duration::from_millis(500);
@@ -360,8 +302,6 @@ impl Input {
         Ok(())
     }
 
-    /// Press the named keys, run `f`, release them in reverse. The release
-    /// happens even when `f` fails.
     pub fn with_modifiers<T>(&mut self, names: &[String], f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if names.is_empty() {
             return f(self);
@@ -398,7 +338,6 @@ impl Input {
         out
     }
 
-    /// Hold a chord for `seconds`, then release. Bounded to 100 s.
     pub fn hold(&mut self, keys: &[String], seconds: f32) -> Result<()> {
         let secs = seconds.clamp(0.0, 100.0);
         self.with_modifiers(keys, |i| i.pause(Duration::from_secs_f32(secs)))
@@ -442,7 +381,6 @@ impl Input {
         result.and(release).and_then(|_| self.sync())
     }
 
-    /// Wheel detents; `dy > 0` scrolls down (button 5), `dx > 0` right (7).
     pub fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
         self.move_to(x, y)?;
         sleep(Duration::from_millis(self.tap_ms));
@@ -461,10 +399,6 @@ impl Input {
         self.sync()
     }
 
-    /// Raw evdev key code, as cuad takes it. X servers on the evdev XKB
-    /// rules (Xvfb, Xorg with libinput) number keycodes evdev + 8; this is
-    /// the one place that assumes it, because the request names a key, not
-    /// a symbol.
     pub fn key(&mut self, code: u16, down: bool) -> Result<()> {
         let setup = self.conn.setup();
         let kc = code as u32 + 8;
@@ -475,7 +409,6 @@ impl Input {
         self.sync()
     }
 
-    /// Press the chord in order, release in reverse. Always releases.
     pub fn combo(&mut self, keys: &[String]) -> Result<()> {
         let tap = self.tap_ms;
         self.with_modifiers(keys, |_| {
@@ -484,9 +417,6 @@ impl Input {
         })
     }
 
-    /// Any text: characters on the map are typed with their keycode (and
-    /// Shift for the shifted column), the rest through spare keycodes bound
-    /// in chunks as large as the free keycodes allow.
     pub fn type_text(&mut self, text: &str, delay_ms: u32) -> Result<()> {
         let delay = Duration::from_millis(delay_ms.max(4) as u64);
         self.settle_focus();
@@ -499,7 +429,6 @@ impl Input {
         let room = map.spare().len().max(1);
         let mut start = 0;
         while start < syms.len() {
-            // Grow the chunk while its unmapped symbols fit the spare keycodes.
             let mut unmapped: Vec<u32> = Vec::new();
             let mut end = start;
             while end < syms.len() {
@@ -541,8 +470,6 @@ impl Input {
         self.sync()
     }
 
-    /// One-pixel nudge and back, plus a screen saver reset: an Xvfb blanks
-    /// after ten idle minutes unless started with `-s 0`.
     pub fn wake(&mut self) -> Result<()> {
         let _ = self.conn.force_screen_saver(xproto::ScreenSaver::RESET);
         let p = self.conn.query_pointer(self.root)?.reply()?;
@@ -553,8 +480,6 @@ impl Input {
         self.sync()
     }
 
-    /// Release every key and button the server reports down and unbind any
-    /// spare keycode still borrowed. Used after a failed request and on exit.
     pub fn release_all(&mut self) {
         if let Ok(Ok(km)) = self.conn.query_keymap().map(|c| c.reply()) {
             for (byte, bits) in km.keys.iter().enumerate() {
@@ -586,8 +511,6 @@ impl Drop for Input {
     }
 }
 
-/// `(x, y)` kept inside `d`, as cuad's ABS range does. An empty desktop
-/// has no pixel to land on, which is an error rather than a panic.
 fn clamp_point(x: i32, y: i32, d: Rect) -> Result<(i32, i32)> {
     if d.width == 0 || d.height == 0 {
         bail!("desktop is {}x{}: nowhere to move the pointer", d.width, d.height);

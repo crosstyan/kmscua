@@ -9,7 +9,6 @@ PATH = "/io/github/kmscua/Overlay"
 IFACE = "io.github.kmscua.Overlay"
 MAX_LINE = 16_384
 
-
 def run(ack):
     loop = GLib.MainLoop()
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -76,9 +75,7 @@ def run(ack):
                                      None, lambda *_: finish(True))
     GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, 0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, forward)
     loop.run()
-    # Process exit drops the unique bus name, including on abrupt stdin closure.
     return int(failed)
-
 
 if __name__ == "__main__":
     if sys.argv[1:] not in ([], ["--ack"]):

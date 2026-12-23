@@ -15,10 +15,8 @@ INTERFACE = b"zwlr_virtual_pointer_manager_v1\0"
 MOTION_ABSOLUTE, BUTTON, FRAME, AXIS_DISCRETE = 1, 2, 4, 7
 BUTTONS = {"left": 272, "middle": 274, "right": 273}
 
-
 def words(*values):
     return struct.pack(f"={len(values)}I", *(v & 0xFFFFFFFF for v in values))
-
 
 class Pointer:
     def __init__(self, display, width, height):
@@ -27,15 +25,13 @@ class Pointer:
         self.connection.settimeout(2)
         self.connection.connect(display)
         self.manager = None
-        self.send(DISPLAY, 1, words(REGISTRY))  # wl_display.get_registry
-        # Allocate consecutive Wayland object ids. Reuse this temporary
-        # callback id for the manager after wl_display.delete_id.
+        self.send(DISPLAY, 1, words(REGISTRY))
         self.sync(MANAGER)
         if self.manager is None:
             raise RuntimeError("private compositor has no virtual pointer manager")
         name = INTERFACE.ljust((len(INTERFACE) + 3) & ~3, b"\0")
         self.send(REGISTRY, 0, words(self.manager, len(INTERFACE)) + name + words(1, MANAGER))
-        self.send(MANAGER, 0, words(0, POINTER))  # default seat
+        self.send(MANAGER, 0, words(0, POINTER))
         self.sync()
 
     def send(self, obj, opcode, args=b""):
@@ -66,7 +62,7 @@ class Pointer:
                 if body[8 : 8 + length] == INTERFACE:
                     self.manager = name
             if obj == DISPLAY and opcode == 1 and body == words(callback):
-                return  # wl_display.delete_id after wl_callback.done
+                return
 
     def event(self, opcode, *args):
         self.send(POINTER, opcode, words(time.monotonic_ns() // 1_000_000, *args))

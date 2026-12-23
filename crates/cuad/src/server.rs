@@ -22,7 +22,6 @@ use crate::input::Input;
 enum CaptureCmd {
     Export(Sender<Result<stream::Export>>),
     LayoutRev(Sender<u64>),
-    /// Wake the worker even when idle so it can observe a settled cursor plane.
     Motion,
     Screenshot {
         cursor: bool,
@@ -35,7 +34,6 @@ enum CaptureCmd {
     Cursor(Sender<Result<serde_json::Value>>),
     Displays(Sender<Result<(serde_json::Value, u64)>>),
     Info(Sender<CaptureInfo>),
-    /// Place the displays; answers the new desktop rect.
     SetLayout {
         monitors: Vec<LayoutMonitor>,
         reply: Sender<Result<Rect>>,
@@ -48,9 +46,6 @@ struct CaptureInfo {
     layout: Option<String>,
 }
 
-/// Set by the capture thread when a hotplug changed the desktop rect; the
-/// request thread picks it up before its next input request and resizes the
-/// pointer. A slot rather than a message so input never waits on capture.
 type DesktopUpdate = Arc<Mutex<Option<Rect>>>;
 
 struct CaptureWorker {
@@ -179,7 +174,6 @@ pub struct Daemon {
     served: u64,
 }
 
-/// The saved layout, None when there is none.
 pub fn load_layout(path: &Path) -> Result<Option<Vec<LayoutMonitor>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("decode saved layout")?)),
@@ -188,7 +182,6 @@ pub fn load_layout(path: &Path) -> Result<Option<Vec<LayoutMonitor>>> {
     }
 }
 
-/// Keep the pushed layout for the next start; an empty layout removes it.
 fn save_layout(path: &Path, monitors: &[LayoutMonitor]) -> Result<()> {
     if monitors.is_empty() {
         match fs::remove_file(path) {
@@ -217,7 +210,6 @@ impl Daemon {
         let (tx, rx) = mpsc::channel();
         let desktop_update: DesktopUpdate = Default::default();
         let worker = CaptureWorker {
-            // Avoid reusing the same generation after a daemon restart.
             layout_rev: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_nanos() as u64,
             capture,
@@ -240,7 +232,6 @@ impl Daemon {
         }
     }
 
-    /// Apply a desktop rect the capture thread found after a hotplug.
     fn sync_pointer(&mut self) -> Result<()> {
         let pending = self.desktop_update.lock().unwrap().take();
         match pending {
@@ -260,7 +251,6 @@ impl Daemon {
             .map_err(|_| anyhow!("capture thread did not answer in 30 s"))
     }
 
-    /// One screenshot, used by `--check`.
     pub fn screenshot(&self, max_side: Option<u32>) -> Result<(serde_json::Value, Vec<u8>)> {
         self.ask(|reply| CaptureCmd::Screenshot {
             cursor: true,
@@ -312,8 +302,6 @@ impl Daemon {
         if let Request::ActivityWatch = req {
             return self.activity.start(stream);
         }
-        // Complete a pending pointer resize before the final revision check.
-        // Do not resize into a different layout between validation and dispatch.
         if let Err(e) = self.sync_pointer() {
             return reply_err(&mut stream, e.to_string());
         }
@@ -475,8 +463,6 @@ impl Daemon {
 
     fn status(&mut self) -> Result<Status> {
         let (displays, layout_rev) = self.ask(CaptureCmd::Displays)??;
-        // Displays may just have re-enumerated; let the pointer follow first
-        // so `desktop` below is what input will use.
         self.sync_pointer()?;
         let info = self.ask(CaptureCmd::Info)?;
         let (pointer_device, keyboard_device, pen_device) = self.input.names();

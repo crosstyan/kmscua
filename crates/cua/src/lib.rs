@@ -20,8 +20,6 @@ pub use backend::Backend;
 pub use kmscua_proto as proto;
 pub use mcp::{serve_stdio, CuaServer, ServeOptions};
 
-/// The virtual keyboard's physical keys, expressed in cuad's US vocabulary.
-/// A character missing from the map needs a clipboard paste.
 #[derive(Default)]
 struct TypingMap {
     plain: std::collections::HashMap<char, char>,
@@ -29,10 +27,6 @@ struct TypingMap {
     paste_key: Option<String>,
 }
 
-/// Type through the Wayland session's keyboard layout when available, falling
-/// back to the daemon's US layout otherwise. Paste unmappable runs with Ctrl+V.
-/// A backend that [types Unicode](Backend::types_unicode) gets the whole
-/// text in one request.
 pub fn type_text(c: &dyn Backend, text: &str) -> Result<()> {
     if c.types_unicode() {
         c.call(&Request::Type {
@@ -52,8 +46,6 @@ fn typing_map() -> Result<Option<TypingMap>> {
     Ok(None)
 }
 
-/// Prepare the complete sequence for guarded typing. The caller can recheck
-/// focus and cancellation before each dispatch. Never touches the clipboard.
 pub fn type_text_direct(text: &str) -> Result<Vec<Request>> {
     direct_requests(text, typing_map()?.as_ref())
 }
@@ -87,8 +79,6 @@ fn plan_text(
     mut emit: impl FnMut(Request) -> Result<()>,
     paste: impl Fn(&str, &str) -> Result<()>,
 ) -> Result<()> {
-    // Don't emit a prefix if a later character would invoke an unknown
-    // shortcut or feed an unsupported control byte to the clipboard.
     if text.chars().any(|ch| ch.is_ascii_control() && !matches!(ch, '\n' | '\t')) {
         bail!("unsupported control character in text");
     }
@@ -194,8 +184,6 @@ fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {
 
 #[derive(serde::Serialize)]
 pub struct Doctor {
-    /// This `cua` binary's build, as `cua --version` prints it. The
-    /// daemon's own is under `daemon.build`.
     pub client_build: String,
     pub socket: String,
     pub daemon: Option<Status>,
@@ -205,8 +193,6 @@ pub struct Doctor {
     pub can_screenshot: bool,
     pub can_input: bool,
     pub can_paste_unicode: bool,
-    /// Whether the primary button is the physical right one; filled by the
-    /// callers, which have a runtime to ask the compositor from.
     pub buttons: Option<handedness::Handedness>,
     pub notes: Vec<String>,
 }
@@ -241,8 +227,6 @@ pub fn doctor(c: &Client) -> Doctor {
                 "cuad predates build stamps (cua is {mine}); reinstall and restart it (systemctl restart cuad)"
             ));
         } else if d.build_id != mine && self_replaced() {
-            // Installing swaps the file under a running `cua mcp`; the stale
-            // side is this process, not the daemon.
             notes.push(format!(
                 "this cua process is build {mine} but a newer cua has been installed over it (cuad is {}); restart the MCP server (Claude Code: /mcp, reconnect kmscua)",
                 d.build_id
@@ -286,7 +270,6 @@ pub fn doctor(c: &Client) -> Doctor {
     }
 }
 
-/// The binary this process runs from has been replaced or removed on disk.
 fn self_replaced() -> bool {
     std::fs::read_link("/proc/self/exe")
         .map(|p| p.to_string_lossy().ends_with(" (deleted)"))

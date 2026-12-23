@@ -4,14 +4,6 @@ use anyhow::{ensure, Result};
 
 const SYSTEM_DIRS: &[&str] = &["/usr/local/libexec/kmscua", "/usr/libexec/kmscua"];
 
-/// Resolve an internal helper executable by name.
-///
-/// Search order:
-/// 1. `KMSCUA_LIBEXEC_DIR/<name>` (when `KMSCUA_LIBEXEC_DIR` is set and non-empty)
-/// 2. Sibling of `std::env::current_exe()?`
-/// 3. `/usr/local/libexec/kmscua/<name>`
-/// 4. `/usr/libexec/kmscua/<name>`
-/// 5. Fallback to the sibling path so spawn errors report a clear expected path.
 pub fn resolve_helper(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let env_dir = std::env::var_os("KMSCUA_LIBEXEC_DIR").filter(|v| !v.is_empty());
@@ -78,34 +70,29 @@ mod tests {
         let exe = bin_dir.join("cua");
         let sys = [sys1.to_str().unwrap(), sys2.to_str().unwrap()];
 
-        // 5. Fallback to sibling when nothing exists.
         assert_eq!(
             resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
             bin_dir.join("cua-skydive")
         );
 
-        // 4. Second system dir.
         fs::write(sys2.join("cua-skydive"), b"").unwrap();
         assert_eq!(
             resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
             sys2.join("cua-skydive")
         );
 
-        // 3. First system dir overrides second.
         fs::write(sys1.join("cua-skydive"), b"").unwrap();
         assert_eq!(
             resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
             sys1.join("cua-skydive")
         );
 
-        // 2. Sibling overrides system dirs.
         fs::write(bin_dir.join("cua-skydive"), b"").unwrap();
         assert_eq!(
             resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
             bin_dir.join("cua-skydive")
         );
 
-        // 1. KMSCUA_LIBEXEC_DIR overrides sibling.
         fs::write(env_dir.join("cua-skydive"), b"").unwrap();
         assert_eq!(
             resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),

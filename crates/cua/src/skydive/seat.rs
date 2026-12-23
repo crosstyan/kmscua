@@ -1,7 +1,3 @@
-//! Check the seat that drives the physical scanout, even when cua runs over SSH.
-//! LockedHint is the desktop's report to logind. Recheck before sharing a frame
-//! and before executing an action, since a session can change during inference.
-
 use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
@@ -35,13 +31,11 @@ pub(super) fn active() -> Result<String> {
         "--",
         id,
     ])?;
-    // SAFETY: getuid has no arguments or preconditions on Linux.
     verify(&session, id, unsafe { getuid() })?;
     Ok(id.to_owned())
 }
 
 fn loginctl(args: &[&str]) -> Result<String> {
-    // Use the system bus even if the launching shell overrides its address.
     let out = Command::new("/usr/bin/loginctl")
         .env_clear()
         .arg("--no-pager")
@@ -121,8 +115,6 @@ pub(super) fn select_display(
         .find(|d| d.active && d.name == name)
         .and_then(|d| d.desktop)
         .context("display is inactive or unplaced, check cua displays and cua layout")?;
-    // Screenshot composites every head intersecting the request. Do not
-    // share a mirrored or overlapping output under another connector's name.
     let intersects = |other: Rect| {
         let crosses = |a: i32, n: u32, b: i32, m: u32| {
             i64::from(a) < i64::from(b) + i64::from(m) && i64::from(b) < i64::from(a) + i64::from(n)

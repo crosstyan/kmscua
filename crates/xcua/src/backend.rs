@@ -25,8 +25,6 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "panic without a message".into())
 }
 
-/// Starts or finds a display again after the X connection died; answers
-/// the display to reconnect to.
 pub type Reup = Box<dyn Fn() -> Result<String> + Send + Sync>;
 
 enum InputGate {
@@ -45,7 +43,6 @@ pub struct XBackend {
     shm: bool,
     capture: Mutex<Capture>,
     input: Mutex<Input>,
-    /// Shared with every `Input`: raised at shutdown to cut holds short.
     cancel: Arc<AtomicBool>,
     reup: Option<Reup>,
     started: Instant,
@@ -70,21 +67,16 @@ impl XBackend {
         })
     }
 
-    /// Use `reup` to get a display back when the X connection dies; without
-    /// it the backend reconnects to the same display.
     pub fn with_reup(mut self, reup: Reup) -> Self {
         self.reup = Some(reup);
         self
     }
 
-    /// Run `f` on the input connection and its root (window queries and
-    /// requests that are not input events).
     pub fn with_x<T>(&self, f: impl FnOnce(&x11rb::rust_connection::RustConnection, x11rb::protocol::xproto::Window) -> T) -> T {
         let i = lock(&self.input);
         f(i.conn(), i.root())
     }
 
-    /// The screen's size now, in pixels.
     pub fn screen_size(&self) -> Result<(u32, u32)> {
         lock(&self.capture).size()
     }
@@ -93,14 +85,10 @@ impl XBackend {
         lock(&self.server).display.clone()
     }
 
-    /// Release every key and button and unbind borrowed keycodes.
     pub fn release_all(&self) {
         lock(&self.input).release_all();
     }
 
-    /// Shutdown: cut any hold, drag or typing short, wait at most `within`
-    /// for the request running to give the input lock back, then release
-    /// everything. Gives up (and says so in the log) rather than hang.
     pub fn shutdown(&self, within: Duration) {
         self.cancel.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + within;
@@ -121,9 +109,6 @@ impl XBackend {
         lock(&self.capture).shm_active()
     }
 
-    /// Run an input request under the lock. On error release what it
-    /// pressed; on panic release everything, both before the lock is given
-    /// back.
     fn input<T>(&self, f: impl FnOnce(&mut Input) -> Result<T>) -> Result<T> {
         let mut i = lock(&self.input);
         {
@@ -147,8 +132,6 @@ impl XBackend {
         }
     }
 
-    /// Whether the connection `kind` uses is dead. Busy (another request
-    /// holds it, a `hold_key` say) counts as alive: never wait on it.
     fn dead(&self, kind: Kind) -> bool {
         fn probe<T>(m: &Mutex<T>, alive: impl Fn(&T) -> bool) -> bool {
             match m.try_lock() {
@@ -189,7 +172,6 @@ impl XBackend {
         Ok((d, same))
     }
 
-    /// `dispatch` with panics turned into errors.
     fn call_once(&self, req: &Request) -> Result<(serde_json::Value, Vec<u8>)> {
         match catch_unwind(AssertUnwindSafe(|| self.dispatch(req))) {
             Ok(r) => r,
@@ -317,7 +299,6 @@ impl XBackend {
             .unwrap_or_default();
         let (size, shm) = {
             let mut c = lock(&self.capture);
-            // A grab tells whether SHM, when asked for, really works.
             let _ = c.grab(false, Some(kmscua_proto::Rect { x: 0, y: 0, width: 1, height: 1 }));
             (c.size().ok(), c.shm_active())
         };
@@ -337,12 +318,9 @@ impl XBackend {
     }
 }
 
-/// Which connection a request uses, and whether it may be retried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// Input: never retried after a reconnect.
     Input,
-    /// Idempotent reads on the capture connection: retried once.
     Read,
 }
 

@@ -5,19 +5,9 @@ use kmscua_proto::{Client, Reply, Request, Status};
 
 use crate::handedness::Handedness;
 
-/// Answers `kmscua_proto` requests. Called from blocking threads, never from
-/// the async runtime, so an implementation may block.
-///
-/// The contract is cuad's: every coordinate is a source pixel (the space of
-/// a native screenshot), a request that presses something releases it before
-/// it answers, and a failed request is `Err`, never an `Ok` reply with
-/// `header.ok == false`. A `Screenshot` reply carries a `ScreenshotInfo` in
-/// `header.data` and the encoded image as `payload`.
 pub trait Backend: Send + Sync {
     fn call(&self, req: &Request) -> Result<Reply>;
 
-    /// `call` for a request that may run longer than the usual timeout
-    /// (`KeyHold`). Backends without a timeout keep the default.
     fn call_timeout(&self, req: &Request, timeout: Duration) -> Result<Reply> {
         let _ = timeout;
         self.call(req)
@@ -29,30 +19,18 @@ pub trait Backend: Send + Sync {
         false
     }
 
-    /// Whether `Request::Type` takes any Unicode text. When true,
-    /// [`crate::type_text`] sends the whole string in one request instead of
-    /// pasting the non-ASCII runs through the clipboard. cuad's US keymap
-    /// says no; an X server can bind a spare keycode to any keysym.
     fn types_unicode(&self) -> bool {
         false
     }
 
-    /// Text for `get_focused`. `None` (the default) falls back to AT-SPI
-    /// when the `atspi` feature is on, and to an "unavailable" error when it
-    /// is off.
     fn focused(&self) -> Option<Result<String>> {
         None
     }
 
-    /// Which physical button is primary. `None` (the default) asks the
-    /// desktop ([`crate::handedness::detect`]); a backend whose buttons no
-    /// desktop setting remaps answers itself.
     fn handedness(&self) -> Option<Handedness> {
         None
     }
 
-    /// Report for the `doctor` tool, with the button mapping the MCP layer
-    /// just detected. The default renders `Status`.
     fn doctor(&self, buttons: Option<Handedness>) -> String {
         let v = match self.call(&Request::Status).and_then(|r| r.data::<Status>()) {
             Ok(s) => serde_json::json!({ "daemon": s, "buttons": buttons }),

@@ -1,5 +1,4 @@
 #!/bin/sh
-# Build against the same wlroots ABI as the private copy of Sway.
 set -eu
 here=$(dirname "$(realpath "$0")")
 out=${1:-"$here/.deps/tablet.so"}

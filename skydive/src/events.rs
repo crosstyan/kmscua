@@ -1,5 +1,3 @@
-//! Translate complete commands only. A result means local acceptance, so a
-//! terminal preview alone must never be reported as a successful gesture.
 mod draw;
 
 use std::collections::HashSet;
@@ -53,7 +51,6 @@ impl Preview {
         let label = shape["text"].as_str().map(str::to_owned);
         let delivered = serde_json::to_vec(&shape).is_ok_and(|line| line.len() <= 16_384)
             && dispatch("draw", shape);
-        // A stale or paused update must not become a post-session notification.
         if delivered && label.is_some() {
             self.label = label;
         }
@@ -138,8 +135,6 @@ impl Preview {
         updates: Vec<CommandUpdate>,
         dispatch: &mut impl FnMut(&str, Value) -> bool,
     ) -> Result<Option<ClientEvent>> {
-        // Validate the entire batch first. A cancellation can follow its ready
-        // in the same message. Even rejected IDs must never become actionable.
         for update in &updates {
             if matches!(
                 update.op,
@@ -163,7 +158,6 @@ impl Preview {
             results.push(CommandExecutionResult {
                 command_id: update.id,
                 ok: false,
-                // Size the largest possible reply before allowing any action.
                 error: Some("skipped_after_task_finish".into()),
                 output: None,
                 timing: None,
@@ -232,7 +226,6 @@ impl Preview {
         }
         let accepted = match cmd.kind {
             Move | Click | Drag | Scroll | Press | Hotkey | Text => {
-                // Declined commands must not trigger dependent gestures.
                 if failed {
                     return Ok(Some("skipped_after_failure"));
                 }
@@ -471,7 +464,6 @@ mod tests {
 
     #[test]
     fn oversized_result_batch_is_rejected_before_any_gesture() -> Result<()> {
-        // Each tiny incoming update can require a much larger failed result.
         let commands = ready(Value::Array(vec![json!({"type":"click"}); 900]));
         assert!(serde_json::to_vec(&commands)?.len() <= opendyv_protocol::MAX_EVENT_BYTES);
         let mut p = Preview::default();

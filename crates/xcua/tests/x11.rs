@@ -1,8 +1,3 @@
-//! Against a private Xvfb per test (`-displayfd`, never the user's display):
-//! capture, XTEST motion, focus on click, typing into a real X client (a
-//! window this test creates and reads events from), Unicode typing through
-//! spare keycodes. Skipped when Xvfb is not installed.
-
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -53,14 +48,10 @@ fn shot(b: &XBackend, max_side: Option<u32>, region: Option<Rect>) -> (Screensho
     (info, image::load_from_memory(&r.payload).unwrap().into_rgba8())
 }
 
-/// A mapped 200x150 red window at (100, 100) that reports keys, buttons
-/// and focus, on its own client connection.
 fn red_window(display: &str) -> (RustConnection, u32) {
     app_window(display, (100, 100, 200, 150), 0xff0000, None)
 }
 
-/// A mapped window at `(x, y, w, h)` filled with `color`, with
-/// `WM_CLASS`/title `class` when given, reporting keys, buttons and focus.
 fn app_window(display: &str, (x, y, w, h): (i16, i16, u16, u16), color: u32, class: Option<&str>) -> (RustConnection, u32) {
     use x11rb::wrapper::ConnectionExt as _;
     let (conn, screen) = RustConnection::connect(Some(display)).unwrap();
@@ -95,9 +86,6 @@ fn app_window(display: &str, (x, y, w, h): (i16, i16, u16, u16), color: u32, cla
     (conn, win)
 }
 
-/// Events matching `want` until `n` have arrived or the deadline passes.
-/// Deadlines are generous (a loaded machine delays delivery) and cost
-/// nothing when the events come.
 fn wait_events(conn: &RustConnection, n: usize, timeout: Duration, want: impl Fn(&Event) -> bool) -> Vec<Event> {
     let deadline = Instant::now() + timeout;
     let mut got = Vec::new();
@@ -108,7 +96,6 @@ fn wait_events(conn: &RustConnection, n: usize, timeout: Duration, want: impl Fn
             }
         }
         if got.len() >= n {
-            // A moment more, so an extra (wrong) event is seen too.
             std::thread::sleep(Duration::from_millis(100));
             while let Some(e) = conn.poll_for_event().unwrap() {
                 if want(&e) {
@@ -140,7 +127,6 @@ fn screenshot_dims_and_status() {
     assert_eq!((s.desktop.width, s.desktop.height), (640, 480));
     assert!(s.gpu_driver.is_none());
     assert!(!s.displays.is_empty());
-    // Upstream's multi-display fields: one Xvfb is one display, placed 1:1.
     assert_eq!(s.displays[0].desktop, Some(Rect { x: 0, y: 0, width: 640, height: 480 }));
     assert_eq!(s.displays[0].scale, 1.0);
     assert!(!s.build_id.is_empty() && s.build.contains(&s.build_id), "{} / {}", s.build_id, s.build);
@@ -178,7 +164,6 @@ fn motion_lands_on_the_pixel() {
         let c: CursorInfo = b.call(&Request::Cursor).unwrap().data().unwrap();
         assert_eq!((c.x + c.hot_x, c.y + c.hot_y), (px, py));
     }
-    // Clamped to the screen like cuad's ABS range.
     b.call(&Request::PointerMove { x: 5000, y: -3 }).unwrap();
     let p = conn.query_pointer(root).unwrap().reply().unwrap();
     assert_eq!((p.root_x, p.root_y), (639, 0));
@@ -208,7 +193,6 @@ fn click_focuses_and_typing_reaches_the_window() {
     let presses = wait_events(&conn, 1, Duration::from_secs(5), |e| matches!(e, Event::ButtonPress(_)));
     assert_eq!(presses.len(), 1);
 
-    // ASCII with a shifted character: keycodes as the server maps them.
     let map = xcua::input::Input::open(&x.display).unwrap().keymap().unwrap();
     b.call(&Request::Type { text: "hI".into(), delay_ms: None }).unwrap();
     let keys: Vec<u8> = wait_events(&conn, 3, Duration::from_secs(5), |e| matches!(e, Event::KeyPress(_)))
@@ -220,7 +204,6 @@ fn click_focuses_and_typing_reaches_the_window() {
     let shift = map.lookup(xcua::keysym::SHIFT_L).unwrap().0;
     assert_eq!(keys, vec![h, shift, i]);
 
-    // Unicode through the lib seam: one Type, spare keycodes, map restored.
     let mapping = |c: &RustConnection| {
         let s = c.setup();
         c.get_keyboard_mapping(s.min_keycode, s.max_keycode - s.min_keycode + 1).unwrap().reply().unwrap().keysyms
@@ -231,7 +214,6 @@ fn click_focuses_and_typing_reaches_the_window() {
     assert_eq!(uni.len(), 2, "two key presses for two characters");
     assert_eq!(mapping(&conn), map_before, "spare keycodes were not unbound");
 
-    // Chords and wheel leave nothing held.
     b.call(&Request::KeyCombo { keys: vec!["ctrl+shift+t".into()] }).unwrap();
     b.call(&Request::Scroll { x: 200, y: 175, dx: 0, dy: 2, modifiers: vec!["shift".into()] }).unwrap();
     let wheel: Vec<u8> = wait_events(&conn, 2, Duration::from_secs(5), |e| matches!(e, Event::ButtonPress(_)))
@@ -257,14 +239,10 @@ fn unknown_key_is_an_error_not_ok() {
         .is_err());
 }
 
-/// The xcua binary against a state dir; `xcua down` on drop, so a failed
-/// assertion does not leak the Xvfb it started.
 struct Cli {
     state: std::path::PathBuf,
     display_env: Option<String>,
-    /// Run every command under this (bwrap …), except the cleanup `down`.
     wrap: Vec<String>,
-    /// Extra environment for every command except the cleanup `down`.
     env: Vec<(String, String)>,
 }
 
@@ -291,7 +269,6 @@ impl Cli {
         c
     }
 
-    /// Run to completion; (success, stdout + stderr).
     fn run(&self, args: &[&str]) -> (bool, String) {
         let out = self.cmd().args(args).output().expect("run xcua");
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -334,12 +311,9 @@ impl Cli {
 
 impl Drop for Cli {
     fn drop(&mut self) {
-        // With /proc and the usual PATH, so a test that failed under bwrap
-        // or with a narrowed PATH still cleans up.
         self.wrap.clear();
         self.env.clear();
         if let Some(pid) = self.pid() {
-            // A test may have left it stopped.
             unsafe { libc::kill(pid, libc::SIGCONT) };
         }
         let _ = self.cmd().arg("down").output();
@@ -347,8 +321,6 @@ impl Drop for Cli {
     }
 }
 
-/// Alive and not a zombie (an Xvfb the mcp started is its child, and stays
-/// a zombie until the mcp reaps it).
 fn alive(pid: i32) -> bool {
     let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -369,7 +341,6 @@ fn wait_until(timeout: Duration, f: impl Fn() -> bool) -> bool {
     f()
 }
 
-/// A JSON-RPC session with `xcua mcp`; killed on drop.
 struct Mcp {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
@@ -399,7 +370,6 @@ impl Mcp {
         }
     }
 
-    /// A tool call's text, or "ERR …".
     fn tool(&mut self, name: &str, args: serde_json::Value) -> String {
         let r = self.rpc("tools/call", serde_json::json!({"name": name, "arguments": args}));
         if let Some(e) = r.get("error") {
@@ -414,7 +384,6 @@ impl Mcp {
             .join("\n")
     }
 
-    /// Close stdin and wait for a clean exit.
     fn finish(mut self) {
         drop(self.stdin.take());
         let end = Instant::now() + Duration::from_secs(10);
@@ -442,9 +411,6 @@ fn have_xvfb() -> bool {
         .unwrap_or(false)
 }
 
-/// `$DISPLAY` in the environment is never used unless `--display env`
-/// asks for it, `--display` on one-shot commands leaves the state alone,
-/// and `up --display` will not hide xcua's own Xvfb.
 #[test]
 fn display_env_is_never_implicit() {
     let Some(decoy) = xvfb("policy") else { return };
@@ -457,13 +423,11 @@ fn display_env_is_never_implicit() {
     cli.ok(&["screenshot", "-o", shot.to_str().unwrap()]);
     assert_eq!(image::image_dimensions(&shot).unwrap(), (320, 240), "screenshot came from the decoy");
 
-    // One-shot --display: used for the run, state untouched.
     cli.ok(&["--display", "env", "screenshot", "-o", shot.to_str().unwrap()]);
     assert_eq!(image::image_dimensions(&shot).unwrap(), (640, 480));
     cli.ok(&["--display", "env", "doctor"]);
     assert_eq!(cli.env_display().as_deref(), Some(own.as_str()), "a one-shot --display rewrote the env file");
     assert!(cli.pid().is_some_and(alive), "a one-shot --display orphaned xcua's Xvfb");
-    // up --display refuses while xcua's own Xvfb runs.
     let (ok, text) = cli.run(&["--display", &decoy.display, "up"]);
     assert!(!ok && text.contains("xcua down"), "{text}");
 
@@ -476,9 +440,6 @@ fn display_env_is_never_implicit() {
     assert!(xcua::xvfb::answers(&decoy.display));
 }
 
-/// The entry point that once panicked: `xcua mcp` with `$DISPLAY` set
-/// starts its own Xvfb, serves clicks and screenshots on it, stops it on
-/// exit; with `--display` it attaches and leaves the state dir alone.
 #[test]
 fn mcp_with_display_set_starts_its_own() {
     let Some(decoy) = xvfb("mcpenv") else { return };
@@ -490,7 +451,6 @@ fn mcp_with_display_set_starts_its_own() {
     assert_eq!(m.tool("click", serde_json::json!({"x":100,"y":100})), "OK");
     let doctor = m.tool("doctor", serde_json::json!({}));
     assert!(doctor.contains("320x240") && doctor.contains(&format!("\"{own}\"")), "{doctor}");
-    // Upstream's switch_display works on the X screen as one placed display.
     assert_eq!(m.tool("switch_display", serde_json::json!({"display": "primary"})), "<image>");
     assert_eq!(m.tool("switch_display", serde_json::json!({"display": "all"})), "<image>");
     let none = m.tool("switch_display", serde_json::json!({"display": "HDMI-9"}));
@@ -508,7 +468,6 @@ fn mcp_with_display_set_starts_its_own() {
     assert!(xcua::xvfb::answers(&decoy.display));
 }
 
-/// Four `xcua up`s at once start one Xvfb between them.
 #[test]
 fn concurrent_up_starts_one_xvfb() {
     if !have_xvfb() {
@@ -538,9 +497,6 @@ fn concurrent_up_starts_one_xvfb() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two `xcua mcp`s share xcua's Xvfb: the first leaving does not stop it
-/// under the second, the last one leaving does. A SIGKILLed starter's Xvfb
-/// is adopted by the next mcp; a vanished Xvfb is started again.
 #[test]
 fn mcp_users_share_adopt_and_reconnect() {
     if !have_xvfb() {
@@ -559,18 +515,13 @@ fn mcp_users_share_adopt_and_reconnect() {
     assert!(alive(pid), "first mcp stopped the Xvfb its peer uses");
     assert_eq!(b.tool("screenshot", serde_json::json!({})), "<image>");
 
-    // B's starter (A) is gone; SIGKILL B as well: the Xvfb is orphaned.
     drop(b);
     assert!(alive(pid));
-    // C adopts it, and stops it when leaving.
     let mut c = cli.mcp(&[]);
     assert_eq!(cli.pid(), Some(pid));
     let status = cli.ok(&["status"]);
     assert!(status.contains("owner: mcp "), "{status}");
 
-    // Kill the Xvfb under C: a read reconnects to a new one and answers,
-    // the next input request is told the display restarted, then input
-    // works on the new display.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert!(wait_until(Duration::from_secs(15), || !alive(pid)));
     assert_eq!(c.tool("screenshot", serde_json::json!({})), "<image>", "no reconnect after the Xvfb died");
@@ -579,7 +530,6 @@ fn mcp_users_share_adopt_and_reconnect() {
     let click = c.tool("click", serde_json::json!({"x":10, "y":10}));
     assert!(click.contains("restarted"), "{click}");
     assert_eq!(c.tool("click", serde_json::json!({"x":10, "y":10})), "OK");
-    // Input first after a restart: refused, not replayed onto the new display.
     unsafe { libc::kill(new_pid, libc::SIGKILL) };
     assert!(wait_until(Duration::from_secs(15), || !alive(new_pid)));
     let typed = c.tool("type_text", serde_json::json!({"text": "stale input"}));
@@ -591,8 +541,6 @@ fn mcp_users_share_adopt_and_reconnect() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A failed request releases what it pressed, not a button an earlier
-/// `left_mouse_down` holds.
 #[test]
 fn failed_request_keeps_an_earlier_held_button() {
     let Some(x) = xvfb("held") else { return };
@@ -609,11 +557,10 @@ fn failed_request_keeps_an_earlier_held_button() {
     b.call(&Request::PointerButton { button: Button::Left, down: false }).unwrap();
     assert!(!button1(&conn));
 
-    // The mechanism: what the request pressed goes, the rest stays.
     let mut i = xcua::input::Input::open(&x.display).unwrap();
     i.button(Button::Left, true).unwrap();
     let before = i.held();
-    i.key(30, true).unwrap(); // evdev KEY_A
+    i.key(30, true).unwrap();
     i.release_since(&before);
     let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
     assert!(keys.iter().all(|&k| k == 0), "key left down: {keys:?}");
@@ -621,7 +568,6 @@ fn failed_request_keeps_an_earlier_held_button() {
     i.button(Button::Left, false).unwrap();
 }
 
-/// Shutdown cuts a long hold_key short and leaves nothing down.
 #[test]
 fn shutdown_cancels_a_hold() {
     let Some(x) = xvfb("hold") else { return };
@@ -639,7 +585,6 @@ fn shutdown_cancels_a_hold() {
     assert!(keys.iter().all(|&k| k == 0), "keys left down: {keys:?}");
 }
 
-/// Clicking a menu-like override-redirect window does not take the focus.
 #[test]
 fn click_does_not_focus_override_redirect() {
     let Some(x) = xvfb("override") else { return };
@@ -669,8 +614,6 @@ fn click_does_not_focus_override_redirect() {
     assert_eq!(conn.get_input_focus().unwrap().reply().unwrap().focus, win, "focus went to the override-redirect window");
 }
 
-/// Without /proc (bwrap --tmpfs /proc) xcua still knows its own Xvfb by the
-/// nonce on its root window: three `up`s start one, `down` stops it.
 #[test]
 fn no_proc_recognises_its_xvfb_by_nonce() {
     let have_bwrap = std::env::var_os("PATH")
@@ -704,9 +647,6 @@ fn no_proc_recognises_its_xvfb_by_nonce() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A stopped (SIGSTOP) Xvfb cannot hang `up` or `down`: probes time out,
-/// and once it stays silent for the whole patience, /proc shows it stopped
-/// and it is replaced.
 #[test]
 fn stopped_xvfb_does_not_hang_up_or_down() {
     if !have_xvfb() {
@@ -734,7 +674,6 @@ fn stopped_xvfb_does_not_hang_up_or_down() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A failed non-input request does not wait behind a running hold_key.
 #[test]
 fn failed_read_does_not_wait_for_input() {
     let Some(x) = xvfb("busy") else { return };
@@ -748,8 +687,6 @@ fn failed_read_does_not_wait_for_input() {
     hold.join().unwrap().unwrap();
 }
 
-/// A slow moment is not a dead server: `up` keeps probing, and an Xvfb that
-/// answers again within the patience is reused, not killed.
 #[test]
 fn slow_xvfb_is_not_killed() {
     if !have_xvfb() {
@@ -761,7 +698,6 @@ fn slow_xvfb_is_not_killed() {
     let pid = cli.pid().unwrap();
     unsafe { libc::kill(pid, libc::SIGSTOP) };
     let up = cli.cmd().arg("up").stdout(std::process::Stdio::piped()).spawn().unwrap();
-    // Longer than one 2 s probe, well inside the 10 s patience.
     std::thread::sleep(Duration::from_secs(3));
     unsafe { libc::kill(pid, libc::SIGCONT) };
     let out = up.wait_with_output().unwrap();
@@ -773,7 +709,6 @@ fn slow_xvfb_is_not_killed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A display xcua attached to gets no _XCUA_NONCE; xcua's own Xvfb has one.
 #[test]
 fn attached_display_is_not_marked() {
     let Some(x) = xvfb("mark") else { return };
@@ -832,7 +767,6 @@ fn mcp_maps_clicks_from_the_last_screenshot_and_types_into_that_window() {
     m.finish();
 }
 
-/// `doctor` never starts a display: with none it says what `up` would start.
 #[test]
 fn doctor_without_a_display_starts_nothing() {
     let dir = std::env::temp_dir().join(format!("xcua-test-doc-{}", std::process::id()));
@@ -846,8 +780,6 @@ fn doctor_without_a_display_starts_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `up --size` refuses a running display of another size; `--restart`
-/// replaces it.
 #[test]
 fn up_size_mismatch_refuses_then_restarts() {
     if !have_xvfb() {
@@ -870,8 +802,6 @@ fn up_size_mismatch_refuses_then_restarts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `up --wm <cmd>` starts a window manager on xcua's display, tracked like
-/// the Xvfb: reported by status, its death reported, stopped by `down`.
 #[test]
 fn up_wm_is_started_reported_and_stopped() {
     if !have_xvfb() {
@@ -890,14 +820,11 @@ fn up_wm_is_started_reported_and_stopped() {
     assert!(wait_until(Duration::from_secs(5), || seen.exists()));
     assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), cli.env_display().unwrap(), "WM not on xcua's display");
     assert!(cli.ok(&["status"]).contains("running; it owns focus"));
-    // A WM that dies is reported, not restarted behind the agent's back.
     unsafe { libc::kill(wm, libc::SIGKILL) };
     assert!(wait_until(Duration::from_secs(5), || !alive(wm)));
     assert!(cli.ok(&["status"]).contains("DIED"));
     let up = cli.ok(&["up"]);
     assert!(up.contains("has died"), "{up}");
-    // Started again on request; a restart brings it back; `down` stops
-    // it with the Xvfb.
     cli.ok(&["up", "--wm", fake.to_str().unwrap()]);
     let before: i32 = std::fs::read_to_string(cli.state.join("wm.pid")).unwrap().split_whitespace().next().unwrap().parse().unwrap();
     let out = cli.ok(&["up", "--size", "400x300", "--restart"]);
@@ -909,7 +836,6 @@ fn up_wm_is_started_reported_and_stopped() {
     assert!(down.contains("stopped window manager") && down.contains("stopped Xvfb"), "{down}");
     assert!(wait_until(Duration::from_secs(5), || !alive(wm) && !alive(xvfb_pid)));
 
-    // --wm auto, when one of the known WMs is installed here.
     if let Some(name) = xcua::xvfb::find_wm() {
         let out = cli.ok(&["up", "--size", "320x240", "--wm", "auto"]);
         assert!(out.contains(&format!("started window manager {name}")), "{out}");
@@ -920,7 +846,6 @@ fn up_wm_is_started_reported_and_stopped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Run xcua with a deadline; None if it had to be killed (a hang).
 fn run_within(cli: &Cli, args: &[&str], limit: Duration) -> Option<(bool, String)> {
     let mut child = cli
         .cmd()
@@ -943,9 +868,6 @@ fn run_within(cli: &Cli, args: &[&str], limit: Duration) -> Option<(bool, String
     None
 }
 
-/// Under real twm (xcua's generated rc), a new window is placed at once
-/// and screenshots keep answering: twm's default interactive placement
-/// grabs the server until someone clicks.
 #[test]
 fn twm_places_windows_without_grabbing() {
     if !have_xvfb() || xcua::xvfb::on_path("twm").is_none() {
@@ -957,7 +879,6 @@ fn twm_places_windows_without_grabbing() {
     let out = cli.ok(&["up", "--size", "640x480", "--wm", "twm"]);
     assert!(out.contains("started window manager twm -f "), "{out}");
     let display = cli.env_display().unwrap();
-    // red_window waits for MapNotify, which interactive placement withholds.
     let (_conn, _win) = red_window(&display);
     let shot = dir.join("s.png");
     let r = run_within(&cli, &["screenshot", "-o", shot.to_str().unwrap()], Duration::from_secs(20));
@@ -968,7 +889,6 @@ fn twm_places_windows_without_grabbing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Without /proc a recorded WM pid is never signalled: it may be anyone's.
 #[test]
 fn no_proc_never_signals_a_wm_pid() {
     let have_bwrap = xcua::xvfb::on_path("bwrap").is_some();
@@ -980,7 +900,6 @@ fn no_proc_never_signals_a_wm_pid() {
     let mut cli = Cli::new(dir.join("state"), None);
     cli.wrap = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/proc"].map(String::from).to_vec();
     cli.ok(&["--size", "320x240", "up"]);
-    // A stale wm.pid naming an unrelated live process.
     let mut bystander = std::process::Command::new("sleep").arg("60").spawn().unwrap();
     std::fs::write(cli.state.join("wm.pid"), format!("{}\n", bystander.id())).unwrap();
     std::fs::write(cli.state.join("wm.cmd"), "jwm\n").unwrap();
@@ -993,8 +912,6 @@ fn no_proc_never_signals_a_wm_pid() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `--wm auto` with no WM installed is a warning, not a failure; an
-/// explicit WM that cannot start fails, saying the display is up.
 #[test]
 fn wm_failures_say_the_display_is_up() {
     let (Some(xvfb_bin), Some(xkbcomp)) = (xcua::xvfb::on_path("Xvfb"), xcua::xvfb::on_path("xkbcomp")) else { return };
@@ -1005,7 +922,6 @@ fn wm_failures_say_the_display_is_up() {
         let _ = std::os::unix::fs::symlink(src, bin.join(name));
     }
     let mut cli = Cli::new(dir.join("state"), None);
-    // A PATH with Xvfb and nothing else: no window manager to find.
     cli.env.push(("PATH".into(), bin.display().to_string()));
     let out = cli.ok(&["up", "--size", "320x240", "--wm", "auto"]);
     assert!(out.contains("no window manager installed") && out.contains("continuing without one"), "{out}");

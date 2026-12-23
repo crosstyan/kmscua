@@ -1,5 +1,3 @@
-//! Optional, unprivileged Skydive network process. No kmscua socket, input
-//! backend or microphone. Stdio carries frame requests and local receipts.
 mod controller;
 mod diagnostics;
 mod events;
@@ -22,38 +20,27 @@ use tokio::{
 
 #[derive(Parser)]
 struct Config {
-    /// Use ChatGPT sign-in and the hosted service. Default is local loopback.
-    #[arg(long)]
+    #[arg(long, help = "Use ChatGPT sign-in and the hosted service. Default is local loopback")]
     connect: bool,
-    /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
-    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN")]
+    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN", help = "Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface")]
     netns_tun: Option<String>,
-    /// Test proxied or TUN STUN and offer privacy without accessing sign-in or Skydive.
-    #[arg(long, conflicts_with = "connect")]
+    #[arg(long, conflicts_with = "connect", help = "Test proxied or TUN STUN and offer privacy without accessing sign-in or Skydive")]
     check_proxy: bool,
-    /// Connect and stop at session.created. No prompt or frames.
-    #[arg(long, requires = "connect")]
+    #[arg(long, requires = "connect", help = "Connect and stop at session.created. No prompt or frames")]
     check_connection: bool,
-    /// Request the macOS computer protocol in the hosted offer.
-    #[arg(long, requires = "connect", conflicts_with = "check_proxy")]
+    #[arg(long, requires = "connect", conflicts_with = "check_proxy", help = "Request the macOS computer protocol in the hosted offer")]
     macos_compat: bool,
-    /// Describe GNOME and its shortcuts in session.context.
-    #[arg(long, requires = "connect", conflicts_with = "check_proxy")]
+    #[arg(long, requires = "connect", conflicts_with = "check_proxy", help = "Describe GNOME and its shortcuts in session.context")]
     gnome: bool,
-    /// Use the versioned frame and action protocol with a local controller.
-    #[arg(long)]
+    #[arg(long, help = "Use the versioned frame and action protocol with a local controller")]
     managed: bool,
-    /// Allow follow-up instructions in the local simulator.
-    #[arg(long, requires = "managed")]
+    #[arg(long, requires = "managed", help = "Allow follow-up instructions in the local simulator")]
     interactive: bool,
-    /// Request pen and clear events when a renderer is connected.
-    #[arg(long, requires = "managed")]
+    #[arg(long, requires = "managed", help = "Request pen and clear events when a renderer is connected")]
     ink: bool,
-    /// Use Linux shortcuts on a dedicated, headless desktop.
-    #[arg(long, conflicts_with = "gnome")]
+    #[arg(long, conflicts_with = "gnome", help = "Use Linux shortcuts on a dedicated, headless desktop")]
     private_desktop: bool,
-    /// Return the last nonempty label after the frame requests.
-    #[arg(long)]
+    #[arg(long, help = "Return the last nonempty label after the frame requests")]
     return_label: bool,
     #[arg(long, default_value_t = 640)]
     width: usize,
@@ -61,7 +48,7 @@ struct Config {
     height: usize,
     #[arg(long,default_value_t=12,value_parser=clap::value_parser!(u8).range(1..=30))]
     fps: u8,
-    /// Session duration in seconds (0 = unlimited; 1..=300 = fixed limit).
+    #[arg(help = "Session duration in seconds (0 = unlimited; 1..=300 = fixed limit)")]
     #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u16).range(0..=300))]
     seconds: u16,
 }
@@ -145,7 +132,6 @@ async fn preview(
         let (answer, server) = loopback::answer(&offer, loopback::scenario(config)).await?;
         session(peer, config, video, prompt, rx, answer, "offline").await?;
         if config.interactive {
-            // The simulator listens for follow-ups until we disconnect.
             let _ = timeout(Duration::from_secs(2), peer.close()).await;
         }
         timeout(Duration::from_secs(3), server)
@@ -169,7 +155,6 @@ async fn start_session(
         .wait_for_data_channel_open(Duration::from_secs(12))
         .await
     {
-        // A server rejection can race the transport close notification.
         if let Ok(Some(reason)) = timeout(Duration::from_millis(300), rejection(rx)).await {
             return Err(reason);
         }
@@ -284,7 +269,6 @@ async fn stream(
             }
             _ = &mut disconnected => bail!("Skydive transport closed"),
             _ = ticker.tick() => {
-                // Only one outstanding request, even if encoding falls behind.
                 let tick = timeout(Duration::from_secs(6), async {
                     output.write_all(b"F").await?;
                     output.flush().await?;
@@ -348,15 +332,10 @@ async fn stream(
 
 fn peer_config() -> PeerConfig {
     PeerConfig {
-        // No host interfaces, multicast DNS or direct STUN, even in hosted mode.
         loopback_only: true,
         ice_servers: Vec::new(),
-        // opendyv treats a single ICE disconnect during startup as terminal.
-        // Give a delayed proxy more than two keepalive intervals to recover.
         ice_keepalive_interval: Some(Duration::from_secs(1)),
         ice_disconnected_timeout: Some(Duration::from_secs(10)),
-        // The endpoint expects m=audio even for text prompts. This creates
-        // an empty RTP track. There is no audio device or Opus producer.
         enable_audio: true,
         ..Default::default()
     }
@@ -396,7 +375,6 @@ fn main() -> Result<()> {
     tracing::subscriber::set_global_default(diagnostics::Startup)?;
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(run(Config::parse()));
-    // A peer disconnect must not wait on a pending stdin read.
     rt.shutdown_timeout(Duration::from_secs(1));
     result
 }

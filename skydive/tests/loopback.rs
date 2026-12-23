@@ -1,5 +1,3 @@
-//! Exercise the helper as a separate process, without a home directory,
-//! desktop capture, or credentials. The answerer validates the failed click.
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
@@ -138,7 +136,6 @@ fn managed_followup_survives_pause_and_closes_on_deadline() -> std::io::Result<(
 
 #[test]
 fn netns_tun_rejects_non_tun_and_invalid_iface_via_cli_and_env() -> std::io::Result<()> {
-    // Reject loopback interface via CLI flag before binding any external socket.
     let output = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
         .env_clear()
         .env("KMSCUA_SKYDIVE_STUN", "1.1.1.1:3478")
@@ -149,7 +146,6 @@ fn netns_tun_rejects_non_tun_and_invalid_iface_via_cli_and_env() -> std::io::Res
     assert!(log.contains("non-TUN") || log.contains("65534"), "{log}");
     assert!(output.stdout.is_empty());
 
-    // Reject invalid interface name supplied via KMSCUA_SKYDIVE_TUN env var.
     let output = Command::new(env!("CARGO_BIN_EXE_cua-skydive"))
         .env_clear()
         .env("KMSCUA_SKYDIVE_TUN", "../eth0")

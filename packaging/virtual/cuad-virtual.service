@@ -2,8 +2,6 @@
 Description=kmscua daemon for the virtual desktop (vkms card, seat-kmscua)
 Documentation=https://github.com/crosstyan/kmscua
 After=systemd-udevd.service
-# Starts after the compositor when both are enabled; if the CRTC is not active
-# yet, cuad exits and Restart= tries again.
 After=kmscua-virtual-weston@.service
 
 [Service]

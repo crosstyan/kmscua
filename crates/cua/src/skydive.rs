@@ -1,4 +1,3 @@
-//! The helper gets downscaled video. Only this controller can authorize input.
 mod control;
 mod daemon;
 mod libexec;
@@ -29,47 +28,36 @@ use std::{
 pub(crate) struct Options {
     #[command(subcommand)]
     cmd: Option<daemon::Subcmd>,
-    /// Share the primary output by connector name. Requires a DMA-BUF grant.
-    #[arg(long)]
+    #[arg(long, help = "Share the primary output by connector name. Requires a DMA-BUF grant")]
     display: Option<String>,
-    /// Accept follow-ups, :pause, :resume [instruction] and :stop on stdin.
-    #[arg(long)]
+    #[arg(long, help = "Accept follow-ups, :pause, :resume [instruction] and :stop on stdin")]
     interactive: bool,
-    /// Permit real input on the selected desktop. Physical input also requires seat monitoring.
-    #[arg(long, requires_all = ["connect", "interactive"], conflicts_with = "synthetic")]
+    #[arg(long, requires_all = ["connect", "interactive"], conflicts_with = "synthetic", help = "Permit real input on the selected desktop. Physical input also requires seat monitoring")]
     execute: bool,
-    /// Optional attempt cap for the whole session (default: unlimited).
+    #[arg(help = "Optional attempt cap for the whole session (default: unlimited)")]
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=5000))]
     max_actions: Option<u16>,
-    /// GNOME Shell controls or visible annotations. Ink is captured in outgoing video.
-    #[arg(long, conflicts_with_all = ["private", "synthetic"])]
+    #[arg(long, conflicts_with_all = ["private", "synthetic"], help = "GNOME Shell controls or visible annotations. Ink is captured in outgoing video")]
     overlay: Option<OverlayMode>,
-    /// Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface.
-    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN")]
+    #[arg(long, value_name = "IFACE", env = "KMSCUA_SKYDIVE_TUN", help = "Route STUN, UDP media, and signaling directly over a Cage L3 TUN interface")]
     netns_tun: Option<String>,
-    /// Generate a moving shape without opening the desktop or daemon.
-    #[arg(long)]
+    #[arg(long, help = "Generate a moving shape without opening the desktop or daemon")]
     synthetic: bool,
-    /// Contact Skydive using the Codex ChatGPT sign-in. Shares video and consumes usage.
-    #[arg(long)]
+    #[arg(long, help = "Contact Skydive using the Codex ChatGPT sign-in. Shares video and consumes usage")]
     connect: bool,
-    /// Declare macOS in the hosted computer protocol.
-    #[arg(long, requires = "connect")]
+    #[arg(long, requires = "connect", help = "Declare macOS in the hosted computer protocol")]
     macos_compat: bool,
-    /// Tell Skydive this display uses GNOME on Linux, including the Super shortcut.
-    #[arg(long, requires = "connect", conflicts_with_all = ["private", "synthetic"])]
+    #[arg(long, requires = "connect", conflicts_with_all = ["private", "synthetic"], help = "Tell Skydive this display uses GNOME on Linux, including the Super shortcut")]
     gnome: bool,
-    /// Show the last label as a native notification after capture ends.
-    #[arg(long)]
+    #[arg(long, help = "Show the last label as a native notification after capture ends")]
     notify: bool,
-    /// Maximum video frame rate.
+    #[arg(help = "Maximum video frame rate")]
     #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u8).range(1..=30))]
     fps: u8,
-    /// Connected seconds (0 = unlimited, 1..=300 = fixed limit). Defaults to 30 or 300 with --interactive.
+    #[arg(help = "Connected seconds (0 = unlimited, 1..=300 = fixed limit). Defaults to 30 or 300 with --interactive")]
     #[arg(long, value_parser = clap::value_parser!(u16).range(0..=300))]
     seconds: Option<u16>,
-    /// Text instruction. No microphone.
-    #[arg(required = true)]
+    #[arg(required = true, help = "Text instruction. No microphone")]
     prompt: Option<String>,
 }
 
@@ -112,9 +100,6 @@ impl Panel {
     }
 }
 
-// Frame timestamps are relative to daemon startup. Anchor their deltas
-// to the local request that preceded the first capture. This deliberately
-// overestimates the age of a frame by the initial setup latency.
 #[cfg(any(feature = "live-stream", test))]
 struct CaptureClock {
     opened: Instant,
@@ -189,7 +174,6 @@ impl Display {
     }
 }
 
-// Fit the negotiated H.264 Baseline level, including macroblock padding.
 fn video_size(w: u32, h: u32) -> Result<(u32, u32)> {
     ensure!(w > 0 && h > 0, "empty display");
     let mut side = w.max(h).min(1280);
@@ -269,7 +253,6 @@ impl Source {
     }
 }
 
-// Reserve the control strip even when the user opted into visible ink.
 fn avoids_bar(gesture: &Gesture, region: Rect) -> bool {
     let below = |y: i32| {
         i64::from(y) - i64::from(region.y) >= i64::from((region.height * 12).div_ceil(100))
@@ -674,7 +657,6 @@ fn serve(
     Ok(())
 }
 
-// Notification daemons may interpret a subset of Pango markup.
 fn notification_body(text: &str) -> String {
     let plain: String = text.chars().filter(|c| !c.is_control()).take(512).collect();
     plain
@@ -734,7 +716,6 @@ mod tests {
         use clap::Parser;
         let parse_raw = |argv: &[&str]| crate::Args::try_parse_from(argv.iter().copied());
 
-        // serve requires one source
         assert!(parse_raw(&["cua", "skydive", "serve"]).is_err());
         assert!(parse_raw(&["cua", "skydive", "serve", "--synthetic", "--idle-ttl", "90"]).is_ok());
         assert!(parse_raw(&[
@@ -769,7 +750,6 @@ mod tests {
         ])
         .is_ok());
 
-        // control client subcommands
         assert!(parse_raw(&["cua", "skydive", "send", "--socket", "/tmp/s.sock", "hello"]).is_ok());
         assert!(parse_raw(&["cua", "skydive", "pause", "--socket", "/tmp/s.sock"]).is_ok());
         assert!(parse_raw(&["cua", "skydive", "resume"]).is_ok());

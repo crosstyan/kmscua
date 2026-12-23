@@ -1,8 +1,4 @@
 #!/bin/sh
-# Fetch drivers/gpu/drm/vkms from the stable tree matching the running kernel.
-# Pass a version when the tree's DRM is newer than its version string says:
-# NVIDIA's 5.15.148-tegra carries 5.18-level DRM (iosys_map, shmem wrappers),
-# so it takes `./fetch.sh 5.18.19`; the plain 5.15 sources do not compile.
 set -e
 ver=${1:-$(uname -r | sed 's/-.*//')}
 dir=$(dirname "$0")/drivers/gpu/drm/vkms

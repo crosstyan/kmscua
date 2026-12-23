@@ -1,9 +1,3 @@
-//! The compositor's monitor layout, read from Sway IPC or Mutter D-Bus.
-//!
-//! DRM reports each CRTC's mode. The compositor knows where the monitors
-//! sit relative to each other and their scale. Send logical rectangles to
-//! cuad, which scales the layout so the primary display is 1:1.
-
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -12,8 +6,6 @@ use kmscua_proto::{Client, LayoutMonitor, Rect, Request, Status};
 use serde::Deserialize;
 use zbus::zvariant::{OwnedValue, Type};
 
-/// Use the caller's Sway socket when specified. If that lookup fails,
-/// reporting the error avoids taking a layout from a different session.
 pub async fn query() -> Result<Vec<LayoutMonitor>> {
     if std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty()) {
         tokio::task::spawn_blocking(query_sway).await?
@@ -55,7 +47,6 @@ fn sway_layout(json: &[u8]) -> Result<Vec<LayoutMonitor>> {
         if output.transform.as_deref().is_some_and(|t| t != "normal") {
             bail!("{connector} is rotated or flipped, which cuad does not support");
         }
-        // Sway's rect is already in logical pixels, including fractional scaling.
         let rect = output.rect.ok_or_else(|| anyhow!("{connector} has no Sway rectangle"))?;
         if rect.width == 0 || rect.height == 0 || connector.is_empty() {
             bail!("invalid active Sway output {connector:?} with rectangle {rect:?}");
@@ -69,8 +60,6 @@ fn sway_layout(json: &[u8]) -> Result<Vec<LayoutMonitor>> {
             primary: false,
         });
     }
-    // Sway's primary field is always false. Focus can change between calls,
-    // so prefer the logical origin and break ties by connector name.
     let (primary, _) = monitors
         .iter()
         .enumerate()
@@ -80,20 +69,10 @@ fn sway_layout(json: &[u8]) -> Result<Vec<LayoutMonitor>> {
     Ok(monitors)
 }
 
-// org.gnome.Mutter.DisplayConfig.GetCurrentState:
-//   (u serial,
-//    a((ssss) a(siiddada{sv}) a{sv}) monitors,
-//    a(iiduba(ssss)a{sv})           logical_monitors,
-//    a{sv}                          properties)
-// The structs mirror the wire shape field for field, so some fields are
-// decoded and never read.
-
-/// connector, vendor, product, serial
 #[derive(Deserialize, Type)]
 #[allow(dead_code)]
 struct MonitorSpec(String, String, String, String);
 
-/// id, width, height, refresh, preferred scale, supported scales, properties
 #[derive(Deserialize, Type)]
 #[allow(dead_code)]
 struct Mode(String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
@@ -102,14 +81,12 @@ struct Mode(String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
 #[allow(dead_code)]
 struct Monitor(MonitorSpec, Vec<Mode>, HashMap<String, OwnedValue>);
 
-/// x, y, scale, transform, primary, monitors (several when mirrored), properties
 #[derive(Deserialize, Type)]
 #[allow(dead_code)]
 struct LogicalMonitor(i32, i32, f64, u32, bool, Vec<MonitorSpec>, HashMap<String, OwnedValue>);
 
 type State = (u32, Vec<Monitor>, Vec<LogicalMonitor>, HashMap<String, OwnedValue>);
 
-/// The layout as Mutter (GNOME Shell) sees it, in logical pixels.
 pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
     let env = crate::session::hydrate();
     crate::session::apply(&env);
@@ -127,7 +104,6 @@ pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
         .await
         .context("org.gnome.Mutter.DisplayConfig.GetCurrentState (for Sway, set SWAYSOCK)")?;
     let (_, monitors, logical, props): State = reply.body().deserialize().context("decode GetCurrentState")?;
-    // layout-mode 1 = logical (positions and sizes in logical px), 2 = physical.
     let physical = props.get("layout-mode").and_then(|v| u32::try_from(v.clone()).ok()) == Some(2);
 
     let mut out = Vec::new();
@@ -145,7 +121,6 @@ pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
                 .or_else(|| m.1.first())
                 .ok_or_else(|| anyhow!("{connector} has no modes"))?;
             let (mut w, mut h) = (mode.1 as f64, mode.2 as f64);
-            // 1, 3, 5, 7 are 90 and 270 degrees, plain and flipped.
             if transform % 2 == 1 {
                 std::mem::swap(&mut w, &mut h);
             }
@@ -153,8 +128,6 @@ pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
                 w /= scale;
                 h /= scale;
             }
-            // Mirrored outputs share one logical rectangle; the daemon draws
-            // each into the same place.
             out.push(LayoutMonitor {
                 connector,
                 x,
@@ -171,19 +144,16 @@ pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
     Ok(out)
 }
 
-/// Read the layout from the compositor and push it to the daemon.
 pub async fn push(c: &Client) -> Result<Status> {
     let monitors = query().await?;
     set(c, monitors).await
 }
 
-/// Push a layout; an empty one resets the daemon to its single-display default.
 pub async fn set(c: &Client, monitors: Vec<LayoutMonitor>) -> Result<Status> {
     let c = c.clone();
     tokio::task::spawn_blocking(move || c.call(&Request::SetLayout { monitors })?.data::<Status>()).await?
 }
 
-/// One line per display, for humans.
 pub fn describe(s: &Status) -> String {
     let mut lines = vec![format!(
         "desktop {}x{} at ({},{}), layout {}",
