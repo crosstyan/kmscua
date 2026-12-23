@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use kmscua_proto::{
-    read_json_frame, write_frame, Header, ImageFormat, LayoutMonitor, RecordInfo, Rect, Request,
+    read_json_frame, write_frame, Header, PenPoint, ImageFormat, LayoutMonitor, RecordInfo, Rect, Request,
     Status,
 };
 use serde_json::json;
@@ -601,6 +601,7 @@ impl Daemon {
         let t0 = Instant::now();
         let name = op_name(&req);
         let motion = matches!(req, Request::Click { .. } | Request::Drag { .. }
+            | Request::PenClick { .. } | Request::PenStroke { .. }
             | Request::Scroll { .. } | Request::PointerMove { .. } | Request::Wake);
         if motion || matches!(req, Request::Type { .. } | Request::KeyCombo { .. } | Request::KeyHold { .. }) {
             self.input.watch(Some(stream.try_clone()?));
@@ -697,6 +698,15 @@ impl Daemon {
                 })?;
                 (json!({}), empty)
             }
+            PenClick { x, y, pressure, tilt_x, tilt_y, eraser, modifiers } => {
+                let point = PenPoint { x, y, pressure, tilt_x, tilt_y };
+                self.input.pen_gesture(&[point], eraser, false, None, &modifiers)?;
+                (json!({}), empty)
+            }
+            PenStroke { points, eraser, smooth, duration, modifiers } => {
+                self.input.pen_gesture(&points, eraser, smooth, duration, &modifiers)?;
+                (json!({}), empty)
+            }
             Scroll {
                 x,
                 y,
@@ -764,6 +774,7 @@ impl Daemon {
         // so `desktop` below is what input will use.
         self.sync_pointer()?;
         let info = self.ask(CaptureCmd::Info)?;
+        let (pointer_device, keyboard_device, pen_device) = self.input.names();
         Ok(Status {
             layout_rev,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -774,8 +785,9 @@ impl Daemon {
             displays: serde_json::from_value(displays)?,
             desktop: self.input.desktop(),
             layout: info.layout,
-            pointer_device: self.input.names().0,
-            keyboard_device: self.input.names().1,
+            pointer_device,
+            keyboard_device,
+            pen_device,
             cursor_supported: info.cursor_supported,
             requests_served: self.served,
             record_dir: info.record_codec.as_ref().map(|_| self.record_dir.clone()),
@@ -789,6 +801,7 @@ fn validate_gesture(expected: u64, current: u64, req: &Request) -> Result<()> {
         bail!("display layout changed since observation, take another screenshot");
     }
     if !matches!(req, Request::PointerMove { .. } | Request::Click { .. } | Request::Drag { .. }
+        | Request::PenClick { .. } | Request::PenStroke { .. }
         | Request::Scroll { .. } | Request::KeyCombo { .. } | Request::Type { .. }) {
         bail!("expected one complete input gesture");
     }
@@ -832,6 +845,8 @@ fn op_name(req: &Request) -> &'static str {
         PointerButton { .. } => "pointer_button",
         Click { .. } => "click",
         Drag { .. } => "drag",
+        PenClick { .. } => "pen_click",
+        PenStroke { .. } => "pen_stroke",
         Scroll { .. } => "scroll",
         Key { .. } => "key",
         KeyCombo { .. } => "key_combo",

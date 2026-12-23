@@ -20,6 +20,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod stroke;
+pub use stroke::sample_stroke;
+
 pub const DEFAULT_SOCKET: &str = "/run/kmscua/cuad.sock";
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 
@@ -55,6 +58,53 @@ pub struct Rect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+/// One sample of a stylus stroke: desktop pixel, pressure 0..1, tilt -64..63.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct PenPoint {
+    pub x: i32,
+    pub y: i32,
+    #[serde(default = "half")]
+    pub pressure: f32,
+    #[serde(default)]
+    pub tilt_x: i32,
+    #[serde(default)]
+    pub tilt_y: i32,
+}
+
+/// Bound daemon work per gesture, including requests sent directly over the socket.
+pub const MAX_PEN_POINTS: usize = 1024;
+
+impl PenPoint {
+    pub fn validate(&self) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.pressure) {
+            bail!("pressure must be in 0..=1");
+        }
+        if !(-64..=63).contains(&self.tilt_x) || !(-64..=63).contains(&self.tilt_y) {
+            bail!("tilt_x and tilt_y must be integers in -64..=63");
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_stroke(points: &[PenPoint], duration: Option<f32>) -> Result<()> {
+    if !(1..=MAX_PEN_POINTS).contains(&points.len()) {
+        bail!("pen_stroke needs 1 to {MAX_PEN_POINTS} points");
+    }
+    if let Some(seconds) = duration {
+        if !(0.01..=10.0).contains(&seconds) || points.len() == 1 {
+            bail!("duration requires at least two points and 0.01 to 10 seconds");
+        }
+    }
+    for (i, p) in points.iter().enumerate() {
+        p.validate().with_context(|| format!("points[{i}]"))?;
+    }
+    Ok(())
+}
+
+fn half() -> f32 {
+    0.5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +175,35 @@ pub enum Request {
         /// Intermediate motion events between the endpoints.
         #[serde(default = "drag_steps")]
         steps: u32,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Stylus tap: hover, touch down at `pressure` (0..1), lift.
+    PenClick {
+        x: i32,
+        y: i32,
+        #[serde(default = "half")]
+        pressure: f32,
+        #[serde(default)]
+        tilt_x: i32,
+        #[serde(default)]
+        tilt_y: i32,
+        #[serde(default)]
+        eraser: bool,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    /// Stylus stroke through `points`, interpolating pressure and tilt.
+    PenStroke {
+        points: Vec<PenPoint>,
+        /// Curve through the points instead of joining them with straight lines.
+        #[serde(default)]
+        smooth: bool,
+        /// Travel time in seconds. By default, pace by path length.
+        #[serde(default)]
+        duration: Option<f32>,
+        #[serde(default)]
+        eraser: bool,
         #[serde(default)]
         modifiers: Vec<String>,
     },
@@ -327,6 +406,9 @@ pub struct Status {
     pub layout: Option<String>,
     pub pointer_device: String,
     pub keyboard_device: String,
+    /// Stylus/tablet device name, empty on backends without one.
+    #[serde(default)]
+    pub pen_device: String,
     pub cursor_supported: bool,
     pub requests_served: u64,
     /// Encoder the recorder will use, None when recording is disabled or no

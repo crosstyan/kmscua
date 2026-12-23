@@ -12,11 +12,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
 from pointer import Pointer
+from tablet import Tablet
 
 # No desktop service activation. In particular, starting the guest app must
 # never activate a singleton in the user's existing session.
@@ -49,6 +51,7 @@ def focused(node):
             "id": node["id"],
             "pid": node["pid"],
             "app_id": node.get("app_id"),
+            "shell": node.get("shell"),
             "title": node["name"],
         }
     for child in node.get("nodes", []) + node.get("floating_nodes", []):
@@ -56,7 +59,7 @@ def focused(node):
             return match
 
 
-def chord(value):
+def chord(value, x11=False):
     key = value.split("+")
     args = []
     for mod in key[:-1]:
@@ -106,10 +109,51 @@ def chord(value):
         raise ValueError("expected an XKB key name")
     if re.fullmatch("[fF][0-9]+", name):
         name = name.upper()
+    if x11:
+        aliases = {"logo": "Super_L", "altgr": "ISO_Level3_Shift"}
+        return "+".join([*(aliases.get(m, m) for m in args[1::2]), name])
     return [*args, "-k", name]
 
 
-def serve(server, env, sway, bus, app, width, height):
+def xwayland_display(env, runtime):
+    # Ask only this Sway process. It chooses an unused display number
+    # and supplies it to its children when Xwayland is enabled.
+    path = runtime / "display"
+    subprocess.run(
+        ["swaymsg", "-s", env["SWAYSOCK"], "-q", "exec", f"printenv DISPLAY > {path}"],
+        env=env, check=True, timeout=5,
+    )
+    for _ in range(250):
+        if path.is_file():
+            display = path.read_text().strip()
+            if re.fullmatch(r":[0-9]+", display):
+                return display
+        time.sleep(0.02)
+    raise RuntimeError("private Sway did not provide an Xwayland display")
+
+
+def serve_preview(listener, env):
+    # Separate read-only socket so watching a 10-second pen stroke doesn't
+    # queue behind its completion. No images are produced without a viewer.
+    while True:
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            return
+        with client:
+            client.settimeout(3)
+            try:
+                frame = subprocess.run(
+                    ["grim", "-c", "-l", "0", "-o", "HEADLESS-1", "-"],
+                    env=env, capture_output=True, check=True, timeout=5,
+                )
+                client.sendall(frame.stdout)
+            except (OSError, subprocess.SubprocessError):
+                # The viewer or the private compositor went away.
+                pass
+
+
+def serve(server, preview, env, sway, bus, app, width, height, tablet):
     def run(*cmd, data=None):
         return subprocess.run(
             cmd, input=data, capture_output=True, env=env, timeout=5, check=True
@@ -133,12 +177,19 @@ def serve(server, env, sway, bus, app, width, height):
     geometry()
     pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
 
-    def request(args):
+    def x11_focused():
+        if "DISPLAY" not in env:
+            return False
+        # Xwayland reads a fixed XKB map. wtype's short-lived Wayland
+        # keymaps can turn text into unrelated X11 key presses.
+        return (focused(query("get_tree")) or {}).get("shell") == "xwayland"
+
+    def request(args, client):
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
             raise ValueError("expected command arguments")
         geometry()
         if args[:1] == ["guard"]:
-            if len(args) < 3 or args[2] not in {"click", "move", "drag", "scroll", "key", "type"}:
+            if len(args) < 3 or args[2] not in {"click", "move", "drag", "scroll", "key", "type", "pen"}:
                 raise ValueError("guard requires a window id and an input command")
             current = focused(query("get_tree"))
             if not current or str(current["id"]) != args[1]:
@@ -146,9 +197,10 @@ def serve(server, env, sway, bus, app, width, height):
             args = args[2:]
         match args:
             case ["info"]:
-                return (
-                    json.dumps({"backend": "sway", "width": width, "height": height}).encode() + b"\n"
-                )
+                info = {"backend": "sway", "width": width, "height": height}
+                if tablet:
+                    info["tablet"] = True
+                return json.dumps(info).encode() + b"\n"
             case ["focus"]:
                 return json.dumps(focused(query("get_tree")) or {}).encode() + b"\n"
             case ["frame"]:
@@ -161,14 +213,26 @@ def serve(server, env, sway, bus, app, width, height):
                 pointer.drag(int(x), int(y), int(a), int(b), *rest)
             case ["scroll", x, y, dx, dy]:
                 pointer.scroll(int(x), int(y), int(dx), int(dy))
+            case ["pen", body]:
+                if not tablet:
+                    raise ValueError("private desktop requires --tablet for stylus input")
+                tablet.stroke(body, client)
             case ["key", key]:
-                run("wtype", "-s", "40", *chord(key))
+                if x11_focused():
+                    run("xdotool", "key", chord(key, x11=True))
+                else:
+                    run("wtype", "-s", "40", *chord(key))
             case ["type", text] if len(text) <= 65536 and "\0" not in text:
-                run("wtype", "-s", "40", "-", data=text.encode())
+                if x11_focused():
+                    run("xdotool", "type", "--delay", "1", "--file", "-", data=text.encode())
+                else:
+                    run("wtype", "-s", "40", "-", data=text.encode())
             case _:
                 raise ValueError("invalid private desktop command or arguments")
         return b"OK\n"
 
+    preview.listen(2)
+    threading.Thread(target=serve_preview, args=(preview, env), daemon=True).start()
     server.listen(8)
     server.settimeout(0.1)
     while app.poll() is None:
@@ -183,7 +247,7 @@ def serve(server, env, sway, bus, app, width, height):
             try:
                 with client.makefile("rb") as stream:
                     body = stream.read(512 * 1024)
-                result = b"+" + request(json.loads(body))
+                result = b"+" + request(json.loads(body), client)
             except (ValueError, subprocess.SubprocessError, OSError, RuntimeError) as error:
                 result = b"-" + str(error).encode()
             try:
@@ -195,10 +259,12 @@ def serve(server, env, sway, bus, app, width, height):
 
 def main():
     parser = argparse.ArgumentParser(
-        usage="start SESSION-DIR [--size WIDTHxHEIGHT] -- PROGRAM [ARG...]"
+        usage="start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] -- PROGRAM [ARG...]"
     )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--size", default="1280x720")
+    parser.add_argument("--tablet", action="store_true", help="enable the private wlroots tablet")
+    parser.add_argument("--xwayland", action="store_true", help="enable a private X11 display")
     if "--" not in sys.argv or sys.argv.index("--") == len(sys.argv) - 1:
         parser.error("a program is required after --")
     split = sys.argv.index("--")
@@ -218,6 +284,10 @@ def main():
         server = resources.enter_context(socket.socket(socket.AF_UNIX))
         server.bind(str(sock))
         resources.callback(sock.unlink, missing_ok=True)
+        preview_path = directory / "preview.sock"
+        preview = resources.enter_context(socket.socket(socket.AF_UNIX))
+        preview.bind(str(preview_path))
+        resources.callback(preview_path.unlink, missing_ok=True)
         # Short paths independent of the working directory and of the host's
         # WAYLAND_DISPLAY, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, etc.
         runtime = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cua-", dir="/tmp")))
@@ -245,17 +315,37 @@ def main():
             if not shutil.which(tool, path=env["PATH"]):
                 parser.error(f"missing {tool} in PATH")
 
-        def launch(*cmd):
-            child = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+        def launch(*cmd, child_env=env, pass_fds=()):
+            child = subprocess.Popen(
+                cmd, env=child_env, start_new_session=True, stdin=subprocess.DEVNULL,
+                pass_fds=pass_fds,
+            )
             resources.callback(stop, child)
             return child
 
+        if args.xwayland and not shutil.which("Xwayland", path=env["PATH"]):
+            parser.error("missing Xwayland in PATH")
         config = runtime / "sway.conf"
         config.write_text(
-            f"xwayland disable\nswaybg_command -\ndefault_border none\n"
+            f"xwayland {'force' if args.xwayland else 'disable'}\nswaybg_command -\ndefault_border none\n"
             f"output HEADLESS-1 mode {width}x{height} pos 0 0 scale 1\n"
         )
-        sway = launch("sway", "-c", str(config))
+        tablet = None
+        if args.tablet:
+            helper = local.parent / "tablet.so"
+            if not helper.is_file():
+                parser.error("run private-desktop/build-tablet before using --tablet")
+            channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            resources.enter_context(channel)
+            with child:
+                fd = child.fileno()
+                sway = launch(
+                    "sway", "-c", str(config), pass_fds=(fd,),
+                    child_env=dict(env, LD_PRELOAD=str(helper), KMSCUA_TABLET_FD=str(fd)),
+                )
+            tablet = Tablet(channel, width, height)
+        else:
+            sway = launch("sway", "-c", str(config))
         ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
         bus_config = runtime / "bus.conf"
         bus_config.write_text(BUS.format(address=env["DBUS_SESSION_BUS_ADDRESS"]))
@@ -270,8 +360,16 @@ def main():
         else:
             raise RuntimeError("private compositor startup timeout")
         env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
+        if args.xwayland:
+            env["DISPLAY"] = xwayland_display(env, runtime)
+            if shutil.which("xdotool", path=env["PATH"]):
+                # Xwayland can consume the first XTEST event while initializing
+                # the input path. Prime it with a release before opening any app.
+                subprocess.run(["xdotool", "keyup", "Shift_L"], env=env, timeout=5, check=True)
+            for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
+                del env[key]
         app = launch(*sys.argv[split + 1 :])
-        return serve(server, env, sway, bus, app, width, height)
+        return serve(server, preview, env, sway, bus, app, width, height, tablet)
 
 
 if __name__ == "__main__":

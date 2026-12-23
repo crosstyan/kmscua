@@ -17,8 +17,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::{DynamicImage, ImageEncoder, ImageFormat as ImgFmt, ImageReader, RgbaImage};
 use kmscua_proto::{
-    Button, CursorInfo, DisplayInfo, Header, ImageFormat, Rect, Reply, Request, ScreenshotInfo,
-    Status,
+    sample_stroke, Button, CursorInfo, DisplayInfo, Header, ImageFormat, PenPoint, Rect, Reply,
+    Request, ScreenshotInfo, Status,
 };
 use serde_json::json;
 
@@ -33,6 +33,7 @@ pub struct PrivateDesktop {
     dir: PathBuf,
     inode: u64,
     region: Rect,
+    tablet: bool,
     pointer: Mutex<(i32, i32)>,
     started: Instant,
     requests_served: AtomicU64,
@@ -67,6 +68,7 @@ impl PrivateDesktop {
                 width: 0,
                 height: 0,
             },
+            tablet: false,
             pointer: Mutex::new((0, 0)),
             started: Instant::now(),
             requests_served: AtomicU64::new(0),
@@ -76,6 +78,8 @@ impl PrivateDesktop {
             backend: String,
             width: u32,
             height: u32,
+            #[serde(default)]
+            tablet: bool,
         }
         let info: Info = serde_json::from_slice(&session.request(&["info"], 1024)?)?;
         ensure!(
@@ -84,6 +88,7 @@ impl PrivateDesktop {
                 && (120..=4096).contains(&info.height),
             "unsupported private output"
         );
+        session.tablet = info.tablet;
         session.region.width = info.width;
         session.region.height = info.height;
         Ok(session)
@@ -190,6 +195,38 @@ impl PrivateDesktop {
         Ok(())
     }
 
+    fn pen(
+        &self,
+        points: &[PenPoint],
+        smooth: bool,
+        duration: Option<f32>,
+        eraser: bool,
+        modifiers: &[String],
+    ) -> Result<Reply> {
+        ensure!(self.tablet, "stylus input requires cuad or a private desktop started with --tablet");
+        ensure!(modifiers.is_empty(), "private tablet does not support keyboard modifiers");
+        let frames = sample_stroke(points, smooth, duration)?;
+        let mut samples = Vec::with_capacity(frames.len());
+        for (time, p) in frames {
+            ensure!(
+                (p.x as u32) < self.region.width && (p.y as u32) < self.region.height,
+                "pen point ({}, {}) outside private desktop", p.x, p.y
+            );
+            samples.push((time.as_micros() as u64, p.x, p.y, p.pressure, p.tilt_x, p.tilt_y));
+        }
+        #[derive(serde::Serialize)]
+        struct Stroke {
+            eraser: bool,
+            samples: Vec<(u64, i32, i32, f32, i32, i32)>,
+        }
+        let body = serde_json::to_string(&Stroke { eraser, samples })?;
+        let reply = self.request_with_timeout(&["pen", &body], 16, Duration::from_secs(20))?;
+        ensure!(reply == b"OK\n", "unexpected private tablet acknowledgement");
+        let last = points.last().unwrap();
+        *self.pointer.lock().unwrap() = (last.x, last.y);
+        Ok(Self::ok_reply(json!({}), Vec::new()))
+    }
+
     fn display_info(&self) -> DisplayInfo {
         DisplayInfo {
             name: "SWAY-1".into(),
@@ -219,6 +256,7 @@ impl PrivateDesktop {
             layout: Some("private".into()),
             pointer_device: "private-sway-pointer".into(),
             keyboard_device: "private-sway-keyboard".into(),
+            pen_device: if self.tablet { "private-sway-tablet".into() } else { String::new() },
             cursor_supported: false,
             requests_served: self.requests_served.load(Ordering::Relaxed),
             record_codec: None,
@@ -411,6 +449,13 @@ impl Backend for PrivateDesktop {
                 *self.pointer.lock().unwrap() = (*x, *y);
                 Ok(Self::ok_reply(json!({}), Vec::new()))
             }
+            Request::PenClick { x, y, pressure, tilt_x, tilt_y, eraser, modifiers } => {
+                let point = PenPoint { x: *x, y: *y, pressure: *pressure, tilt_x: *tilt_x, tilt_y: *tilt_y };
+                self.pen(&[point], false, None, *eraser, modifiers)
+            }
+            Request::PenStroke { points, eraser, smooth, duration, modifiers } => {
+                self.pen(points, *smooth, *duration, *eraser, modifiers)
+            }
             Request::Drag {
                 from_x,
                 from_y,
@@ -480,6 +525,10 @@ impl Backend for PrivateDesktop {
         }
     }
 
+    fn supports_pen(&self) -> bool {
+        self.tablet
+    }
+
     fn types_unicode(&self) -> bool {
         true
     }
@@ -502,6 +551,7 @@ impl Backend for PrivateDesktop {
             "focus": focus,
             "can_screenshot": true,
             "can_input": true,
+            "can_pen": self.tablet,
             "can_paste_unicode": true,
             "can_record": false,
             "buttons": buttons,
@@ -529,6 +579,10 @@ mod tests {
 
     impl MockPrivate {
         fn start(width: u32, height: u32) -> Self {
+            Self::with_tablet(width, height, false)
+        }
+
+        fn with_tablet(width: u32, height: u32, tablet: bool) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "kmscua-priv-test-{}-{}",
                 std::process::id(),
@@ -572,7 +626,7 @@ mod tests {
                                 Some("info") => {
                                     let mut out = b"+".to_vec();
                                     out.extend_from_slice(
-                                        json!({"backend":"sway","width":width,"height":height})
+                                        json!({"backend":"sway","width":width,"height":height,"tablet":tablet})
                                             .to_string()
                                             .as_bytes(),
                                     );
@@ -593,7 +647,7 @@ mod tests {
                                     out.extend_from_slice(&png);
                                     out
                                 }
-                                Some("move" | "click" | "drag" | "scroll" | "key" | "type") => {
+                                Some("move" | "click" | "drag" | "scroll" | "key" | "type" | "pen") => {
                                     b"+OK\n".to_vec()
                                 }
                                 _ => b"-unknown command".to_vec(),
@@ -628,6 +682,31 @@ mod tests {
     }
 
     #[test]
+    fn private_pen_sends_one_validated_timeline() -> Result<()> {
+        let mock = MockPrivate::with_tablet(320, 200, true);
+        let desk = PrivateDesktop::open(&mock.dir)?;
+        assert!(desk.supports_pen());
+        assert!(!desk.status().pen_device.is_empty());
+        let p = PenPoint { x: 2, y: 3, pressure: 0.25, tilt_x: 1, tilt_y: -3 };
+        let end = PenPoint { x: 80, y: 10, pressure: 1.0, ..p };
+        assert!(desk.pen(&[p], false, None, false, &["shift".into()]).is_err());
+        assert!(desk.pen(&[p, PenPoint { x: -1, ..end }], true, None, false, &[]).is_err());
+        desk.call(&Request::PenStroke {
+            points: vec![p, end], smooth: true, duration: Some(0.125), eraser: true, modifiers: vec![],
+        })?;
+        let commands = mock.commands.lock().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1][0], "pen");
+        let stroke: serde_json::Value = serde_json::from_str(&commands[1][1])?;
+        assert_eq!(stroke["eraser"], true);
+        let frames = stroke["samples"].as_array().unwrap();
+        assert_eq!(frames.len(), 17);
+        assert_eq!(frames[0], json!([0, 2, 3, 0.25, 1, -3]));
+        assert_eq!(frames[16], json!([125000, 80, 10, 1.0, 1, -3]));
+        Ok(())
+    }
+
+    #[test]
     fn backend_status_displays_cursor_input_screenshot_and_focus() -> Result<()> {
         let mock = MockPrivate::start(320, 200);
         let desk = PrivateDesktop::open(&mock.dir)?;
@@ -636,6 +715,12 @@ mod tests {
 
         let status: Status = desk.call(&Request::Status)?.data()?;
         assert_eq!(status.layout_rev, 1);
+        assert!(status.pen_device.is_empty());
+        let err = desk.call(&Request::PenStroke {
+            points: vec![kmscua_proto::PenPoint { x: 5, y: 7, pressure: 0.5, tilt_x: 0, tilt_y: 0 }],
+            smooth: false, duration: None, eraser: true, modifiers: vec![],
+        }).unwrap_err();
+        assert!(err.to_string().contains("stylus input requires cuad"));
         assert_eq!(status.pointer_device, "private-sway-pointer");
         assert_eq!(status.keyboard_device, "private-sway-keyboard");
         assert_eq!(status.displays.len(), 1);

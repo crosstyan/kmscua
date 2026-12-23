@@ -1,6 +1,5 @@
-//! Virtual input through uinput: one absolute pointer and one keyboard,
-//! created at daemon start and kept for the daemon's lifetime. The pointer
-//! is rebuilt when the desktop rect changes (a layout push or a hotplug).
+//! Virtual input through uinput: an absolute pointer, keyboard and pen.
+//! The pointer and pen are rebuilt when the desktop rect changes.
 //!
 //! The pointer's `ABS_X`/`ABS_Y` range equals the desktop rect, so
 //! `ABS(x, y)` lands at desktop pixel `(x, y)`: the same space the screenshot
@@ -27,15 +26,28 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 use crate::keymap;
 
+mod pen;
+use pen::build_pen;
+
 pub const POINTER_NAME: &str = "kmscua absolute pointer";
 pub const KEYBOARD_NAME: &str = "kmscua keyboard";
+pub const PEN_NAME: &str = "kmscua pen";
 
 /// Device names carry the seat so a udev rule can route them:
-/// `kmscua@<seat> absolute pointer`, `kmscua@<seat> keyboard`.
-pub fn device_names(seat: Option<&str>) -> (String, String) {
+/// `kmscua@<seat> absolute pointer`, `kmscua@<seat> keyboard`,
+/// `kmscua@<seat> pen`.
+pub fn device_names(seat: Option<&str>) -> (String, String, String) {
     match seat {
-        Some(s) => (format!("kmscua@{s} absolute pointer"), format!("kmscua@{s} keyboard")),
-        None => (POINTER_NAME.to_string(), KEYBOARD_NAME.to_string()),
+        Some(s) => (
+            format!("kmscua@{s} absolute pointer"),
+            format!("kmscua@{s} keyboard"),
+            format!("kmscua@{s} pen"),
+        ),
+        None => (
+            POINTER_NAME.to_string(),
+            KEYBOARD_NAME.to_string(),
+            PEN_NAME.to_string(),
+        ),
     }
 }
 
@@ -135,7 +147,8 @@ impl Device for VirtualDevice {
 pub struct Input<D = VirtualDevice> {
     pointer: D,
     keyboard: D,
-    names: (String, String),
+    pen: Option<D>,
+    names: (String, String, String),
     desktop: Rect,
     motion: MotionTracker,
     client: Option<UnixStream>,
@@ -146,13 +159,18 @@ pub struct Input<D = VirtualDevice> {
 
 impl Input {
     /// The uinput device names, as udev and the compositor see them.
-    pub fn names(&self) -> (String, String) {
-        self.names.clone()
+    pub fn names(&self) -> (String, String, String) {
+        let (pointer, keyboard, mut pen) = self.names.clone();
+        if self.pen.is_none() {
+            pen.clear();
+        }
+        (pointer, keyboard, pen)
     }
 
     pub fn create(desktop: Rect, seat: Option<&str>) -> Result<Self> {
-        let (pointer_name, keyboard_name) = device_names(seat);
+        let (pointer_name, keyboard_name, pen_name) = device_names(seat);
         let pointer = build_pointer(&pointer_name, desktop)?;
+        let pen = build_pen(&pen_name, desktop);
 
         // KEY_ESC..=KEY_MICMUTE: every keyboard key including media keys, and
         // nothing from the BTN_* ranges. Advertising joystick buttons makes
@@ -176,7 +194,8 @@ impl Input {
         Ok(Self {
             pointer,
             keyboard,
-            names: (pointer_name.clone(), keyboard_name.clone()),
+            pen,
+            names: (pointer_name, keyboard_name, pen_name),
             desktop,
             motion: MotionTracker::default(),
             client: None,
@@ -193,7 +212,7 @@ impl Input {
         self.motion.clone()
     }
 
-    /// Rebuild the pointer for a new desktop rect. The ABS range is fixed at
+    /// Rebuild the pointer and pen for a new desktop rect. The ABS range is fixed at
     /// device creation, so this is a new uinput device; the compositor binds
     /// it like a freshly plugged mouse (the same ~600 ms as at start). The
     /// keyboard is untouched. No-op when the rect is unchanged.
@@ -205,12 +224,14 @@ impl Input {
             let _ = self.button(b, false);
         }
         let pointer = build_pointer(&self.names.0, desktop)?;
+        let pen = build_pen(&self.names.2, desktop);
         self.pointer = pointer;
+        self.pen = pen;
         self.held.retain(|c| matches!(c, Control::Key(_)));
         self.desktop = desktop;
         sleep(Duration::from_millis(600));
         log::info!(
-            "pointer range now {}x{} at ({},{})",
+            "pointer/pen range now {}x{} at ({},{})",
             desktop.width,
             desktop.height,
             desktop.x,
@@ -507,16 +528,22 @@ fn button_code(b: Button) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kmscua_proto::PenPoint;
 
     #[derive(Default)]
     struct Recorder {
         keys: Vec<(u16, i32)>,
+        all: Vec<(u16, u16, i32)>,
         disconnect: Option<(u16, UnixStream)>,
         fail_once: Option<(u16, i32)>,
+        fail_always: Option<(u16, i32)>,
     }
 
     impl Device for Recorder {
         fn emit(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+            for event in events {
+                self.all.push((event.event_type().0, event.code(), event.value()));
+            }
             for event in events.iter().filter(|e| e.event_type() == EventType::KEY) {
                 self.keys.push((event.code(), event.value()));
                 if event.value() == 1
@@ -524,7 +551,9 @@ mod tests {
                 {
                     self.disconnect = None;
                 }
-                if self.fail_once == Some((event.code(), event.value())) {
+                if self.fail_once == Some((event.code(), event.value()))
+                    || self.fail_always == Some((event.code(), event.value()))
+                {
                     self.fail_once = None;
                     return Err(std::io::Error::other("failed SYN"));
                 }
@@ -537,6 +566,7 @@ mod tests {
         Input {
             pointer: Recorder::default(),
             keyboard: Recorder::default(),
+            pen: Some(Recorder::default()),
             names: device_names(None),
             desktop: Rect { x: 0, y: 0, width: 100, height: 100 },
             motion: MotionTracker::default(),
@@ -615,6 +645,176 @@ mod tests {
             input.watch(None);
             input.type_text("b", 4).unwrap();
         }
+    }
+
+    #[test]
+    fn invalid_stroke_never_presses_a_modifier_or_touches_the_tablet() {
+        let mut input = recording_input();
+        let p = PenPoint { x: 10, y: 20, pressure: 0.5, tilt_x: 0, tilt_y: 0 };
+        let mut reject = |points: &[PenPoint], duration| {
+            assert!(input.pen_gesture(points, false, true, duration, &["ctrl".into()]).is_err());
+            assert!(input.keyboard.all.is_empty());
+            assert!(input.pen.as_ref().unwrap().all.is_empty());
+        };
+        reject(&[], None);
+        reject(&vec![p; kmscua_proto::MAX_PEN_POINTS + 1], None);
+        reject(&[p], Some(0.1));
+        for duration in [0.0, 10.01, f32::NAN] {
+            reject(&[p, p], Some(duration));
+        }
+        for bad in [
+            PenPoint { x: -1, ..p },
+            PenPoint { y: 100, ..p },
+            PenPoint { pressure: f32::NAN, ..p },
+            PenPoint { pressure: 1.01, ..p },
+            PenPoint { tilt_x: -65, ..p },
+            PenPoint { tilt_y: 64, ..p },
+        ] {
+            reject(&[p, bad], None);
+        }
+        let mods = ["ctrl".into(), "typo".into()];
+        assert!(input.pen_gesture(&[p], false, false, None, &mods).is_err());
+        assert!(input.keyboard.all.is_empty());
+        assert!(input.pen.as_ref().unwrap().all.is_empty());
+    }
+
+    #[test]
+    fn pen_approaches_both_desktop_edges_before_contact() {
+        for (x, expected) in [(-20, [-14, -16, -18, -20]), (79, [73, 75, 77, 79])] {
+            let mut input = recording_input();
+            input.desktop.x = -20;
+            let p = PenPoint { x, y: 20, pressure: 0.5, tilt_x: 0, tilt_y: 0 };
+            input.pen_gesture(&[p], false, false, None, &[]).unwrap();
+            let events = &input.pen.as_ref().unwrap().all;
+            let down = (EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1);
+            let contact = events.iter().position(|e| *e == down).unwrap();
+            let hover = |axis: AbsoluteAxisCode| {
+                events[..contact].iter()
+                    .filter(|(t, c, _)| *t == EventType::ABSOLUTE.0 && *c == axis.0)
+                    .map(|(_, _, v)| *v)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(hover(AbsoluteAxisCode::ABS_X), expected);
+            assert_eq!(hover(AbsoluteAxisCode::ABS_DISTANCE), [10, 7, 5, 3]);
+            assert_eq!(hover(AbsoluteAxisCode::ABS_PRESSURE), [0]);
+        }
+    }
+
+    #[test]
+    fn cancelled_hover_discards_mouse_sample_without_pressing_modifiers() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut input = recording_input();
+        input.motion.reset(Some(input.desktop));
+        input.move_to(7, 8).unwrap();
+        let stale = input.motion.latest().unwrap();
+        let tool = KeyCode::BTN_TOOL_PEN.0;
+        input.pen.as_mut().unwrap().disconnect = Some((tool, client));
+        input.watch(Some(server));
+        let p = PenPoint { x: 10, y: 20, pressure: 0.5, tilt_x: 0, tilt_y: 0 };
+        let err = input.pen_gesture(&[p], false, false, None, &["ctrl".into()]).unwrap_err();
+        assert!(err.to_string().contains("client disconnected"));
+        assert!(input.keyboard.keys.is_empty());
+        assert_eq!(input.pen.as_ref().unwrap().keys, [(tool, 1), (tool, 0)]);
+        assert_eq!(input.motion.latest(), None);
+        assert!(!input.motion.consume(stale));
+    }
+
+    #[test]
+    fn partial_pen_or_modifier_press_unwinds_only_started_controls() {
+        let tool = KeyCode::BTN_TOOL_PEN.0;
+        let shift = KeyCode::KEY_LEFTSHIFT.0;
+        let touch = KeyCode::BTN_TOUCH.0;
+        let p = PenPoint { x: 10, y: 20, pressure: 0.5, tilt_x: 0, tilt_y: 0 };
+        for code in [tool, shift, touch] {
+            let mut input = recording_input();
+            if code == shift {
+                input.keyboard.fail_once = Some((code, 1));
+            } else {
+                input.pen.as_mut().unwrap().fail_once = Some((code, 1));
+            }
+            assert!(input.pen_gesture(&[p], false, false, None, &["shift".into()]).is_err());
+            let pen = input.pen.as_ref().unwrap();
+            if code == tool {
+                assert!(input.keyboard.keys.is_empty());
+            } else {
+                assert!(pen.all.contains(&(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, p.x)));
+                assert_eq!(input.keyboard.keys, [(shift, 1), (shift, 0)]);
+            }
+            if code == touch {
+                assert_eq!(pen.keys, [(tool, 1), (touch, 1), (touch, 0), (tool, 0)]);
+            } else {
+                assert_eq!(pen.keys, [(tool, 1), (tool, 0)]);
+            }
+            assert!(!input.has_held_controls());
+        }
+    }
+
+    #[test]
+    fn disconnect_retries_eraser_lift_before_leaving_proximity() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut input = recording_input();
+        let touch = KeyCode::BTN_TOUCH.0;
+        let rubber = KeyCode::BTN_TOOL_RUBBER.0;
+        let shift = KeyCode::KEY_LEFTSHIFT.0;
+        let pen = input.pen.as_mut().unwrap();
+        pen.disconnect = Some((touch, client));
+        pen.fail_once = Some((touch, 0));
+        input.watch(Some(server));
+        let p = PenPoint { x: 10, y: 20, pressure: 1.0, tilt_x: 0, tilt_y: 0 };
+        let err = input.pen_gesture(&[p, PenPoint { x: 90, ..p }], true, true, None, &["shift".into()])
+            .unwrap_err();
+        assert!(err.to_string().contains("client disconnected"));
+        let pen = input.pen.as_ref().unwrap();
+        assert_eq!(pen.keys, [(rubber, 1), (touch, 1), (touch, 0), (touch, 0), (rubber, 0)]);
+        assert!(!pen.all.contains(&(EventType::ABSOLUTE.0, AbsoluteAxisCode::ABS_X.0, 90)));
+        assert_eq!(input.keyboard.keys, [(shift, 1), (shift, 0)]);
+        assert!(!input.has_held_controls());
+    }
+
+    #[test]
+    fn unrecoverable_pen_release_drops_device_and_unwinds_modifiers() {
+        let p = PenPoint { x: 10, y: 20, pressure: 0.5, tilt_x: 0, tilt_y: 0 };
+        for code in [KeyCode::BTN_TOUCH, KeyCode::BTN_TOOL_PEN] {
+            let mut input = recording_input();
+            input.pen.as_mut().unwrap().fail_always = Some((code.0, 0));
+            let mods = ["ctrl".into()];
+            assert!(input.pen_gesture(&[p], false, false, None, &mods).is_err());
+            assert!(input.pen.is_none());
+            assert!(!input.has_held_controls());
+            assert!(input.pen_gesture(&[p], false, false, None, &mods).is_err());
+            let ctrl = KeyCode::KEY_LEFTCTRL.0;
+            assert_eq!(input.keyboard.keys, [(ctrl, 1), (ctrl, 0)]);
+            assert!(input.pointer.all.is_empty());
+        }
+    }
+
+    #[test]
+    fn pen_stroke_emits_pressure_tilt_and_releases() {
+        let mut input = recording_input();
+        let points = [
+            kmscua_proto::PenPoint { x: 10, y: 20, pressure: 0.0, tilt_x: -64, tilt_y: 63 },
+            kmscua_proto::PenPoint { x: 50, y: 20, pressure: 1.0, tilt_x: 63, tilt_y: -64 },
+        ];
+        input.pen_gesture(&points, false, false, Some(0.08), &[]).unwrap();
+        let pen = input.pen.as_ref().unwrap();
+        assert!(pen.keys.contains(&(KeyCode::BTN_TOOL_PEN.0, 1)));
+        assert!(pen.keys.contains(&(KeyCode::BTN_TOUCH.0, 1)));
+        assert!(pen.keys.contains(&(KeyCode::BTN_TOUCH.0, 0)));
+        assert!(pen.keys.contains(&(KeyCode::BTN_TOOL_PEN.0, 0)));
+        let pressures: Vec<i32> = pen
+            .all
+            .iter()
+            .filter(|(t, c, _)| *t == EventType::ABSOLUTE.0 && *c == AbsoluteAxisCode::ABS_PRESSURE.0)
+            .map(|(_, _, v)| *v)
+            .collect();
+        assert!(pressures.contains(&0));
+        assert!(pressures.contains(&4095));
+        assert!(pen.all.iter().any(|(t, c, v)| *t == EventType::ABSOLUTE.0
+            && *c == AbsoluteAxisCode::ABS_TILT_X.0
+            && *v == -64));
+        assert!(pen.all.iter().any(|(t, c, v)| *t == EventType::ABSOLUTE.0
+            && *c == AbsoluteAxisCode::ABS_TILT_Y.0
+            && *v == 63));
     }
 
     #[test]

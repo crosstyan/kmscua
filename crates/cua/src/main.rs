@@ -18,7 +18,9 @@ use kmscua_mcp::layout;
 use kmscua_mcp::{
     handedness, private_desktop::PrivateDesktop, type_text, video, Backend, ServeOptions,
 };
-use kmscua_proto::{Button, Client, ImageFormat, RecordInfo, Rect, Request, ScreenshotInfo};
+use kmscua_proto::{
+    validate_stroke, Button, Client, ImageFormat, PenPoint, RecordInfo, Rect, Request, ScreenshotInfo,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "cua", version = env!("KMSCUA_BUILD"), about)]
@@ -103,6 +105,26 @@ enum Cmd {
         to_y: i32,
         #[arg(long, default_value = "primary", value_parser = parse_button)]
         button: CliButton,
+    },
+    /// Tap the uinput stylus at desktop pixel X Y.
+    PenClick {
+        x: i32,
+        y: i32,
+        #[command(flatten)]
+        pen: PenOptions,
+    },
+    /// Draw through x,y[,pressure[,tilt_x[,tilt_y]]] points. Point values override flags.
+    PenStroke {
+        #[arg(required = true, value_name = "POINT")]
+        points: Vec<String>,
+        #[command(flatten)]
+        pen: PenOptions,
+        /// Curve through the points. Straight segments by default.
+        #[arg(long)]
+        smooth: bool,
+        /// Travel time in seconds (0.01 to 10). By default, pace by path length.
+        #[arg(long, value_name = "SECONDS")]
+        duration: Option<f32>,
     },
     /// Scroll wheel detents at a point (dy > 0 scrolls down).
     Scroll {
@@ -275,6 +297,82 @@ fn parse_button(s: &str) -> Result<CliButton, String> {
     }
 }
 
+#[derive(clap::Args, Debug)]
+struct PenOptions {
+    /// Pressure from 0 to 1.
+    #[arg(long, default_value_t = 0.5)]
+    pressure: f32,
+    /// X tilt from -64 to 63.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    tilt_x: i32,
+    /// Y tilt from -64 to 63.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    tilt_y: i32,
+    /// Use the eraser end.
+    #[arg(long)]
+    eraser: bool,
+    /// Keys to hold throughout the gesture, e.g. ctrl+shift.
+    #[arg(long, value_name = "CHORD")]
+    modifiers: Vec<String>,
+}
+
+impl PenOptions {
+    fn point(&self, x: i32, y: i32) -> Result<PenPoint> {
+        let point = PenPoint { x, y, pressure: self.pressure, tilt_x: self.tilt_x, tilt_y: self.tilt_y };
+        point.validate()?;
+        Ok(point)
+    }
+
+    fn click(&self, x: i32, y: i32) -> Result<Request> {
+        let PenPoint { x, y, pressure, tilt_x, tilt_y } = self.point(x, y)?;
+        Ok(Request::PenClick {
+            x,
+            y,
+            pressure,
+            tilt_x,
+            tilt_y,
+            eraser: self.eraser,
+            modifiers: self.modifiers.clone(),
+        })
+    }
+
+    fn parse_point(&self, s: &str) -> Result<PenPoint> {
+        let fields: Vec<_> = s.split(',').map(str::trim).collect();
+        if !(2..=5).contains(&fields.len()) {
+            bail!("expected x,y[,pressure[,tilt_x[,tilt_y]]]");
+        }
+        let x = fields[0].parse().context("x must be an integer")?;
+        let y = fields[1].parse().context("y must be an integer")?;
+        let mut point = self.point(x, y)?;
+        if let Some(value) = fields.get(2) {
+            point.pressure = value.parse().context("pressure must be a number")?;
+        }
+        if let Some(value) = fields.get(3) {
+            point.tilt_x = value.parse().context("tilt_x must be an integer")?;
+        }
+        if let Some(value) = fields.get(4) {
+            point.tilt_y = value.parse().context("tilt_y must be an integer")?;
+        }
+        Ok(point)
+    }
+
+    fn stroke(&self, points: &[String], smooth: bool, duration: Option<f32>) -> Result<Request> {
+        let points = points
+            .iter()
+            .enumerate()
+            .map(|(i, s)| self.parse_point(s).with_context(|| format!("points[{i}]")))
+            .collect::<Result<Vec<_>>>()?;
+        validate_stroke(&points, duration)?;
+        Ok(Request::PenStroke {
+            points,
+            smooth,
+            duration,
+            eraser: self.eraser,
+            modifiers: self.modifiers.clone(),
+        })
+    }
+}
+
 fn parse_rect(s: &str) -> Result<Rect, String> {
     let v: Vec<i64> = s
         .split(',')
@@ -443,6 +541,14 @@ fn main() -> Result<()> {
                     modifiers: vec![],
                 })
                 .map(|_| ())
+        }
+        Cmd::PenClick { x, y, pen } => {
+            let request = pen.click(*x, *y)?;
+            open_backend(&args)?.call(&request).map(drop)
+        }
+        Cmd::PenStroke { points, pen, smooth, duration } => {
+            let request = pen.stroke(points, *smooth, *duration)?;
+            open_backend(&args)?.call(&request).map(drop)
         }
         Cmd::Scroll { x, y, dx, dy } => {
             let backend = open_backend(&args)?;
@@ -748,4 +854,67 @@ fn record_cmd(c: &Client, rc: &RecordCmd) -> Result<()> {
 fn print_json(v: &serde_json::Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod pen_tests {
+    use super::*;
+
+    fn request(argv: &[&str]) -> Result<Request> {
+        match Args::try_parse_from(argv)?.cmd {
+            Cmd::PenClick { x, y, pen } => pen.click(x, y),
+            Cmd::PenStroke { points, pen, smooth, duration } => pen.stroke(&points, smooth, duration),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn click_accepts_signed_tilt_and_modifiers() -> Result<()> {
+        let req = request(&[
+            "cua", "pen-click", "90", "23", "--tilt-x", "-64", "--tilt-y", "-10",
+            "--modifiers", "ctrl+shift", "--eraser",
+        ])?;
+        let Request::PenClick { x, y, pressure, tilt_x, tilt_y, eraser, modifiers } = req else {
+            panic!("expected pen click");
+        };
+        assert_eq!((x, y, pressure, tilt_x, tilt_y), (90, 23, 0.5, -64, -10));
+        assert!(eraser);
+        assert_eq!(modifiers, ["ctrl+shift"]);
+        Ok(())
+    }
+
+    #[test]
+    fn stroke_combines_defaults_and_point_overrides() -> Result<()> {
+        let req = request(&[
+            "cua", "pen-stroke", "10,20", "30,40,0.2,63", "50,60,1,6,7", "--pressure",
+            "0.8", "--tilt-x", "20", "--tilt-y", "-15", "--smooth", "--duration", "0.4",
+            "--modifiers", "shift",
+        ])?;
+        let Request::PenStroke { points, smooth, duration, modifiers, .. } = req else {
+            panic!("expected pen stroke");
+        };
+        assert_eq!(points, [
+            PenPoint { x: 10, y: 20, pressure: 0.8, tilt_x: 20, tilt_y: -15 },
+            PenPoint { x: 30, y: 40, pressure: 0.2, tilt_x: 63, tilt_y: -15 },
+            PenPoint { x: 50, y: 60, pressure: 1.0, tilt_x: 6, tilt_y: 7 },
+        ]);
+        assert!(smooth);
+        assert_eq!(duration, Some(0.4));
+        assert_eq!(modifiers, ["shift"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_pen_requests_before_dispatch() {
+        for point in [
+            "1", "1,2,3,4,5,6", "1.5,2", "1,NaN", "1,2,inf", "1,2,NaN", "1,2,1.1",
+            "1,2,0.5,6.2", "1,2,0.5,64", "1,2,0.5,1,-65",
+        ] {
+            let err = request(&["cua", "pen-stroke", "1,1", point]).unwrap_err();
+            assert!(err.to_string().contains("points[1]"), "{point}: {err:#}");
+        }
+        assert!(request(&["cua", "pen-click", "2", "3", "--pressure", "NaN"]).is_err());
+        assert!(request(&["cua", "pen-click", "2", "3", "--tilt-y", "-65"]).is_err());
+        assert!(request(&["cua", "pen-stroke", "1,1", "2,2", "--duration", "inf"]).is_err());
+    }
 }

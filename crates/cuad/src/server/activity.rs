@@ -15,7 +15,7 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
 use super::reply_err;
-use crate::input::{KEYBOARD_NAME, POINTER_NAME};
+use crate::input::{KEYBOARD_NAME, PEN_NAME, POINTER_NAME};
 
 pub(super) struct Watch {
     seat0: bool,
@@ -51,10 +51,10 @@ impl Watch {
 }
 
 fn own_device(name: &str) -> bool {
-    matches!(name, POINTER_NAME | KEYBOARD_NAME)
+    matches!(name, POINTER_NAME | KEYBOARD_NAME | PEN_NAME)
         || name.strip_prefix("kmscua@").is_some_and(|rest| {
             rest.split_once(' ').is_some_and(|(seat, kind)| {
-                !seat.is_empty() && matches!(kind, "keyboard" | "absolute pointer")
+                !seat.is_empty() && matches!(kind, "keyboard" | "absolute pointer" | "pen")
             })
         })
 }
@@ -359,6 +359,8 @@ mod tests {
     #[test]
     fn seat_and_device_filters() {
         assert!(own_device("kmscua absolute pointer"));
+        assert!(own_device("kmscua pen"));
+        assert!(own_device("kmscua@seat-kmscua pen"));
         assert!(own_device("kmscua@seat-kmscua keyboard"));
         assert!(!own_device("kmscua testing keyboard"));
         assert!(!own_device("USB Keyboard"));

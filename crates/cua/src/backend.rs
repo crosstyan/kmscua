@@ -32,6 +32,12 @@ pub trait Backend: Send + Sync {
         self.call(req)
     }
 
+    /// Whether this backend implements tablet gestures. Used at tool registration,
+    /// before any connection to the desktop, so this must not perform I/O.
+    fn supports_pen(&self) -> bool {
+        false
+    }
+
     /// Whether `Request::Type` takes any Unicode text. When true,
     /// [`crate::type_text`] sends the whole string in one request instead of
     /// pasting the non-ASCII runs through the clipboard. cuad's US keymap
@@ -66,6 +72,10 @@ pub trait Backend: Send + Sync {
 }
 
 impl Backend for Client {
+    fn supports_pen(&self) -> bool {
+        true
+    }
+
     fn call(&self, req: &Request) -> Result<Reply> {
         Client::call(self, req)
     }

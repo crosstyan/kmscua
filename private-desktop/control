@@ -14,7 +14,7 @@ def main():
     if args == ["type-stdin"] or (args[0] == "guard" and len(args) == 3 and args[-1] == "type-stdin"):
         args[-1:] = ["type", sys.stdin.read(65537)]
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(10)
+        client.settimeout(20)  # A queued request may wait behind a 10-second stroke.
         client.connect(str(Path(sys.argv[1]) / "control.sock"))
         client.sendall(json.dumps(args, ensure_ascii=False).encode())
         client.shutdown(socket.SHUT_WR)

@@ -245,6 +245,7 @@ impl XBackend {
             layout: cap.layout_source(),
             pointer_device: "xtest".into(),
             keyboard_device: "xtest".into(),
+            pen_device: String::new(),
             cursor_supported: cap.cursor_supported(),
             requests_served: self.served.load(Ordering::Relaxed),
             record_codec: Some(RECORD_CODEC.into()),
@@ -337,6 +338,9 @@ impl XBackend {
                     i.with_modifiers(modifiers, |i| i.drag((*from_x, *from_y), (*to_x, *to_y), *button, *steps))
                 })?;
                 (ok(), empty)
+            }
+            PenClick { .. } | PenStroke { .. } => {
+                bail!("stylus input requires cuad. Use mouse clicks or drags for this desktop")
             }
             Scroll { x, y, dx, dy, modifiers } => {
                 self.input(|i| i.with_modifiers(modifiers, |i| i.scroll(*x, *y, *dx, *dy)))?;
@@ -460,6 +464,8 @@ impl Kind {
             | PointerButton { .. }
             | Click { .. }
             | Drag { .. }
+            | PenClick { .. }
+            | PenStroke { .. }
             | Scroll { .. }
             | Key { .. }
             | KeyCombo { .. }

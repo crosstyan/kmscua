@@ -7,6 +7,7 @@ import json
 import os
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
@@ -73,7 +74,52 @@ def check_calibration(control, title, audit):
     print("Passed: unique pixel matches, delayed stride, wrong answers rejected and run ID")
 
 
-def test(directory, calibrate):
+def check_tablet(directory, control, title, guard):
+    start = [0, 110, 120, 0.3, -30, 20]
+    end = [150_000, 220, 160, 0.9, 15, -10]
+
+    def stroke(*samples, eraser=False):
+        return json.dumps({"eraser": eraser, "samples": samples})
+
+    # Reject the entire path before emitting any hover or touch.
+    for invalid in [
+        stroke(), stroke(end), stroke(start, start, end, start),
+        stroke(start, [10_000_001, *end[1:]]), stroke(start, [100, 960, 120, 1, 0, 0]),
+        stroke(start, [100, 120, 120, float("nan"), 0, 0]),
+        stroke(start, [100, 120, 120, 1, -65, 0]), stroke(*([start] * 2301)),
+    ]:
+        control(*guard, "pen", invalid, fail=True)
+    title("Clicked 1 at 100,100")
+    before = time.monotonic()
+    control(*guard, "pen", stroke(start, end))
+    assert time.monotonic() - before >= 0.15
+    title("Clicked 1 at 110,120")
+
+    # End the request with SHUT_WR just like the Rust client. Close fully
+    # while the tip is down. The next stroke must not wait for the 9s motion.
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(str(directory / "control.sock"))
+        body = stroke([0, 140, 160, 0.5, 0, 0], [9_000_000, *end[1:]])
+        client.sendall(json.dumps(["pen", body]).encode())
+        client.shutdown(socket.SHUT_WR)
+        time.sleep(0.25)
+        # The spectator must be able to see the stroke before tip-up.
+        with socket.socket(socket.AF_UNIX) as viewer:
+            viewer.settimeout(2)
+            viewer.connect(str(directory / "preview.sock"))
+            with viewer.makefile("rb") as stream:
+                image = stream.read()
+            assert image.startswith(b"\x89PNG")
+            assert struct.unpack(">II", image[16:24]) == (960, 720)
+    before = time.monotonic()
+    title("Clicked 1 at 140,160")
+    control("pen", stroke([0, 180, 200, 0.8, 0, 0], eraser=True))
+    title("Clicked 1 at 180,200")
+    assert time.monotonic() - before < 3
+    print("Passed: tablet validation, pacing, disconnect cleanup and eraser tap")
+
+
+def test(directory, calibrate, tablet, xwayland):
     def control(*args, data=None, fail=False):
         r = subprocess.run(
             [HERE / "control", directory, *args],
@@ -107,8 +153,16 @@ def test(directory, calibrate):
         DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus",
     )
     width, app = (1280, "calibrate") if calibrate else (960, "demo")
+    cmd = [HERE / "start", directory, "--size", f"{width}x720"]
+    if tablet:
+        cmd.append("--tablet")
+    if xwayland:
+        cmd.append("--xwayland")
+    cmd.append("--")
+    if xwayland:
+        cmd.extend(["env", "GDK_BACKEND=x11"])
     p = subprocess.Popen(
-        [HERE / "start", directory, "--size", f"{width}x720", "--", HERE / app],
+        [*cmd, HERE / app],
         env=env,
         stdout=subprocess.PIPE if calibrate else None,
         bufsize=0,
@@ -123,7 +177,10 @@ def test(directory, calibrate):
                 if p.poll() is not None or time.monotonic() > until:
                     raise
                 time.sleep(0.025)
-        assert info == {"width": width, "height": 720, "backend": "sway"}
+        expected = {"width": width, "height": 720, "backend": "sway"}
+        if tablet:
+            expected["tablet"] = True
+        assert info == expected
         if calibrate:
             return check_calibration(control, title, p.stdout)
         focus = title("Private notes")
@@ -134,7 +191,13 @@ def test(directory, calibrate):
         assert runtime.parent == Path("/tmp") and runtime.name.startswith("cua-")
         assert Path(os.fsdecode(env[b"WAYLAND_DISPLAY"])).parent == runtime
         assert env[b"DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={runtime}/bus".encode()
-        assert b"DISPLAY" not in env and b"WAYLAND_SOCKET" not in env
+        assert b"WAYLAND_SOCKET" not in env and b"XAUTHORITY" not in env
+        assert b"KMSCUA_TABLET_FD" not in env and b"LD_PRELOAD" not in env
+        if xwayland:
+            assert env[b"DISPLAY"].startswith(b":") and env[b"DISPLAY"] != b":999"
+            assert env[b"GDK_BACKEND"] == b"x11"
+        else:
+            assert b"DISPLAY" not in env
 
         before = control("frame")
         assert before[:8] == b"\x89PNG\r\n\x1a\n"
@@ -183,6 +246,9 @@ def test(directory, calibrate):
             control(*guard, "click", "480", "355")  # Return focus to the entry.
             control(*guard, "key", "ctrl+a")
             print("Passed: labels, stale generation, fresh frame, move + click and action budget")
+        if xwayland:
+            control(*guard, "click", "480", "355")
+            time.sleep(0.2)
         control(*guard, "type", "hello")
         control(*guard, "key", "enter")
         title("Saved: hello")
@@ -194,6 +260,9 @@ def test(directory, calibrate):
         control(*guard, "move", "0", "0")
         control(*guard, "click", "40", "120", "right")
         title("Clicked 3 at 40,120")
+        if xwayland:
+            # GTK/X11 can use the first axis event to establish a baseline.
+            control(*guard, "scroll", "60", "160", "0", "-1")
         control(*guard, "scroll", "60", "160", "0", "-2")
         title("Scrolled 0,-2")
         control(*guard, "drag", "100", "100", "200", "220")
@@ -201,12 +270,17 @@ def test(directory, calibrate):
         control(*guard, "click", "960", "2", fail=True)
         control(*guard, "drag", "1", "2", "-1", "5", fail=True)
         control("unknown", fail=True)
+        if tablet:
+            check_tablet(directory, control, title, guard)
+        else:
+            assert b"--tablet" in control("pen", "{}", fail=True)
     finally:
         p.terminate()
         p.wait(timeout=6)
         if p.stdout:
             p.stdout.close()
     assert not (directory / "control.sock").exists()
+    assert not (directory / "preview.sock").exists()
     assert not runtime.exists()
     assert not Path(f"/proc/{pid}").exists()
     control("info", fail=True)
@@ -216,6 +290,8 @@ def test(directory, calibrate):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibrate", action="store_true", help="test the Scanout Lab GTK app")
+    parser.add_argument("--tablet", action="store_true", help="test the private wlroots tablet")
+    parser.add_argument("--xwayland", action="store_true", help="run the GTK fixture on private X11")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        test(Path(directory), args.calibrate)
+        test(Path(directory), args.calibrate, args.tablet, args.xwayland)

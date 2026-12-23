@@ -1,0 +1,11 @@
+#!/bin/sh
+# Build against the same wlroots ABI as the private copy of Sway.
+set -eu
+here=$(dirname "$(realpath "$0")")
+out=${1:-"$here/.deps/tablet.so"}
+mkdir -p "$(dirname "$out")"
+export PKG_CONFIG_PATH="$here/.deps/usr/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+flags=$(pkg-config --define-prefix --cflags --libs wlroots-0.20 wayland-server)
+# shellcheck disable=SC2086
+exec "${CC:-cc}" -std=gnu11 -Wall -Wextra -O2 -fPIC -shared -Wl,-z,defs \
+    "$here/tablet.c" -o "$out" $flags -ldl

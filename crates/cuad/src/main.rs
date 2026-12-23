@@ -1,7 +1,7 @@
 //! cuad: the privileged half of kmscua.
 //!
 //! Runs as root (or with CAP_SYS_ADMIN for the DRM side and rw /dev/uinput).
-//! Owns one libdrmtap context per active CRTC and two uinput devices for its
+//! Owns one libdrmtap context per active CRTC and three uinput devices for its
 //! whole lifetime, and answers requests on a unix socket. It never talks to
 //! a compositor: the one thing only the compositor knows, how the monitors
 //! are arranged, the client reads there and pushes here (`cua layout`).
