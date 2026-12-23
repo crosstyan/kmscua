@@ -4,6 +4,7 @@
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 
 
@@ -14,8 +15,21 @@ def main():
     if args == ["type-stdin"] or (args[0] == "guard" and len(args) == 3 and args[-1] == "type-stdin"):
         args[-1:] = ["type", sys.stdin.read(65537)]
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(20)  # A queued request may wait behind a 10-second stroke.
-        client.connect(str(Path(sys.argv[1]) / "control.sock"))
+        client.settimeout(20)
+        path = str(Path(sys.argv[1]) / "control.sock")
+        if args == ["wait"]:
+            deadline = time.monotonic() + 6
+            args = ["info"]
+            while True:
+                try:
+                    client.connect(path)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.025)
+        else:
+            client.connect(path)
         client.sendall(json.dumps(args, ensure_ascii=False).encode())
         client.shutdown(socket.SHUT_WR)
         with client.makefile("rb") as reply:

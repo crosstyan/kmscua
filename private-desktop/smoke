@@ -17,7 +17,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-
 def check_calibration(control, title, audit):
     """Check the rendered candidates independently of the app's decoder."""
     import cairo
@@ -35,7 +34,6 @@ def check_calibration(control, title, audit):
         )
 
     def match(y, reference=None):
-        # The new Sway title can arrive before the corresponding repaint.
         until = time.monotonic() + 3
         while True:
             image = cairo.ImageSurface.create_from_png(io.BytesIO(control("frame")))
@@ -74,7 +72,6 @@ def check_calibration(control, title, audit):
     assert done["receipt"]
     print("Passed: unique pixel matches, delayed stride, wrong answers rejected and run ID")
 
-
 def check_tablet(directory, control, title, guard):
     start = [0, 110, 120, 0.3, -30, 20]
     end = [150_000, 220, 160, 0.9, 15, -10]
@@ -82,7 +79,6 @@ def check_tablet(directory, control, title, guard):
     def stroke(*samples, eraser=False):
         return json.dumps({"eraser": eraser, "samples": samples})
 
-    # Reject the entire path before emitting any hover or touch.
     for invalid in [
         stroke(), stroke(end), stroke(start, start, end, start),
         stroke(start, [10_000_001, *end[1:]]), stroke(start, [100, 960, 120, 1, 0, 0]),
@@ -96,15 +92,12 @@ def check_tablet(directory, control, title, guard):
     assert time.monotonic() - before >= 0.15
     title("Clicked 1 at 110,120")
 
-    # End the request with SHUT_WR just like the Rust client. Close fully
-    # while the tip is down. The next stroke must not wait for the 9s motion.
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(str(directory / "control.sock"))
         body = stroke([0, 140, 160, 0.5, 0, 0], [9_000_000, *end[1:]])
         client.sendall(json.dumps(["pen", body]).encode())
         client.shutdown(socket.SHUT_WR)
         time.sleep(0.25)
-        # The spectator must be able to see the stroke before tip-up.
         with socket.socket(socket.AF_UNIX) as viewer:
             viewer.settimeout(2)
             viewer.connect(str(directory / "preview.sock"))
@@ -118,7 +111,6 @@ def check_tablet(directory, control, title, guard):
     title("Clicked 1 at 180,200")
     assert time.monotonic() - before < 3
     print("Passed: tablet validation, pacing, disconnect cleanup and eraser tap")
-
 
 def check_mcp(cua, directory, tablet):
     with subprocess.Popen(
@@ -162,7 +154,6 @@ def check_mcp(cua, directory, tablet):
             if server.poll() is None:
                 server.kill()
 
-
 def test(directory, calibrate, tablet, xwayland):
     def control(*args, data=None, fail=False):
         r = subprocess.run(
@@ -188,7 +179,6 @@ def test(directory, calibrate, tablet, xwayland):
                 raise AssertionError(f"expected {want!r}, received {row}")
             time.sleep(0.02)
 
-    # A broken display in the caller cannot change session selection.
     env = dict(
         os.environ,
         WAYLAND_DISPLAY="/invalid/display",
@@ -212,15 +202,7 @@ def test(directory, calibrate, tablet, xwayland):
         bufsize=0,
     )
     try:
-        until = time.monotonic() + 5
-        while True:
-            try:
-                info = json.loads(control("info"))
-                break
-            except subprocess.CalledProcessError:
-                if p.poll() is not None or time.monotonic() > until:
-                    raise
-                time.sleep(0.025)
+        info = json.loads(control("wait"))
         expected = {"width": width, "height": 720, "backend": "sway"}
         if tablet:
             expected["tablet"] = True
@@ -249,8 +231,6 @@ def test(directory, calibrate, tablet, xwayland):
         guard = ["guard", str(focus["id"])]
         assert b"focus changed" in control("guard", "0", "type", "wrong", fail=True)
         if cua := os.environ.get("KMSCUA_TEST_SKYDIVE"):
-            # Copy the controller so current_exe() finds only our pipe fixture.
-            # No installed WebRTC helper, account directory or external peer.
             exe = shutil.copyfile(cua, directory / "cua")
             exe.chmod(0o700)
             shutil.copy2(HERE / "test-peer", directory / "cua-skydive")
@@ -275,8 +255,6 @@ def test(directory, calibrate, tablet, xwayland):
                 ) as controller,
             ):
                 try:
-                    # Keep stdin open during the exchange. EOF stops an
-                    # interactive session before the test peer can finish.
                     status = controller.wait(timeout=12)
                     log.seek(0)
                     output = log.read()
@@ -287,7 +265,7 @@ def test(directory, calibrate, tablet, xwayland):
                     if controller.poll() is None:
                         controller.kill()
             title("Saved: Desktop")
-            control(*guard, "click", "480", "355")  # Return focus to the entry.
+            control(*guard, "click", "480", "355")
             control(*guard, "key", "ctrl+a")
             print("Passed: labels, stale generation, fresh frame, move + click and action budget")
         if xwayland:
@@ -309,7 +287,6 @@ def test(directory, calibrate, tablet, xwayland):
         control(*guard, "click", "40", "120", "right")
         title("Clicked 3 at 40,120")
         if xwayland:
-            # GTK/X11 can use the first axis event to establish a baseline.
             control(*guard, "scroll", "60", "160", "0", "-1")
         control(*guard, "scroll", "60", "160", "0", "-2")
         title("Scrolled 0,-2")
@@ -333,7 +310,6 @@ def test(directory, calibrate, tablet, xwayland):
     assert not Path(f"/proc/{pid}").exists()
     control("info", fail=True)
     print("Passed: private sockets, focus guard, PNG, typing, pointer, bounds and teardown")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
