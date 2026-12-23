@@ -3,14 +3,6 @@
 Research done 2026-09-22 on a Jetson Orin running Ubuntu 22.04, GNOME Shell 42.9 on
 Wayland. Everything marked *measured* was run on that machine; the rest is linked.
 
-## The problem
-
-An agent needs three things from a Linux desktop: pixels, input, and structure. On
-Wayland every one of them is gated by the compositor, and every gate looks different on
-GNOME, KDE, wlroots and Xfce. The result is a landscape of tools that each work on one
-compositor, on one version, or only after a consent dialog that a background process
-cannot click.
-
 ## What was tried on this machine (measured)
 
 | Path | Result on GNOME 42 Wayland |
@@ -102,40 +94,6 @@ call, ~150-300 ms on this machine, so that is the tool. The tree as an action sp
 skipped: Claude is trained on pixels, Codex on the macOS AX grammar, and a Linux AT-SPI
 tree is a dialect neither has seen.
 
-## Agent-facing recording: what works elsewhere
-
-Nobody hands a model a video. The patterns that work:
-
-- **[Playwright](https://playwright.dev/docs/videos)** records `.webm` and a
-  [trace](https://playwright.dev/docs/trace-viewer) with a screenshot filmstrip plus
-  before/after DOM snapshots; [`toHaveScreenshot`](https://playwright.dev/docs/api/class-pageassertions)
-  waits until two consecutive screenshots match.
-- **[browser-use](https://github.com/browser-use/browser-use/blob/main/browser_use/agent/gif.py)**
-  compiles history into a GIF, one frame per step with the goal overlaid.
-- **[Cua trajectories](https://cua.ai/docs/agent-sdk/callbacks/trajectories)** save messages,
-  calls and screenshots with a viewer.
-- **[OSWorld](https://github.com/xlang-ai/OSWorld)** keeps `traj.jsonl`, `step_*.png` and
-  `recording.mp4` side by side.
-- **codex `record-replay-linux`** ([in codex-desktop-linux](https://github.com/ilysenko/codex-desktop-linux))
-  records events and a timeline, not video, and compiles them into a skill.
-- **[vncdotool](https://github.com/sibson/vncdotool/pull/477)** has `stable SECONDS [FUZZ]` and
-  a region variant `rstable`.
-- **[DynamicUI / DynamicGUIBench](https://arxiv.org/html/2604.25380v1)** shows that frames
-  between actions are where single-screenshot agents go blind, and that a few relevant
-  keyframes beat many; [GUI-World](https://arxiv.org/pdf/2406.10819) shows models fail on
-  dynamic content without keyframes or operation history.
-
-kmscua's `record_stop` manifest + timeline + contact sheet, `record_frames … between`,
-`wait_for_stable` and `wait_for_change` follow directly from these.
-
-One observed session (2026-09-22, a Flutter app's replay flicker) showed what was
-missing: the agent called `record_frames` once, then wrote its own ffmpeg pipelines to
-crop the video to the panel it cared about, decode every frame, diff consecutive frames
-with PIL and tile the results into dense sheets. Those three needs, a region, a
-frame-by-frame change list, and tiling, became `region`, `scene` (per-frame pixel diff,
-not ffmpeg's scene score) and `sheet`, plus `cua record changes` for agents that prefer
-the shell.
-
 ## Image pipeline (measured)
 
 The first version resized with `image::imageops::resize`, which was the whole screenshot
@@ -154,33 +112,10 @@ budget. On a real 4K frame, one thread unless noted:
 | `image` JPEG q85 | 36 ms + 5 ms RGB conversion |
 | [`jpeg-encoder`](https://github.com/vstroebel/jpeg-encoder) q85 from RGBA | 27 ms |
 
-kmscua uses the parallel box filter for the integer part of the reduction and
-`fast_image_resize` Bilinear for the residual, then Fast+Sub PNG.
+[Current pixel pipeline](../crates/pixels/src/lib.rs) · [Vendor tool shapes](vendor-tool-shapes.md)
 
-## Vendor tool shapes
+## Skydive and Cage L3 WebRTC
 
-Recorded in [vendor-tool-shapes.md](vendor-tool-shapes.md). kmscua's MCP surface copies the
-Claude family verbatim; the Codex family is in [TODO.md](../TODO.md).
-
-## Live planners, Decision APIs, Skydive, and Cage L3 WebRTC (2026-12)
-
-Later work extended kmscua from a low-level MCP/CLI driver into a three-tier
-perception-and-control runner (`cua live`, `cua decide`) and an optional
-WebRTC transport (`cua skydive`):
-
-- **Dive Makeup Classic planners & native Gemini VLM**: `worker/` adapts
-  [Dive Makeup](https://github.com/web-casa/divemakeup) Classic planners
-  (Apache-2.0; see [`worker/NOTICE.md`](../worker/NOTICE.md)) for
-  `openai-compat`, `responses` (including GPT-6.3 Astra client-side
-  `video_read`), and `anthropic`, alongside a native Google Gemini
-  `generateContent` planner (`--provider gemini`).
-- **Multimodal Decision APIs (`gemini-decision-2`, `gpt-6-luna`)**: instead
-  of burning full VLM generation tokens on binary checks (`--watch`) or
-  completion verification (`--decider`), kmscua pairs a local L0 64×36
-  Rec.601 luma dirty-grid (`crates/cua/src/live/luma.rs`) with L1
-  zero-output-token structured probability APIs (`POST /v1beta/decisions` on
-  Gemini, `POST /v1/decisions` on OpenAI), also exposed directly as
-  `cua decide`.
 - **OpenAI Skydive** ([announcement, Dec 14, 2026](https://openai.com/index/meet-skydive/)):
   showed that replacing screenshot-polling loops with continuous LiveKit WebRTC
   video (H.264/H.265) + Opus audio and DataChannel batched JSON commands

@@ -1,17 +1,10 @@
 # GNOME Wayland overlay
 
-The [Shell extension](../overlay/kmscua@kmscua.local) draws guidance and
-action highlights on one physical monitor and adds Pause, Resume, and Stop
-controls. An unprivileged [bridge](../overlay/kmscua-overlay) connects the
-shared controller (`crates/cua/src/live/overlay.rs`) to GNOME Shell over the
-user's session bus for both `cua live --overlay controls|ink` and
-`cua skydive --overlay controls|ink`. Neither component reads the desktop or
-injects input; only the bar buttons accept pointer events.
-
-`packaging/install.sh` (with `KMSCUA_LIVE=1` or `KMSCUA_SKYDIVE=1`) installs
-the bridge to `/usr/local/libexec/kmscua/kmscua-overlay`. `cua` resolves it
-via `KMSCUA_LIBEXEC_DIR` → sibling of `cua` → `/usr/local/libexec/kmscua/kmscua-overlay`
-→ `/usr/libexec/kmscua/kmscua-overlay`.
+| Component | Install |
+|---|---|
+| [Controller](../crates/cua/src/skydive/overlay.rs) and [bridge](../overlay/kmscua-overlay) | `KMSCUA_SKYDIVE=1 packaging/install.sh` |
+| [GNOME Shell 51 extension](../overlay/kmscua@kmscua.local) | Desktop user, instructions below |
+| Controls or controls with drawing | `cua skydive --overlay controls` or `--overlay ink` |
 
 **KMS can capture everything GNOME draws.** Full `ink` mode can send guidance,
 subtitles, and controls back to the model. For controls alone, set

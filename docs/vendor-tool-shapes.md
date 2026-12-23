@@ -21,7 +21,7 @@ covers the macOS MCP interface. Windows uses a [window-based API](#windows-sky-w
 | Batch | Claude Code `computer_batch {actions:[…]}`; API: several `tool_use` blocks per turn | none | `computer_call.actions[]` | one or parallel function calls |
 | Clipboard | Claude Code `read_clipboard`, `write_clipboard {text}` | none | none | none |
 
-## 2. Claude family (`--tools all` and `--tools core`)
+## 2. Claude family
 
 `computer_toolset_20260801` is **GA** (no beta header required). It is a flat toolset
 (`toolset_name: "computer"`) rather than a single `computer {action}` enum. Members:
@@ -166,15 +166,13 @@ Sky uses UI Automation, Windows Graphics Capture and `SendInput` for mouse
 and keyboard events. The cited interface exposes no equivalent of Windows'
 [synthetic pen input](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-injectsyntheticpointerinput).
 
-### kmscua's default profile
+### kmscua
 
-`cua mcp --tools sky` combines the desktop click fields, drag endpoints,
-`press_key`, `type_text` and the Windows scroll field names. The compositor
-still chooses where input goes. The profile uses screenshot coordinates
-and signed wheel ticks. It does not implement window handles, screenshot
-IDs, indexed accessibility actions or the Sky JavaScript transport.
-The names are a usability choice. The reports above do not establish what
-an agent was trained on. See the [MCP examples](../README.md#mcp-server-cua-mcp--xcua-mcp).
+[Desktop actions](../README.md#actions) · [Typed schemas](../crates/cua/src/mcp/sky.rs)
+
+| Target | Position | Scroll | Transport |
+|---|---|---|---|
+| Focused desktop | Last full screenshot pixels | Signed wheel ticks | stdio MCP |
 
 ## 4. OpenAI Responses API (3 patterns)
 
@@ -242,12 +240,3 @@ Source: https://ai.google.dev/gemini-api/docs/computer-use
   stream over LiveKit WebRTC with DataChannel batched JSON commands (`move`, `click`,
   `drag`, `type`, `hotkey`, `launch`), frame generation fences, and multi-display
   thumbnail packing into a single video frame.
-
-## 7. Rules kmscua follows
-
-1. Copy names and parameter spellings exactly, including the odd ones.
-2. Flat tools, not a `computer {action}` enum, except inside `computer_batch`.
-3. Actions answer `OK`; `screenshot` is image only; `cursor_position` is `X=…, Y=…`.
-4. Extras (`settle`, `wait_for_stable`, `wait_for_change`, `record_*`, `pen_*`) are
-   separate tools or optional parameters.
-5. Descriptions are prompt text; reuse the vendor wording where it carries a rule.

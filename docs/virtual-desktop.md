@@ -1,63 +1,46 @@
-# Virtual desktop on vkms
+# Virtual KMS
 
-An agent desktop that is not your desktop, captured and driven by the same kmscua,
-with nothing nested and no compositor API involved: a second DRM card that exists
-only in the kernel, a compositor on it, and a second `cuad`.
-
-```
- vkms.ko  ──►  /dev/dri/cardN (connector Virtual-1, 1920x1080, dumb buffers)
-                  ▲ master                ▲ read-only GetFB2 + mmap
-                  │                       │
-   weston --backend=drm --renderer=pixman   cuad --device …/platform-vkms-card
-          --seat=seat-kmscua                     --seat seat-kmscua
-                  ▲ libinput, ID_SEAT=seat-kmscua        │ creates
-                  └──── kmscua@seat-kmscua pointer/keyboard (uinput) ◄┘
-```
-
-`install.sh` in `packaging/virtual/` sets it all up; the pieces and why each exists:
-
-| Piece | Why |
+| Layer | Device or process |
 |---|---|
-| `kernel/vkms/` | The L4T kernel ships without `CONFIG_DRM_VKMS`; the module is built out of tree like `uinput.ko`. NVIDIA's "5.15.148" tree carries 5.18-level DRM (`iosys_map`, shmem wrappers, 6-argument `drm_writeback_connector_init`), so the sources are the v5.18.19 ones, not v5.15.148's. |
-| `72-kmscua-virtual.rules` | `cuad --seat seat-kmscua` names its uinput devices `kmscua@seat-kmscua …`; the rule sets `ID_SEAT=seat-kmscua` so weston's libinput takes them and GNOME's ignores them, and opens them to group `kmscua` so weston runs unprivileged. The card itself needs no rule: mutter ships one that ignores vkms, and without `ID_SEAT` the card stays on seat0 where logind and gdm do nothing new with it. |
-| `libseat-nonblock.so` | libseat 0.6.4's `noop` backend opens devices without `O_NONBLOCK`; libinput drains each evdev fd with a blocking `read` and weston hangs after "Using Pixman renderer". The shim sets the flag after `libseat_open_device`. Fixed in newer libseat. |
-| `kmscua-weston.sh` | Resolves the card from `/dev/dri/by-path/platform-vkms-card` (the number moves), runs weston with the pixman renderer (vkms has no render node; dumb buffers are linear XRGB, which is also the cheapest path for libdrmtap), `LIBSEAT_BACKEND=noop` (no logind session, no VT), on seat `seat-kmscua`. |
-| `kmscua-virtual-weston@.service` | Runs as the desktop's user with supplementary groups `kmscua` and `video`. Socket at `/run/kmscua-virtual/wayland/wayland-0`; clients use that absolute path as `WAYLAND_DISPLAY`. |
-| `cuad-virtual.service` | Second daemon, own socket at `/run/kmscua-virtual/cuad/cuad.sock`, own recordings dir. Starts after weston and restarts until the CRTC is active. |
+| Kernel | `vkms`, virtual DRM card and scanout |
+| Compositor | Weston with pixman, `seat-kmscua`, `wayland-0` |
+| Capture | Second `cuad`, `/dev/dri/by-path/platform-vkms-card` |
+| Input | `uinput` devices named `kmscua@seat-kmscua …`, routed by [udev](../packaging/virtual/72-kmscua-virtual.rules) |
+| Persistence | System services and `/var/lib/kmscua-virtual/layout.json` |
+| Host dependencies | `uinput`, Weston, libseat, compiler, systemd, sudo |
 
-Clients need their usual `XDG_RUNTIME_DIR` (wl_shm buffers are created there) plus
-`WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0`; the MCP server needs
-`KMSCUA_SOCKET=/run/kmscua-virtual/cuad/cuad.sock` and the same `WAYLAND_DISPLAY` for
-clipboard paste.
+Use this for DRM capture, udev input routing and long-running compositor tests. For a temporary desktop with a viewer or pressure-sensitive painting use [private Sway](private-desktop.md). For an X11 test use [Xvfb](../README.md#xvfb).
 
-## Measured
+## Setup
 
-- Capture 1920x1080 from vkms: 10-28 ms grab, no EGL, no detile.
-- Click and type through the seat devices land in weston's focused window; the real
-  seat0 session sees neither the devices nor the events.
-- A weston-terminal running a command typed by `cua` over the virtual socket,
-  screenshot read back through the same socket: works.
+[Install the physical daemon](../README.md#physical-kms) first. The [virtual installer](../packaging/virtual/install.sh) loads vkms at boot, installs udev rules and enables two services. Without a packaged module it builds an out-of-tree module targeting [Jetson L4T](../kernel/vkms/fetch.sh). Check kernel and DRM header compatibility first.
 
-## Limits
+```sh
+packaging/virtual/install.sh
+systemctl status "kmscua-virtual-weston@$USER.service" cuad-virtual.service
+```
 
-- **No Xwayland** in NVIDIA's weston build (`nvidia-l4t-weston`), so X11-only apps
-  do not run here. Ubuntu's own `weston` (9.0) has it; either can be pointed at by
-  `kmscua-weston.sh`.
-- **Software rendering.** pixman on the CPU; GL apps get llvmpipe through Mesa only if
-  Mesa is installed, and NVIDIA's EGL does not attach to vkms.
-- **Cursor** is on vkms's cursor plane, which libdrmtap does not read there yet;
-  `cursor_position` reports invisible.
-- **Same session bus.** Apps started from the user's shell join the user's D-Bus
-  session, so `get_focused` still answers for the GNOME session, not weston.
-- **One virtual desktop.** vkms creates one card; a second needs a second instance,
-  which the driver does not do without configfs (6.x).
+On Jetson L4T 5.15.148 with the DRM 5.18 backport, use `packaging/virtual/install.sh "$USER" 5.18.19` for the initial source fetch.
 
-## Why vkms and not a nested compositor
+## Session
 
-Nested compositors (`gnome-shell --headless`, `kwin_wayland --virtual`,
-`weston --backend=headless`) render to memory and hand out pixels and input through
-their own protocols. That works and is what deskwright and kwin-mcp use, but it is a
-different tool per compositor. vkms puts a real KMS scanout in front of the same
-capture path, so one `cuad` serves the physical screen and the virtual one alike,
-including lock screens and greeters, and any compositor with a DRM backend can sit
-on it.
+Keep the user's `XDG_RUNTIME_DIR`. Set both sockets explicitly for the client and harness.
+
+```sh
+unset KMSCUA_PRIVATE DISPLAY SWAYSOCK
+export WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0
+export KMSCUA_SOCKET=/run/kmscua-virtual/cuad/cuad.sock
+weston-terminal &
+cua displays
+cua screenshot -o virtual.png
+codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" --env KMSCUA_SOCKET="$KMSCUA_SOCKET" -- /usr/local/bin/cua mcp
+```
+
+**Verify `Virtual-1` and the terminal before sending input.** Session D-Bus and AT-SPI can still report GNOME focus. The tested NVIDIA Weston build lacks Xwayland. The vkms cursor plane and pen delivery are unverified here.
+
+## Stop
+
+```sh
+codex mcp remove virtual
+sudo systemctl stop cuad-virtual.service "kmscua-virtual-weston@$USER.service"
+```

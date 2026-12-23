@@ -1,31 +1,47 @@
 # Skydive on Linux
 
-Use one session to ask “Show me where to click”, try the step yourself,
-then ask “Did that work?” The controller keeps sending video while you
-type follow-ups. It can show guidance on GNOME, drive a dedicated test
-desktop, or handle a GUI task in the background on a private compositor.
-The model runs remotely. Audio devices are never opened.
+## Build
+
+```sh
+cargo build --locked -p cua --features skydive
+cargo build --locked --manifest-path skydive/Cargo.toml
+export PATH="$PWD/target/debug:$PATH"
+export KMSCUA_LIBEXEC_DIR="$PWD/skydive/target/debug"
+cua skydive --synthetic 'Describe the moving shape'
+```
+
+| Mode | Requirements |
+|---|---|
+| Local loopback | Default. Synthetic or private frames, no account or model |
+| Hosted | `--connect` sends prompts and video to the service |
+| Physical | Build with `--features live-stream`. Grant a trusted local user `KMSCUA_STREAM_USER` in `cuad.service` and restart the daemon |
+| System installation | `KMSCUA_SKYDIVE=1 packaging/install.sh` installs physical support and helpers under `/usr/local/libexec/kmscua/` |
+
+**Raw DMA-BUF access** grants continued access to a reusable GPU buffer. The user also needs socket access. Leave the grant unset for private and synthetic sessions. Only share an unlocked primary display on seat0 without mirrored or overlapping monitors.
+
+## Managed pipe
+
+| Tag | Payload |
+|---|---|
+| Start | Little-endian u32 length and UTF-8 prompt |
+| `F` | Frame request |
+| `P` | Paused |
+| `V` / `T` | u64 generation, optional length-prefixed correction for `T`, fixed-size RGBA |
+| `A` / `D` | Gesture or drawing, generation and length-prefixed JSON ≤64 KiB. Reply byte 0 or 1 |
+| `L` | Optional final label ≤4096 bytes |
 
 ## Idle-standby resident daemon (`cua skydive serve`)
 
-For low-latency follow-up prompts without paying a WebRTC cold-start each
-turn — or for wiring GNOME keyboard shortcuts, launchers, or a future
-voice-to-text / PipeWire push-to-talk daemon — run the resident idle-standby
-daemon:
-
 ```sh
-# Starts in 0-FPS standby (no capture, no network sockets)
-cua skydive serve --display DP-1 --idle-ttl 180 --fps 12 \
-  --connect --netns-tun tun0 --macos-compat --gnome --execute
+cua skydive serve --synthetic --idle-ttl 180 --fps 12
 
-# From another shell, hotkey, or voice-to-text hook:
 cua skydive send 'Open Settings and switch to Dark mode'
-cua skydive send 'Scroll down to Appearance'     # injects into the warm session (0 cold-start)
-cua skydive pause                                 # immediately suspends frames & input
-cua skydive resume 'Close the Settings window'    # resumes with a new prompt
-cua skydive status --json                         # state, idle_secs, session_secs, counters
-cua skydive stop                                  # stops WebRTC, returns to 0-FPS standby
-cua skydive shutdown                              # stops session and exits cleanly
+cua skydive send 'Scroll down to Appearance'
+cua skydive pause
+cua skydive resume 'Close the Settings window'
+cua skydive status --json
+cua skydive stop
+cua skydive shutdown
 ```
 
 * **Socket & permissions**: defaults to `$XDG_RUNTIME_DIR/kmscua/skydive.sock`
@@ -47,11 +63,6 @@ cua skydive shutdown                              # stops session and exits clea
 * **Systemd user unit**: see [`packaging/kmscua-skydive.service`](../packaging/kmscua-skydive.service).
 
 ## Start locally (one-shot)
-
-[Build or install the client and helper](../README.md#optional-skydive-webrtc-cua-skydive).
-System installs place internal helpers (`cua-skydive`, `kmscua-overlay`) under
-`/usr/local/libexec/kmscua/`; in-tree builds resolve them beside `cua` or via
-`KMSCUA_LIBEXEC_DIR`.
 
 These commands use a local simulator. It acknowledges instructions and
 displays numbered labels. It has no model or ChatGPT sign-in.
@@ -122,7 +133,7 @@ context. The private backend supplies its own Sway context.
 Install the [Shell 51 extension](gnome-overlay.md) as the desktop user
 (`kmscua-overlay` is installed under `/usr/local/libexec/kmscua/`). Select the
 primary connector from `cua displays` and verify the stream grant and seat
-checks in [the README](../README.md#autonomous-live-runner-cua-live).
+checks in [Build](#build).
 
 ```sh
 cua skydive --display DP-1 --gnome --overlay ink --interactive \
@@ -165,7 +176,7 @@ cua skydive --display DP-1 --gnome --interactive --execute \
 * Release keys and buttons, then use `:resume` with a new instruction. Local
   input invalidates pending work, including delayed acknowledgements.
 * Each attempt requires a fresh capture less than one second old. The
-  [Skydive executor](../crates/cua/src/live/skydive/gesture.rs) checks session,
+  [Skydive executor](../crates/cua/src/skydive/gesture.rs) checks session,
   layout, and bounds; GNOME search checks Shell overview state over D-Bus and
   maps launcher shortcuts to Super.
 * A positive reply means the local backend submitted the gesture. Check the

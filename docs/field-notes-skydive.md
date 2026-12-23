@@ -1,11 +1,6 @@
 # Skydive Field Notes (2026-12-19 – 2026-12-20)
 
-Historical test logs and empirical measurements collected while bringing up the
-optional `cua skydive` WebRTC transport, an earlier Go Pion peer and SSH exit
-(both since removed from the codebase after native Rust WebRTC succeeded
-directly over Cage L3 `tun0`), and the Cage L3 namespace path. For the current
-architecture and protocol reference, see [docs/live-session.md](live-session.md)
-and [docs/skydive-linux.md](skydive-linux.md).
+[Current controller and protocol](skydive-linux.md) · Historical results include retired Pion and SSH transports.
 
 ## Initial loopback & mixed-proxy checks (2026-12-19)
 
