@@ -1,5 +1,3 @@
-//! Sky-style actions over the current screenshot. KMS has no window
-//! handles, so reject unsupported targets instead of silently ignoring them.
 use super::*;
 
 #[derive(Deserialize, JsonSchema)]
@@ -80,8 +78,6 @@ struct PenClick {
     settle: Option<bool>,
 }
 
-// Reuse the flat tools' parameters and handlers, including bounds checks,
-// timeline marks and settle. Backends without a pen advertise only Action.
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Action {
@@ -111,30 +107,17 @@ enum Item {
 }
 
 impl CuaServer {
-    pub(super) fn with_sky(mut self) -> Self {
-        let pen = self.tool_router.map.contains_key("pen_stroke");
-        for old in [
-            "left_click",
-            "right_click",
-            "middle_click",
-            "double_click",
-            "triple_click",
-            "left_click_drag",
-            "mouse_move",
-            "key",
-            "type",
-        ] {
-            self.tool_router.remove_route(old);
-        }
-        self.tool_router.merge(Self::sky_router());
+    pub(super) fn actions(pen: bool) -> ToolRouter<Self> {
+        let mut tool_router = Self::tool_router();
+        tool_router.merge(Self::sky_router());
         if !pen {
-            self.tool_router.remove_route("pen_click");
-            let batch = &mut self.tool_router.map.get_mut("computer_batch").unwrap().attr;
-            batch.input_schema =
+            tool_router.remove_route("pen_click");
+            tool_router.remove_route("pen_stroke");
+            tool_router.map.get_mut("computer_batch").unwrap().attr.input_schema =
                 rmcp::handler::server::tool::schema_for_input::<BatchParams<Action>>()
-                    .expect("valid mouse and keyboard batch schema");
+                    .expect("valid action schema");
         }
-        self.with_identity(DEFAULT_NAME, "Start with screenshot or switch_display. Use x and y pixels from the last full image, even after zoom. Input goes to the live desktop. Selecting a monitor only crops screenshots. Check focus before typing. Click defaults to the primary button. Use settle=true for a follow-up screenshot, or end computer_batch with screenshot.")
+        tool_router
     }
 
     async fn run_sky_item(&self, item: Item) -> Result<CallToolResult, ErrorData> {
@@ -191,7 +174,7 @@ impl CuaServer {
         let view = *self.view.lock().unwrap();
         let start = view.check(p.from_x, p.from_y)?;
         let end = view.check(p.to_x, p.to_y)?;
-        self.do_drag(Some(start), end, &p.text).await?;
+        self.do_drag(start, end, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
@@ -243,20 +226,17 @@ impl CuaServer {
         if !(1..=100).contains(&p.repeat.unwrap_or(1)) {
             return Err(bad("repeat must be between 1 and 100"));
         }
-        self.key(Parameters(KeyParams {
-            text: p.key,
-            repeat: p.repeat,
-            settle: p.settle,
-        }))
-        .await
+        self.do_key(&p.key, p.repeat.unwrap_or(1)).await?;
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
         name = "type_text",
         description = "Type literal text in the focused field. Use press_key for shortcuts."
     )]
-    async fn sky_type_text(&self, p: Parameters<TypeParams>) -> Result<CallToolResult, ErrorData> {
-        self.type_text(p).await
+    async fn type_text(&self, Parameters(p): Parameters<TypeParams>) -> Result<CallToolResult, ErrorData> {
+        self.do_type(&p.text).await?;
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(
@@ -267,13 +247,8 @@ impl CuaServer {
         &self,
         Parameters(p): Parameters<PenClick>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.pen_click(Parameters(PenClickParams {
-            coordinate: [p.x, p.y],
-            style: p.style,
-            text: p.text,
-            settle: p.settle,
-        }))
-        .await
+        self.do_pen_click([p.x, p.y], &p.style, &p.text).await?;
+        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(

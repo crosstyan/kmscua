@@ -520,6 +520,8 @@ impl Backend for PrivateDesktop {
         }
     }
 
+    fn supports_holds(&self) -> bool { false }
+
     fn supports_pen(&self) -> bool {
         self.tablet
     }

@@ -136,9 +136,6 @@ enum Cmd {
         /// Claude-family image limit).
         #[arg(long)]
         max_side: Option<u32>,
-        /// Sky-style actions (default), legacy `all`, or the smaller legacy `core` set.
-        #[arg(long, default_value = "sky", value_parser = ["sky", "all", "core"])]
-        tools: String,
     },
 }
 
@@ -468,7 +465,7 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "atspi"))]
             bail!("focused is unavailable: cua was built without the atspi feature")
         }
-        Cmd::Mcp { max_side, tools } => {
+        Cmd::Mcp { max_side } => {
             let backend = open_backend(&args)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
@@ -493,8 +490,6 @@ fn main() -> Result<()> {
                     backend,
                     ServeOptions {
                         max_side: *max_side,
-                        core_only: tools == "core",
-                        sky: tools == "sky",
                         ..Default::default()
                     },
                 )

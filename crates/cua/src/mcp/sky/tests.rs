@@ -1,13 +1,11 @@
 use super::*;
-use crate::mcp::tests::{focused, SIDE};
+use crate::mcp::tests::{focused, params, SIDE};
 use rmcp::{
     model::{CallToolRequestParams, NumberOrString},
     service::{serve_directly, RequestContext},
 };
 use serde_json::{json, Value};
 
-// Dispatch by name so these tests exercise the merged Sky and legacy router,
-// including argument deserialization and tool availability.
 async fn call(server: &CuaServer, name: &str, args: Value) -> Result<CallToolResult, ErrorData> {
     let (stream, _other) = tokio::io::duplex(64);
     let service = serve_directly(server.clone(), stream, None);
@@ -19,8 +17,7 @@ async fn call(server: &CuaServer, name: &str, args: Value) -> Result<CallToolRes
 
 #[tokio::test]
 async fn direct_and_batched_actions_match_in_screenshot_pixels() {
-    let (server, desktop) = focused(true, false).await;
-    let server = server.with_sky();
+    let (server, desktop) = focused(true).await;
     let actions = json!([
         {"action":"move", "x":1, "y":2},
         {"action":"click", "x":5, "y":6, "mouse_button":"right", "click_count":2, "text":"shift"},
@@ -67,9 +64,8 @@ async fn direct_and_batched_actions_match_in_screenshot_pixels() {
 
 #[tokio::test]
 async fn sky_schema_and_batch_agree_when_pen_is_unavailable() {
-    for (pen, core) in [(true, false), (false, false), (true, true)] {
-        let (server, desktop) = focused(pen, core).await;
-        let server = server.with_sky();
+    for pen in [true, false] {
+        let (server, desktop) = focused(pen).await;
         let tools = &server.tool_router;
         for old in [
             "left_click",
@@ -93,7 +89,7 @@ async fn sky_schema_and_batch_agree_when_pen_is_unavailable() {
                 .get(field)
                 .is_some());
         }
-        let enabled = pen && !core;
+        let enabled = pen;
         let schema =
             serde_json::to_string(tools.get("computer_batch").unwrap().input_schema.as_ref())
                 .unwrap();
@@ -124,8 +120,7 @@ async fn sky_schema_and_batch_agree_when_pen_is_unavailable() {
 
 #[tokio::test]
 async fn unsupported_window_targets_are_rejected_before_dispatch() {
-    let (server, desktop) = focused(true, false).await;
-    let server = server.with_sky();
+    let (server, desktop) = focused(true).await;
     for (tool, mut args) in [
         ("click", json!({"x":1,"y":2})),
         ("move", json!({"x":1,"y":2})),
@@ -153,14 +148,13 @@ async fn unsupported_window_targets_are_rejected_before_dispatch() {
 
 #[tokio::test]
 async fn invalid_coordinates_counts_and_ticks_never_reach_the_desktop() {
-    let (server, desktop) = focused(true, false).await;
-    let fresh = CuaServer::new(desktop.clone(), 80, false).with_sky();
+    let (server, desktop) = focused(true).await;
+    let fresh = CuaServer::new(desktop.clone(), 80);
     let err = call(&fresh, "click", json!({"x":1, "y":1}))
         .await
         .unwrap_err();
     assert!(err.message.contains("screenshot"));
 
-    let server = server.with_sky();
     for (tool, args) in [
         ("click", json!({"x":0, "y":0, "click_count":0})),
         ("click", json!({"x":0, "y":0, "click_count":4})),
@@ -184,9 +178,9 @@ async fn invalid_coordinates_counts_and_ticks_never_reach_the_desktop() {
 
 #[tokio::test]
 async fn batch_reports_failed_index_and_skips_later_actions() {
-    let (server, desktop) = focused(false, false).await;
+    let (server, desktop) = focused(false).await;
     let result = call(
-        &server.with_sky(),
+        &server,
         "computer_batch",
         json!({"actions":[
             {"action":"click","x":1,"y":1},
@@ -211,9 +205,9 @@ async fn batch_reports_failed_index_and_skips_later_actions() {
 
 #[tokio::test]
 async fn batch_zoom_and_settle_preserve_the_new_screenshot_scale() {
-    let (server, desktop) = focused(true, false).await;
+    let (server, desktop) = focused(true).await;
     let result = call(
-        &server.with_sky(),
+        &server,
         "computer_batch",
         json!({"actions":[
             {"action":"screenshot","max_side":40},
@@ -262,4 +256,87 @@ async fn batch_zoom_and_settle_preserve_the_new_screenshot_scale() {
         calls[n - 2],
         Request::PointerMove { x: 412, y: 116 }
     ));
+}
+
+#[tokio::test]
+async fn direct_and_batched_strokes_share_view_and_style_after_zoom() {
+    let (server, desktop) = focused(true).await;
+    server
+        .zoom(params(json!({"region":[10, 10, 25, 25]})))
+        .await
+        .unwrap();
+    desktop.take();
+
+    let mut args = json!({
+        "points":[[1,2], [12,8,0.75], {"x":79, "y":47, "tilt_y":-34, "pressure":0}],
+        "pressure":0.25, "tilt_x":-20, "tilt_y":10, "eraser":true,
+        "duration":0.5, "smooth":true, "text":"ctrl+shift"
+    });
+    server.pen_stroke(params(args.clone())).await.unwrap();
+    args["action"] = json!("pen_stroke");
+    let result = server
+        .sky_batch(params(json!({"actions":[args]})))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false));
+
+    let expected = json!({
+        "op":"pen_stroke", "eraser":true, "smooth":true, "duration":0.5,
+        "modifiers":["ctrl+shift"],
+        "points":[
+            {"x":258, "y":28, "pressure":0.25, "tilt_x":-20, "tilt_y":10},
+            {"x":280, "y":40, "pressure":0.75, "tilt_x":-20, "tilt_y":10},
+            {"x":414, "y":118, "pressure":0.0, "tilt_x":-20, "tilt_y":-34}
+        ]
+    });
+    assert_eq!(json!(desktop.take()), json!([expected, expected]));
+}
+
+#[tokio::test]
+async fn invalid_stroke_stops_batch_before_any_input() {
+    let (server, desktop) = focused(true).await;
+    for points in [
+        json!([]),
+        json!([[2, 3], [80, 0]]),
+        json!([[2, 3], [0, 48]]),
+    ] {
+        let result = server
+            .sky_batch(params(json!({"actions":[
+                {"action":"pen_stroke", "points":points},
+                {"action":"pen_click", "x":1,"y":1}
+            ]})))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.content[0].as_text().unwrap().text.contains("actions[0] failed"));
+        assert!(desktop.take().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pen_settle_and_change_sample_only_the_selected_monitor() {
+    let (server, desktop) = focused(true).await;
+    let result = server
+        .sky_pen_click(params(json!({"x":5,"y":6, "settle":true})))
+        .await
+        .unwrap();
+    assert!(result.content.last().unwrap().as_image().is_some());
+    let calls = desktop.take();
+    assert!(matches!(calls[0], Request::PenClick { x: 266, y: 36, .. }));
+    fn check_shots(shots: &[Request]) {
+        assert!(shots.len() >= 3);
+        for (i, req) in shots.iter().enumerate() {
+            let Request::Screenshot { region, cursor, .. } = req else {
+                panic!("{req:?}")
+            };
+            assert_eq!(*region, Some(SIDE));
+            assert_eq!(*cursor, Some(i + 1 == shots.len()));
+        }
+    }
+    check_shots(&calls[1..]);
+    server
+        .wait_for_change(params(json!({"timeout_ms":1})))
+        .await
+        .unwrap();
+    check_shots(&desktop.take());
 }

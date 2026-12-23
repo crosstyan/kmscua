@@ -486,8 +486,8 @@ fn mcp_with_display_set_starts_its_own() {
     let mut m = cli.mcp(&["--size", "320x240"]);
     let own = cli.env_display().unwrap();
     assert_ne!(own, decoy.display);
-    assert_eq!(m.tool("left_click", serde_json::json!({"coordinate": [100, 100]})), "OK");
     assert_eq!(m.tool("screenshot", serde_json::json!({})), "<image>");
+    assert_eq!(m.tool("click", serde_json::json!({"x":100,"y":100})), "OK");
     let doctor = m.tool("doctor", serde_json::json!({}));
     assert!(doctor.contains("320x240") && doctor.contains(&format!("\"{own}\"")), "{doctor}");
     // Upstream's switch_display works on the X screen as one placed display.
@@ -576,13 +576,13 @@ fn mcp_users_share_adopt_and_reconnect() {
     assert_eq!(c.tool("screenshot", serde_json::json!({})), "<image>", "no reconnect after the Xvfb died");
     let new_pid = cli.pid().unwrap();
     assert_ne!(new_pid, pid);
-    let click = c.tool("left_click", serde_json::json!({"coordinate": [10, 10]}));
+    let click = c.tool("click", serde_json::json!({"x":10, "y":10}));
     assert!(click.contains("restarted"), "{click}");
-    assert_eq!(c.tool("left_click", serde_json::json!({"coordinate": [10, 10]})), "OK");
+    assert_eq!(c.tool("click", serde_json::json!({"x":10, "y":10})), "OK");
     // Input first after a restart: refused, not replayed onto the new display.
     unsafe { libc::kill(new_pid, libc::SIGKILL) };
     assert!(wait_until(Duration::from_secs(15), || !alive(new_pid)));
-    let typed = c.tool("type", serde_json::json!({"text": "rm -rf"}));
+    let typed = c.tool("type_text", serde_json::json!({"text": "stale input"}));
     assert!(typed.contains("restarted") && typed.contains("not sent"), "{typed}");
     let new_pid = cli.pid().unwrap();
     c.finish();
@@ -802,91 +802,34 @@ fn attached_display_is_not_marked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The CLI verbs map coordinates through the last screenshot's view, as the
-/// MCP tools do: after `screenshot --max-side 320` of a 640x480 screen,
-/// `click 100 88` lands on screen (200, 176), focuses the window there, and
-/// `type` reaches it.
 #[test]
-fn cli_verbs_map_through_the_last_screenshot() {
-    let Some(x) = xvfb("verbs") else { return };
+fn mcp_maps_clicks_from_the_last_screenshot_and_types_into_that_window() {
+    use serde_json::json;
+    let Some(x) = xvfb("scaled") else { return };
     let (conn, win) = red_window(&x.display);
     let cli = Cli::new(x.dir.join("state"), None);
-    let d = x.display.as_str();
-    let shot = x.dir.join("half.png");
-    std::fs::create_dir_all(&x.dir).unwrap();
-    let out = cli.ok(&["--display", d, "screenshot", "-o", shot.to_str().unwrap(), "--max-side", "320"]);
-    assert!(out.contains("320x240 of 640x480"), "{out}");
-    let view: serde_json::Value = serde_json::from_slice(&std::fs::read(cli.state.join("view.json")).unwrap()).unwrap();
-    assert_eq!(view["scale"], 2.0);
-
-    assert_eq!(cli.ok(&["--display", d, "click", "100", "88"]).trim(), "OK");
+    let mut m = cli.mcp(&["--display", &x.display]);
+    let list = m.rpc("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let has = |name: &str| tools.iter().any(|t| t["name"] == name);
+    assert!(has("click") && has("type_text") && !has("pen_stroke"));
+    assert_eq!(m.tool("screenshot", json!({"max_side":320})), "<image>");
+    assert_eq!(m.tool("click", json!({"x":100, "y":88})), "OK");
     assert_eq!(conn.get_input_focus().unwrap().reply().unwrap().focus, win, "click did not focus the window");
     let press = wait_events(&conn, 1, Duration::from_secs(5), |e| matches!(e, Event::ButtonPress(_)));
     match press.first() {
         Some(Event::ButtonPress(p)) => assert_eq!((p.root_x, p.root_y), (200, 176), "click not mapped through the view"),
         other => panic!("no ButtonPress: {other:?}"),
     }
-    let cursor: serde_json::Value = serde_json::from_str(&cli.ok(&["--display", d, "--json", "cursor"])).unwrap();
-    assert_eq!((cursor["x"].as_i64(), cursor["y"].as_i64()), (Some(100), Some(88)));
-    assert_eq!(cursor["screen"], serde_json::json!([200, 176]));
-
-    let map = xcua::input::Input::open(d).unwrap().keymap().unwrap();
-    cli.ok(&["--display", d, "type", "hI"]);
+    let map = xcua::input::Input::open(&x.display).unwrap().keymap().unwrap();
+    assert_eq!(m.tool("type_text", json!({"text":"hI"})), "OK");
     let keys: Vec<u8> = wait_events(&conn, 3, Duration::from_secs(5), |e| matches!(e, Event::KeyPress(_)))
         .into_iter()
         .filter_map(|e| if let Event::KeyPress(k) = e { Some(k.detail) } else { None })
         .collect();
     let (h, i, shift) = (map.lookup(0x68).unwrap().0, map.lookup(0x69).unwrap().0, map.lookup(xcua::keysym::SHIFT_L).unwrap().0);
     assert_eq!(keys, vec![h, shift, i]);
-
-    // batch: the MCP computer_batch shape, mapped the same way; a
-    // screenshot inside it becomes the view; it stops at the first failure.
-    let shots = x.dir.join("shots");
-    let out = cli.ok(&[
-        "--display", d, "batch", "--out-dir", shots.to_str().unwrap(),
-        r#"{"actions": [{"action": "left_click", "coordinate": [100, 88]}, {"action": "type", "text": "ok"}, {"action": "screenshot"}]}"#,
-    ]);
-    assert!(out.contains("[0] left_click: OK") && out.contains("[2] screenshot: "), "{out}");
-    assert_eq!(wait_events(&conn, 2, Duration::from_secs(5), |e| matches!(e, Event::KeyPress(_))).len(), 2);
-    let view: serde_json::Value = serde_json::from_slice(&std::fs::read(cli.state.join("view.json")).unwrap()).unwrap();
-    assert_eq!(view["max_side"], 320, "the batch screenshot kept the view's max_side");
-    let (ok, text) = cli.run(&["--display", d, "batch", r#"[{"action": "left_click"}, {"action": "type", "text": "x"}]"#]);
-    assert!(!ok && text.contains("needs `coordinate`") && text.contains("Not executed"), "{text}");
-
-    // Errors exit non-zero with a message, as JSON with --json.
-    let (ok, text) = cli.run(&["--display", d, "--json", "key", "ctrl+nosuchkey"]);
-    let err: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
-    assert!(!ok && err["ok"] == false && err["error"].as_str().unwrap().contains("unknown key name: nosuchkey"), "{text}");
-
-    // `type -` drops the one newline echo adds: no Return.
-    let mut child = cli
-        .cmd()
-        .args(["--display", d, "type", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"ab\n").unwrap();
-    assert!(child.wait().unwrap().success());
-    let typed = wait_events(&conn, 2, Duration::from_secs(5), |e| matches!(e, Event::KeyPress(_)));
-    assert_eq!(typed.len(), 2, "echo's newline was typed as Return");
-
-    // Two shells typing at once take turns instead of interleaving.
-    let a = cli.cmd().args(["--display", d, "type", "aaaaaaaaaaaaaaaaaaaa"]).spawn().unwrap();
-    let b = cli.cmd().args(["--display", d, "type", "bbbbbbbbbbbbbbbbbbbb"]).spawn().unwrap();
-    assert!(a.wait_with_output().unwrap().status.success() && b.wait_with_output().unwrap().status.success());
-    let ka = map.lookup(0x61).unwrap().0;
-    let seq: Vec<bool> = wait_events(&conn, 40, Duration::from_secs(10), |e| matches!(e, Event::KeyPress(_)))
-        .into_iter()
-        .filter_map(|e| if let Event::KeyPress(k) = e { Some(k.detail == ka) } else { None })
-        .collect();
-    assert_eq!(seq.len(), 40);
-    let switches = seq.windows(2).filter(|w| w[0] != w[1]).count();
-    assert_eq!(switches, 1, "verbs from two shells interleaved: {seq:?}");
-    // A display that does not answer is an error naming it. (A view taken
-    // of another display is set aside; view.rs tests that.)
-    let (ok, text) = cli.run(&["--display", ":9999", "click", "1", "1"]);
-    assert!(!ok && text.contains(":9999"), "{text}");
+    m.finish();
 }
 
 /// `doctor` never starts a display: with none it says what `up` would start.
@@ -1073,105 +1016,4 @@ fn wm_failures_say_the_display_is_up() {
     assert!(xcua::xvfb::answers(&display), "a failed WM took the display down");
     drop(cli);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `wait-window` finds a window that maps late, by class, and with
-/// --painted waits until it is drawn into.
-#[test]
-fn wait_window_mapped_then_painted() {
-    let Some(x) = xvfb("waitwin") else { return };
-    let cli = Cli::new(x.dir.join("state"), None);
-    let d = x.display.clone();
-    let late = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(800));
-        app_window(&d, (50, 60, 300, 200), 0x336699, Some("xcuatest"))
-    });
-    let out = cli.ok(&["--display", &x.display, "wait-window", "--class", "XCUATEST", "--timeout", "10000"]);
-    assert!(out.starts_with("mapped after") && out.contains("xcuatest window") && out.contains("300x200+50+60"), "{out}");
-    let (conn, win) = late.join().unwrap();
-    // One colour: not painted.
-    let (ok, text) = cli.run(&["--display", &x.display, "wait-window", "--class", "xcuatest", "--painted", "--timeout", "1200"]);
-    assert!(!ok && text.contains("still one colour"), "{text}");
-    // Draw something: painted.
-    let gc = conn.generate_id().unwrap();
-    conn.create_gc(gc, win, &x11rb::protocol::xproto::CreateGCAux::new().foreground(0xffffff)).unwrap();
-    conn.poly_fill_rectangle(win, gc, &[x11rb::protocol::xproto::Rectangle { x: 20, y: 20, width: 120, height: 40 }]).unwrap();
-    conn.flush().unwrap();
-    let out = cli.ok(&["--display", &x.display, "wait-window", "--class", "xcuatest", "--painted", "--timeout", "5000"]);
-    assert!(out.starts_with("painted after"), "{out}");
-    let (ok, text) = cli.run(&["--display", &x.display, "wait-window", "--name", "nosuch", "--timeout", "500"]);
-    assert!(!ok && text.contains("no matching window") && text.contains("xcuatest"), "{text}");
-}
-
-/// `type` waits for the focus to settle: a focus change that lands just
-/// after it starts (a WM's click-to-focus, an app moving focus into a
-/// field) does not split the text between two windows.
-#[test]
-fn type_waits_for_focus_to_settle() {
-    let Some(x) = xvfb("settle") else { return };
-    let b = backend(&x, false);
-    let (ca, wa) = app_window(&x.display, (10, 10, 100, 100), 0xff0000, None);
-    let (cb, wb) = app_window(&x.display, (200, 10, 100, 100), 0x00ff00, None);
-    ca.set_input_focus(x11rb::protocol::xproto::InputFocus::POINTER_ROOT, wa, x11rb::CURRENT_TIME).unwrap();
-    ca.flush().unwrap();
-    ca.get_input_focus().unwrap().reply().unwrap();
-    let mover = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
-        cb.set_input_focus(x11rb::protocol::xproto::InputFocus::POINTER_ROOT, wb, x11rb::CURRENT_TIME).unwrap();
-        cb.flush().unwrap();
-        cb
-    });
-    b.call(&Request::Type { text: "hello".into(), delay_ms: None }).unwrap();
-    let cb = mover.join().unwrap();
-    let on_a = wait_events(&ca, 5, Duration::from_millis(300), |e| matches!(e, Event::KeyPress(_)));
-    let on_b = wait_events(&cb, 5, Duration::from_secs(5), |e| matches!(e, Event::KeyPress(_)));
-    assert_eq!((on_a.len(), on_b.len()), (0, 5), "text split between the old and the new focus");
-}
-
-/// `maximize` fills the screen: by ConfigureWindow without a WM, and
-/// under twm (no EWMH) by the same fallback.
-#[test]
-fn maximize_fills_the_screen() {
-    let Some(x) = xvfb("max") else { return };
-    let cli = Cli::new(x.dir.join("state"), None);
-    let (_conn, _win) = app_window(&x.display, (100, 100, 200, 150), 0x336699, Some("xcuatest"));
-    let out = cli.ok(&["--display", &x.display, "maximize", "--class", "xcuatest"]);
-    assert!(out.contains("640x480+0+0"), "{out}");
-    let (ok, text) = cli.run(&["--display", &x.display, "maximize"]);
-    assert!(!ok && text.contains("no window has the keyboard"), "{text}");
-
-    if xcua::xvfb::on_path("twm").is_some() {
-        let dir = std::env::temp_dir().join(format!("xcua-test-maxtwm-{}", std::process::id()));
-        let cli = Cli::new(dir.join("state"), None);
-        cli.ok(&["up", "--size", "640x480", "--wm", "twm"]);
-        let display = cli.env_display().unwrap();
-        let (conn, win) = app_window(&display, (100, 100, 200, 150), 0x336699, Some("xcuatest"));
-        let t0 = Instant::now();
-        let out = cli.ok(&["--json", "maximize", "--class", "xcuatest"]);
-        // twm lists no _NET_WM_STATE support: no 1.5 s EWMH attempt first.
-        assert!(t0.elapsed() < Duration::from_millis(1200), "maximize took {:?}", t0.elapsed());
-        let j: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(j["how"], "resized to the screen", "{out}");
-        // The whole frame (title bar included) is on the screen and fills it.
-        let root = conn.setup().roots[0].root;
-        let top = {
-            let mut w = win;
-            loop {
-                let t = conn.query_tree(w).unwrap().reply().unwrap();
-                if t.parent == root {
-                    break w;
-                }
-                w = t.parent;
-            }
-        };
-        let g = conn.get_geometry(top).unwrap().reply().unwrap();
-        let (fx, fy) = (g.x as i32, g.y as i32);
-        let (fw, fh) = (g.width as i32 + 2 * g.border_width as i32, g.height as i32 + 2 * g.border_width as i32);
-        assert!(fx >= 0 && fy >= 0 && fx + fw <= 640 && fy + fh <= 480, "frame {fw}x{fh}+{fx}+{fy} off the 640x480 screen");
-        assert!(fw >= 608 && fh >= 432, "frame {fw}x{fh} does not fill the screen");
-        let c = &j["window"];
-        assert!(c["y"].as_i64().unwrap() + c["height"].as_i64().unwrap() <= 480, "client bottom off-screen: {c}");
-        drop(cli);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

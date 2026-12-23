@@ -20,14 +20,13 @@ use crate::{
 
 mod pen;
 mod sky;
-pub use pen::{PenClickParams, PenPointParam, PenStrokeParams, PenStyle};
+pub use pen::{PenPointParam, PenStrokeParams, PenStyle};
 
 /// Cap screenshots and zooms to fit the terminal image renderer.
 const MAX_IMAGE_SIDE: u32 = 2576;
 /// How long a handedness answer is trusted before asking the compositor
 /// again, so flipping the setting mid-session takes effect within seconds.
 const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
-const NOT_EXECUTED: &str = "Not executed: an earlier computer action in this turn failed.";
 
 /// Scale and origin of the last full screenshot: image px -> desktop px.
 #[derive(Clone, Copy)]
@@ -59,13 +58,6 @@ impl View {
     }
 }
 
-/// Tools outside the vendor-shaped vocabulary; dropped by `--tools core`.
-const EXTRA_TOOLS: &[&str] = &[
-    "wait_for_stable",
-    "wait_for_change",
-    "get_focused",
-];
-
 #[derive(Clone)]
 pub struct CuaServer {
     backend: Arc<dyn Backend>,
@@ -86,7 +78,7 @@ pub struct CuaServer {
 }
 
 const DEFAULT_NAME: &str = "kmscua";
-const DEFAULT_INSTRUCTIONS: &str = "Computer use for Linux, below the compositor. Take a screenshot first; every coordinate you pass is in that image's pixels, and zoom never changes that. The screenshot shows every monitor side by side as the desktop is arranged; switch_display narrows it to one monitor and back to all. Actions answer OK and never leave a key or button held (except left_mouse_down). Left means the primary button and right the secondary, even when the desktop is set up left-handed. Use wait_for_stable after actions that trigger loading, or pass settle=true on the action.";
+const DEFAULT_INSTRUCTIONS: &str = "Start with screenshot. Use its pixels even after zoom. switch_display only crops the view. Check focus before typing. Use settle=true or end computer_batch with screenshot.";
 
 fn err(e: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(format!("{e:#}"), None)
@@ -120,59 +112,10 @@ pub struct ZoomParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ClickParams {
-    /// [x, y] in the last screenshot's pixels.
-    pub coordinate: [i32; 2],
-    /// Modifier keys to hold during the click, e.g. "shift" or "ctrl+shift".
-    pub text: Option<String>,
-    /// Wait for the screen to settle afterwards and return a screenshot.
-    pub settle: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct MoveParams {
-    /// [x, y] in the last screenshot's pixels.
-    pub coordinate: [i32; 2],
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct DragParams {
-    /// [x, y] where the drag ends.
-    pub coordinate: [i32; 2],
-    /// [x, y] where the drag starts. Omit to drag from the current cursor.
-    pub start_coordinate: Option<[i32; 2]>,
-    /// Modifier keys to hold during the drag.
-    pub text: Option<String>,
-    pub settle: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct ScrollParams {
-    /// [x, y] to scroll at. Omit to scroll at the current cursor.
-    pub coordinate: Option<[i32; 2]>,
-    /// "up", "down", "left" or "right".
-    pub scroll_direction: String,
-    /// Number of wheel ticks, 0-100.
-    pub scroll_amount: u32,
-    /// Modifier keys to hold while scrolling.
-    pub text: Option<String>,
-    pub settle: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TypeParams {
     /// Literal text to type.
     pub text: String,
-    pub settle: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct KeyParams {
-    /// xdotool-style key or chord: "Return", "ctrl+s", "alt+Tab", "Page_Down".
-    pub text: String,
-    /// Press the chord this many times, 1-100.
-    pub repeat: Option<u32>,
     pub settle: Option<bool>,
 }
 
@@ -206,37 +149,9 @@ pub struct SwitchDisplayParams {
     pub max_side: Option<u32>,
 }
 
-/// One item of `computer_batch`: the legacy single-tool action schema.
-#[derive(Deserialize, JsonSchema, Clone)]
-pub struct BatchAction {
-    /// key | type | mouse_move | left_click | left_click_drag | right_click |
-    /// middle_click | double_click | triple_click | scroll | hold_key |
-    /// screenshot | cursor_position | left_mouse_down | left_mouse_up | wait | zoom
-    pub action: String,
-    pub coordinate: Option<[i32; 2]>,
-    pub start_coordinate: Option<[i32; 2]>,
-    pub text: Option<String>,
-    pub scroll_direction: Option<String>,
-    pub scroll_amount: Option<u32>,
-    pub duration: Option<f32>,
-    pub repeat: Option<u32>,
-    pub region: Option<[i32; 4]>,
-    pub max_side: Option<u32>,
-}
 
 #[derive(Deserialize, JsonSchema)]
-pub struct BatchItem {
-    #[serde(flatten)]
-    pub base: BatchAction,
-    /// For pen_stroke use [x,y], [x,y,pressure] or named points.
-    pub points: Option<Vec<PenPointParam>>,
-    pub smooth: Option<bool>,
-    #[serde(flatten)]
-    pub style: PenStyle,
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct BatchParams<T = BatchItem> {
+pub struct BatchParams<T> {
     /// Executed in order. End with a screenshot to see the result.
     pub actions: Vec<T>,
 }
@@ -482,11 +397,8 @@ impl CuaServer {
         self.blocking(move |c| c.call(&Request::PointerMove { x, y })).await.map(|_| ())
     }
 
-    async fn do_drag(&self, start: Option<[i32; 2]>, end: [i32; 2], text: &Option<String>) -> Result<(), ErrorData> {
-        let (fx, fy) = match start {
-            Some(s) => self.to_scanout(s[0], s[1]),
-            None => self.cursor_scanout().await?,
-        };
+    async fn do_drag(&self, start: [i32; 2], end: [i32; 2], text: &Option<String>) -> Result<(), ErrorData> {
+        let (fx, fy) = self.to_scanout(start[0], start[1]);
         let (tx, ty) = self.to_scanout(end[0], end[1]);
         let m = modifiers(text);
         let button = self.physical(Button::Left).await;
@@ -503,25 +415,6 @@ impl CuaServer {
         })
         .await
         .map(|_| ())
-    }
-
-    async fn do_scroll(&self, coord: Option<[i32; 2]>, dir: &str, amount: u32, text: &Option<String>) -> Result<(), ErrorData> {
-        let (x, y) = match coord {
-            Some(c) => self.to_scanout(c[0], c[1]),
-            None => self.cursor_scanout().await?,
-        };
-        let n = amount.min(100) as i32;
-        let (dx, dy) = match dir.to_ascii_lowercase().as_str() {
-            "up" => (0, -n),
-            "down" => (0, n),
-            "left" => (-n, 0),
-            "right" => (n, 0),
-            other => return Err(bad(format!("scroll_direction must be up|down|left|right, got {other}"))),
-        };
-        let m = modifiers(text);
-        self.blocking(move |c| c.call(&Request::Scroll { x, y, dx, dy, modifiers: m }))
-            .await
-            .map(|_| ())
     }
 
     async fn do_key(&self, text: &str, repeat: u32) -> Result<(), ErrorData> {
@@ -606,108 +499,18 @@ impl CuaServer {
             None,
         ))
     }
-
-    /// Run one batch action. Returns the content to append.
-    async fn run_batch_action(&self, item: &BatchItem) -> Result<Vec<Content>, ErrorData> {
-        let a = &item.base;
-        let need = |v: &Option<[i32; 2]>, what: &str| -> Result<[i32; 2], ErrorData> {
-            v.ok_or_else(|| bad(format!("{what} needs `coordinate`")))
-        };
-        let need_text = |v: &Option<String>, what: &str| -> Result<String, ErrorData> {
-            v.clone().ok_or_else(|| bad(format!("{what} needs `text`")))
-        };
-        let ok_text = |s: &str| vec![Content::text(s.to_string())];
-        let what = a.action.as_str();
-        let out = match what {
-            "screenshot" => vec![self.shot_full_side(a.max_side.or(Some(self.max_side))).await?],
-            "zoom" => vec![self.do_zoom(a.region.ok_or_else(|| bad("zoom needs `region`"))?, a.max_side).await?],
-            "cursor_position" => ok_text(&self.do_cursor_position().await?),
-            "mouse_move" => {
-                self.do_move(need(&a.coordinate, what)?).await?;
-                ok_text("OK")
-            }
-            "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
-                let (button, count) = match what {
-                    "right_click" => (Button::Right, 1),
-                    "middle_click" => (Button::Middle, 1),
-                    "double_click" => (Button::Left, 2),
-                    "triple_click" => (Button::Left, 3),
-                    _ => (Button::Left, 1),
-                };
-                self.do_click(need(&a.coordinate, what)?, button, count, &a.text).await?;
-                ok_text("OK")
-            }
-            "left_click_drag" => {
-                self.do_drag(a.start_coordinate, need(&a.coordinate, what)?, &a.text).await?;
-                ok_text("OK")
-            }
-            "left_mouse_down" => {
-                self.do_button(Button::Left, true).await?;
-                ok_text("OK")
-            }
-            "left_mouse_up" => {
-                self.do_button(Button::Left, false).await?;
-                ok_text("OK")
-            }
-            "scroll" => {
-                let dir = a.scroll_direction.clone().ok_or_else(|| bad("scroll needs `scroll_direction`"))?;
-                self.do_scroll(a.coordinate, &dir, a.scroll_amount.unwrap_or(3), &a.text).await?;
-                ok_text("OK")
-            }
-            "type" => {
-                self.do_type(&need_text(&a.text, what)?).await?;
-                ok_text("OK")
-            }
-            "key" => {
-                self.do_key(&need_text(&a.text, what)?, a.repeat.unwrap_or(1)).await?;
-                ok_text("OK")
-            }
-            "hold_key" => {
-                self.do_hold_key(&need_text(&a.text, what)?, a.duration.unwrap_or(1.0)).await?;
-                ok_text("OK")
-            }
-            "wait" => {
-                tokio::time::sleep(Duration::from_secs_f32(a.duration.unwrap_or(1.0).clamp(0.0, 100.0))).await;
-                vec![self.shot_full_side(a.max_side.or(Some(self.max_side))).await?]
-            }
-            "pen_click" | "pen_stroke" if !self.tool_router.map.contains_key(what) => {
-                return Err(bad("pen gestures require cua mcp with cuad and --tools all"));
-            }
-            "pen_click" => {
-                self.do_pen_click(need(&a.coordinate, what)?, &item.style, &a.text).await?;
-                ok_text("OK")
-            }
-            "pen_stroke" => {
-                let pts = item.points.as_deref().ok_or_else(|| bad("pen_stroke needs `points`"))?;
-                self.do_pen_stroke(pts, &item.style, item.smooth, a.duration, &a.text).await?;
-                ok_text("OK")
-            }
-            other => return Err(bad(format!("unknown action {other}"))),
-        };
-        Ok(out)
-    }
 }
 
 // ---------- tools ----------
 
 #[tool_router]
 impl CuaServer {
-    pub fn new(backend: Arc<dyn Backend>, max_side: u32, core_only: bool) -> Self {
-        let mut tool_router = Self::tool_router();
-        if core_only {
-            for t in EXTRA_TOOLS {
-                tool_router.remove_route(t);
+    pub fn new(backend: Arc<dyn Backend>, max_side: u32) -> Self {
+        let mut tool_router = Self::actions(backend.supports_pen());
+        if !backend.supports_holds() {
+            for name in ["hold_key", "left_mouse_down", "left_mouse_up"] {
+                tool_router.remove_route(name);
             }
-        }
-        if core_only || !backend.supports_pen() {
-            tool_router.remove_route("pen_click");
-            tool_router.remove_route("pen_stroke");
-            let batch = &mut tool_router.map.get_mut("computer_batch").unwrap().attr;
-            batch.input_schema = rmcp::handler::server::tool::schema_for_input::<BatchParams<BatchAction>>()
-                .expect("valid core batch schema");
-        } else {
-            let batch = &mut tool_router.map.get_mut("computer_batch").unwrap().attr;
-            batch.description = Some("Run actions in order, including pen_click and pen_stroke. Use one pen_stroke per pen lift. Stops at the first failure. End with screenshot to see the result.".into());
         }
         Self {
             backend,
@@ -767,54 +570,6 @@ impl CuaServer {
         Ok(CallToolResult::success(vec![self.do_zoom(p.region, p.max_side).await?]))
     }
 
-    #[tool(name = "left_click", description = "Click the left (primary) mouse button at [x, y]. `text` holds modifier keys during the click.")]
-    async fn left_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_click(p.coordinate, Button::Left, 1, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(name = "right_click", description = "Click the right (secondary, context-menu) mouse button at [x, y].")]
-    async fn right_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_click(p.coordinate, Button::Right, 1, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(name = "middle_click", description = "Click the middle mouse button at [x, y].")]
-    async fn middle_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_click(p.coordinate, Button::Middle, 1, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(name = "double_click", description = "Double-click the left mouse button at [x, y].")]
-    async fn double_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_click(p.coordinate, Button::Left, 2, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(name = "triple_click", description = "Triple-click the left mouse button at [x, y], e.g. to select a line.")]
-    async fn triple_click(&self, Parameters(p): Parameters<ClickParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_click(p.coordinate, Button::Left, 3, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(
-        name = "left_click_drag",
-        description = "Click and drag the left mouse button from `start_coordinate` (or the current cursor) to `coordinate`."
-    )]
-    async fn left_click_drag(&self, Parameters(p): Parameters<DragParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_drag(p.start_coordinate, p.coordinate, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(
-        name = "pen_click",
-        description = "Tap with the stylus at [x,y] in screenshot pixels. Use for dots or stamps. Returns OK or a screenshot with settle=true."
-    )]
-    async fn pen_click(&self, Parameters(p): Parameters<PenClickParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_pen_click(p.coordinate, &p.style, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
     #[tool(
         name = "pen_stroke",
         description = "Draw one continuous stylus stroke in screenshot pixels. Try points=[[100,200,0.3],[180,140,1],[260,200,0.3]], smooth=true for a tapered arc. Pressure and tilt interpolate. Use computer_batch for separate strokes or settle=true for a screenshot."
@@ -822,12 +577,6 @@ impl CuaServer {
     async fn pen_stroke(&self, Parameters(p): Parameters<PenStrokeParams>) -> Result<CallToolResult, ErrorData> {
         self.do_pen_stroke(&p.points, &p.style, p.smooth, p.duration, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(name = "mouse_move", description = "Move the cursor to [x, y] without clicking.")]
-    async fn mouse_move(&self, Parameters(p): Parameters<MoveParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_move(p.coordinate).await?;
-        self.done(false).await
     }
 
     #[tool(name = "left_mouse_down", description = "Press and hold the left mouse button at the current cursor position. Pair with left_mouse_up.")]
@@ -846,33 +595,6 @@ impl CuaServer {
     async fn cursor_position(&self) -> Result<CallToolResult, ErrorData> {
         let s = self.do_cursor_position().await?;
         Ok(CallToolResult::success(vec![Content::text(s)]))
-    }
-
-    #[tool(
-        name = "scroll",
-        description = "Scroll at [x, y] (or the current cursor) in `scroll_direction` by `scroll_amount` wheel ticks. `text` holds modifier keys while scrolling."
-    )]
-    async fn scroll(&self, Parameters(p): Parameters<ScrollParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_scroll(p.coordinate, &p.scroll_direction, p.scroll_amount, &p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(
-        name = "type",
-        description = "Type a string of text into the focused control. Uses the Wayland keyboard layout when available and pastes unmapped characters through the clipboard."
-    )]
-    async fn type_text(&self, Parameters(p): Parameters<TypeParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_type(&p.text).await?;
-        self.done(p.settle.unwrap_or(false)).await
-    }
-
-    #[tool(
-        name = "key",
-        description = "Press a key or key combination using xdotool syntax: \"Return\", \"ctrl+s\", \"alt+Tab\", \"Page_Down\", \"super\". Fully released afterwards. `repeat` presses it several times."
-    )]
-    async fn key(&self, Parameters(p): Parameters<KeyParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_key(&p.text, p.repeat.unwrap_or(1)).await?;
-        self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "hold_key", description = "Hold a key or chord down for `duration` seconds, then release it.")]
@@ -921,38 +643,6 @@ impl CuaServer {
         self.view.lock().unwrap().image_size = (0, 0);
         Ok(CallToolResult::success(vec![self.shot_full_side(p.max_side).await?]))
     }
-
-    #[tool(
-        name = "computer_batch",
-        description = "Run actions in order. Each item takes action and its parameters. Stops at the first failure. End with screenshot to see the result."
-    )]
-    async fn computer_batch(&self, Parameters(p): Parameters<BatchParams>) -> Result<CallToolResult, ErrorData> {
-        let mut content = Vec::new();
-        let mut failed = false;
-        for (i, a) in p.actions.iter().enumerate() {
-            if failed {
-                content.push(Content::text(format!("[{i}] {}: {NOT_EXECUTED}", a.base.action)));
-                continue;
-            }
-            match self.run_batch_action(a).await {
-                Ok(items) => {
-                    content.push(Content::text(format!("[{i}] {}", a.base.action)));
-                    content.extend(items);
-                }
-                Err(e) => {
-                    failed = true;
-                    content.push(Content::text(format!("[{i}] {} failed: {}", a.base.action, e.message)));
-                }
-            }
-        }
-        if failed {
-            Ok(CallToolResult::error(content))
-        } else {
-            Ok(CallToolResult::success(content))
-        }
-    }
-
-    // ----- extras -----
 
     #[tool(
         name = "wait_for_stable",
@@ -1049,10 +739,6 @@ impl ServerHandler for CuaServer {
 pub struct ServeOptions {
     /// Longest side of screenshots sent to the model; None = 2576.
     pub max_side: Option<u32>,
-    /// Only the vendor-shaped tools (`--tools core`).
-    pub core_only: bool,
-    /// Display-scoped Sky actions in place of the legacy mouse and keyboard tools.
-    pub sky: bool,
     /// Server name at `initialize`; None = "kmscua".
     pub name: Option<String>,
     /// Instructions at `initialize`; None = cua's (GPU scanout wording).
@@ -1067,10 +753,7 @@ pub struct ServeOptions {
 /// Serve the tools on stdio with `backend` answering the requests, until
 /// the client hangs up. This is all `cua mcp` does.
 pub async fn serve_stdio(backend: Arc<dyn Backend>, opts: ServeOptions) -> anyhow::Result<()> {
-    let mut server = CuaServer::new(backend, opts.max_side.unwrap_or(MAX_IMAGE_SIDE), opts.core_only);
-    if opts.sky {
-        server = server.with_sky();
-    }
+    let mut server = CuaServer::new(backend, opts.max_side.unwrap_or(MAX_IMAGE_SIDE));
     if opts.name.is_some() || opts.instructions.is_some() {
         let name = opts.name.unwrap_or_else(|| DEFAULT_NAME.to_string());
         let instructions = opts.instructions.unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string());

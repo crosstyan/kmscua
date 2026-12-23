@@ -34,16 +34,6 @@ pub struct PenStyle {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct PenClickParams {
-    pub coordinate: [i32; 2],
-    #[serde(flatten)]
-    pub style: PenStyle,
-    /// Modifier keys, e.g. "alt".
-    pub text: Option<String>,
-    pub settle: Option<bool>,
-}
-
-#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PenStrokeParams {
     /// [x,y], [x,y,pressure], or {x,y,pressure?,tilt_x?,tilt_y?}. Samples override stroke defaults.

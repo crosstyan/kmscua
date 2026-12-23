@@ -23,8 +23,8 @@ pub trait Backend: Send + Sync {
         self.call(req)
     }
 
-    /// Whether this backend implements tablet gestures. Used at tool registration,
-    /// before any connection to the desktop, so this must not perform I/O.
+    fn supports_holds(&self) -> bool { true }
+
     fn supports_pen(&self) -> bool {
         false
     }
