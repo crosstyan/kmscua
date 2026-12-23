@@ -1,14 +1,12 @@
 # Vendor computer-use tool shapes
 
-Models are RL-tuned on the exact tool names, parameter spellings and return conventions
-their vendor ships. A third-party server that copies those shapes gets the trained
-behaviour for free; one that renames `mouse_button` to `button` does not. This file
-records the shapes as of **2026-12**, from official docs and clean-room captures of the
-official `tools/list` output. Unverified details are marked.
+These **2026-12** notes compare tool names, arguments and results from vendor
+documentation, captured schemas and independent reports. The Codex column
+covers the macOS MCP interface. Windows uses a [window-based API](#windows-sky-window2).
 
 ## 1. Side by side
 
-| Concept | Anthropic `computer_toolset_20260801` (GA) / Claude Code MCP | Codex macOS/Windows ("Sky", 10 tools) | OpenAI Responses `computer` (9 actions) | Gemini 4 / 3.x `computer_use` (`ENVIRONMENT_DESKTOP`, 17 actions) |
+| Concept | Anthropic `computer_toolset_20260801` (GA) / Claude Code MCP | Codex macOS (Sky MCP, 10 tools) | OpenAI Responses `computer` (9 actions) | Gemini 4 / 3.x `computer_use` (`ENVIRONMENT_DESKTOP`, 17 actions) |
 |---|---|---|---|---|
 | Observe | `screenshot {}`; `zoom {region:[x0,y0,x1,y1]}` | `get_app_state {app, disableDiff?}` → AX tree text + window screenshot | `screenshot {}` (`detail: "original"`) | `take_screenshot {intent}` (0–999 grid; every action takes `intent`) |
 | Apps / Policy | Claude Code: `request_access`, `list_granted_applications`, `open_application`, `switch_display` | `list_apps {}`; `requirements.toml` `[features].computer_use`; Chrome/Excel/PowerPoint extensions | none (or `exec_py` / `exec_js` / `AsyncBrowserToolset`) | `ENVIRONMENT_BROWSER` / `ENVIRONMENT_DESKTOP` / `ENVIRONMENT_MOBILE`; custom `yield_to_user` |
@@ -23,7 +21,7 @@ official `tools/list` output. Unverified details are marked.
 | Batch | Claude Code `computer_batch {actions:[…]}`; API: several `tool_use` blocks per turn | none | `computer_call.actions[]` | one or parallel function calls |
 | Clipboard | Claude Code `read_clipboard`, `write_clipboard {text}` | none | none | none |
 
-## 2. Claude family (what kmscua ships)
+## 2. Claude family (`--tools all` and `--tools core`)
 
 `computer_toolset_20260801` is **GA** (no beta header required). It is a flat toolset
 (`toolset_name: "computer"`) rather than a single `computer {action}` enum. Members:
@@ -86,10 +84,12 @@ Sources: https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-
 https://code.claude.com/docs/en/computer-use , Claude Code `computer-use-mcp` tool source
 as mirrored at https://github.com/claude-code-best/claude-code (unofficial mirror).
 
-## 3. Codex / ChatGPT Desktop "Sky" family (TODO in kmscua)
+## 3. Codex / ChatGPT Desktop Sky
 
-App-scoped and accessibility-first. Ten tools, each description ends with
-"This tool is part of plugin `Computer Use`.", all schemas `additionalProperties: false`.
+### macOS Sky MCP
+
+The [macOS tool list](https://docs.ryuhq.com/docs/plugins/codex-computer-use)
+has ten app-scoped tools. The captured MCP schemas use `additionalProperties: false`.
 As of 2026-12, policy configuration moved from `$CODEX_HOME/computer-use/config.toml` to
 `requirements.toml` under `[features].computer_use`, alongside official Chrome, Excel,
 and PowerPoint extensions.
@@ -137,10 +137,44 @@ Mapping onto Linux: AT-SPI2 roles, states and `Action` interface map onto the gr
 directly; `set_value` and `select_text` map to `EditableText` / `Text`; the window
 screenshot is a kmscua region crop at the AT-SPI window extents. This is the TODO.
 
-Sources: https://learn.chatgpt.com/docs/computer-use , clean-room captures in
-https://github.com/iFurySt/open-codex-computer-use (`ToolDefinitions.swift`),
-https://github.com/egoist/waku (Sky reverse engineering, SKILL.md copy),
-https://github.com/TheGuyWithoutH/mac-computer-use (SPECS.md).
+For independent accounts of the macOS workflow see
+[pi-codex-cua](https://github.com/manaflow-ai/pi-codex-cua/blob/main/README.md)
+and [mac-computer-use](https://github.com/TheGuyWithoutH/mac-computer-use/blob/main/SPECS.md).
+
+### Windows Sky Window2
+
+On Windows, [Computer Use acts on the foreground desktop](https://learn.chatgpt.com/docs/computer-use).
+An [independent copy of the Window2 interface](https://github.com/DaoZhang0123/Lucid/blob/main/Docs/codex-computer-use-skill.md#sky-window2-api)
+lists 13 JavaScript methods on `@oai/sky`. Each action targets a window.
+
+| Task | Methods and arguments |
+|---|---|
+| Find or open | `list_apps()`, `launch_app({app})`, `list_windows()`, `get_window({id, app?})`, `activate_window({window})` |
+| Observe | `get_window_state({window, include_screenshot?, include_text?})` returns screenshots by default. Request text for the indexed accessibility tree. |
+| Point | `click` takes a window and either a numeric `element_index` or screenshot coordinates. `scroll({window, x, y, scrollX, scrollY, screenshotId?})` |
+| Drag | `drag({window, from_x, from_y, to_x, to_y, screenshotId?})` |
+| Edit | `press_key`, `type_text`, `set_value`, `perform_secondary_action` |
+
+A [Windows field test](https://github.com/openai/codex/issues/50620) uses the
+latest screenshot ID with click and drag coordinates. [Photoshop brush drags](https://github.com/openai/codex/issues/27464)
+worked as mouse gestures. The reported drag schema has two endpoints and no
+path, pressure, tilt or eraser fields. For those controls, kmscua exposes
+`pen_stroke` and `pen_click`.
+
+[Kimi Gao reports](https://kimigao.com/blog/codex-computer-use-windows/) that
+Sky uses UI Automation, Windows Graphics Capture and `SendInput` for mouse
+and keyboard events. The cited interface exposes no equivalent of Windows'
+[synthetic pen input](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-injectsyntheticpointerinput).
+
+### kmscua's default profile
+
+`cua mcp --tools sky` combines the desktop click fields, drag endpoints,
+`press_key`, `type_text` and the Windows scroll field names. The compositor
+still chooses where input goes. The profile uses screenshot coordinates
+and signed wheel ticks. It does not implement window handles, screenshot
+IDs, indexed accessibility actions or the Sky JavaScript transport.
+The names are a usability choice. The reports above do not establish what
+an agent was trained on. See the [MCP examples](../README.md#mcp-server-cua-mcp--xcua-mcp).
 
 ## 4. OpenAI Responses API (3 patterns)
 
@@ -214,6 +248,6 @@ Source: https://ai.google.dev/gemini-api/docs/computer-use
 1. Copy names and parameter spellings exactly, including the odd ones.
 2. Flat tools, not a `computer {action}` enum, except inside `computer_batch`.
 3. Actions answer `OK`; `screenshot` is image only; `cursor_position` is `X=…, Y=…`.
-4. Extras (`settle`, `wait_for_stable`, `wait_for_change`, `record_*`) are separate tools
-   or optional parameters, so the trained vocabulary stays intact.
+4. Extras (`settle`, `wait_for_stable`, `wait_for_change`, `record_*`, `pen_*`) are
+   separate tools or optional parameters.
 5. Descriptions are prompt text; reuse the vendor wording where it carries a rule.

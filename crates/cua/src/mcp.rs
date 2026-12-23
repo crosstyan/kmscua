@@ -1,18 +1,6 @@
-//! MCP stdio server, shaped like the tools Claude models were trained on.
-//!
-//! The flat tool family of Anthropic's `computer_toolset_20260801` and Claude
-//! Code's own computer-use MCP: `screenshot, zoom, left_click, right_click,
-//! middle_click, double_click, triple_click, left_click_drag, mouse_move,
-//! left_mouse_down, left_mouse_up, cursor_position, scroll, type, key,
-//! hold_key, wait, computer_batch`, with the same parameter names
-//! (`coordinate: [x, y]`, `start_coordinate`, `text`, `scroll_direction`,
-//! `scroll_amount`, `duration`, `repeat`, `region`) and the same return
-//! conventions: actions answer `OK`, `screenshot` answers with the image
-//! only, `cursor_position` answers `X=…, Y=…`.
-//!
-//! On top of that, extras no vendor ships and agents benefit from:
-//! `wait_for_stable`, `wait_for_change`, `record_*`, `doctor`. Every action
-//! also accepts an optional `settle` flag that appends the settled screenshot.
+//! MCP stdio server. `sky` provides the default desktop action vocabulary.
+//! `all` and `core` keep the original Claude-style mouse and keyboard tools.
+//! Both profiles share the same backend, display, recording and tablet code.
 //!
 //! Coordinates a model passes are pixels of the last full `screenshot`; this
 //! layer converts them to desktop pixels. `zoom` never changes that space.
@@ -40,9 +28,12 @@ use crate::{
     video, Backend,
 };
 
-/// Default longest side of a screenshot. 1080p is Anthropic's documented
-/// balance of accuracy and cost; the models accept up to 2576 px.
-const DEFAULT_MAX_SIDE: u32 = 1920;
+mod pen;
+mod sky;
+pub use pen::{PenClickParams, PenPointParam, PenStrokeParams, PenStyle};
+
+/// Cap screenshots and zooms to fit the terminal image renderer.
+const MAX_IMAGE_SIDE: u32 = 2576;
 /// How long a handedness answer is trusted before asking the compositor
 /// again, so flipping the setting mid-session takes effect within seconds.
 const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
@@ -56,8 +47,28 @@ struct View {
     oy: i32,
     /// Desktop size the screenshot was taken from (0 before the first shot).
     src_w: u32,
-    #[allow(dead_code)]
-    src_h: u32,
+    image_size: (u32, u32),
+    max_side: u32,
+}
+
+impl View {
+    fn check(self, x: i32, y: i32) -> Result<[i32; 2], ErrorData> {
+        let (w, h) = self.image_size;
+        if w == 0 || h == 0 {
+            return Err(bad("take a screenshot before sending coordinates"));
+        }
+        if x < 0 || y < 0 || x as u32 >= w || y as u32 >= h {
+            return Err(bad(format!("({x}, {y}) outside the {w}x{h} screenshot")));
+        }
+        Ok([x, y])
+    }
+
+    fn to_scanout(self, x: i32, y: i32) -> (i32, i32) {
+        (
+            ((x as f32 * self.scale).round() as i32).saturating_add(self.ox),
+            ((y as f32 * self.scale).round() as i32).saturating_add(self.oy),
+        )
+    }
 }
 
 struct RecState {
@@ -113,17 +124,24 @@ fn bad(msg: impl Into<String>) -> ErrorData {
 // ---------- params: Claude family ----------
 
 #[derive(Deserialize, JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
-    /// After capturing, wait until the screen stops changing first.
+    /// Wait for the selected view to settle before capturing.
     pub settle: Option<bool>,
+    /// Longest side of the returned image in pixels; default the server's
+    /// --max-side (2576). Capped at 2576.
+    pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ZoomParams {
     /// Region of the last screenshot to magnify: [x0, y0, x1, y1]. Coordinates
     /// you pass to other tools still refer to the full-screen screenshot,
     /// never the zoomed image.
     pub region: [i32; 4],
+    /// Longest side of the returned crop in pixels; default 2576 (capped).
+    pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -167,6 +185,7 @@ pub struct ScrollParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TypeParams {
     /// Literal text to type.
     pub text: String,
@@ -183,6 +202,7 @@ pub struct KeyParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HoldKeyParams {
     /// xdotool-style key or chord to hold.
     pub text: String,
@@ -191,16 +211,24 @@ pub struct HoldKeyParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WaitParams {
     /// Seconds to wait, 0-100.
     pub duration: f32,
+    /// Longest side of the returned image in pixels; default the server's
+    /// --max-side (2576). Capped at 2576.
+    pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SwitchDisplayParams {
     /// Connector name as `doctor` lists it ("DP-2", "HDMI-A-1"), "primary",
     /// or "all" for the whole desktop again.
     pub display: String,
+    /// Longest side of the returned screenshot in pixels; default 2576
+    /// (capped), so one 4K monitor comes back as 2576x1449.
+    pub max_side: Option<u32>,
 }
 
 /// One item of `computer_batch`: the legacy single-tool action schema.
@@ -218,13 +246,24 @@ pub struct BatchAction {
     pub duration: Option<f32>,
     pub repeat: Option<u32>,
     pub region: Option<[i32; 4]>,
+    pub max_side: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct BatchParams {
-    /// Executed in order; stops at the first failure. End with a screenshot
-    /// action to see the result.
-    pub actions: Vec<BatchAction>,
+pub struct BatchItem {
+    #[serde(flatten)]
+    pub base: BatchAction,
+    /// For pen_stroke use [x,y], [x,y,pressure] or named points.
+    pub points: Option<Vec<PenPointParam>>,
+    pub smooth: Option<bool>,
+    #[serde(flatten)]
+    pub style: PenStyle,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BatchParams<T = BatchItem> {
+    /// Executed in order. End with a screenshot to see the result.
+    pub actions: Vec<T>,
 }
 
 // ---------- params: extras ----------
@@ -321,11 +360,7 @@ fn ok() -> Result<CallToolResult, ErrorData> {
 
 impl CuaServer {
     fn to_scanout(&self, x: i32, y: i32) -> (i32, i32) {
-        let v = *self.view.lock().unwrap();
-        (
-            (x as f32 * v.scale).round() as i32 + v.ox,
-            (y as f32 * v.scale).round() as i32 + v.oy,
-        )
+        self.view.lock().unwrap().to_scanout(x, y)
     }
 
     fn rect_to_scanout(&self, x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -368,8 +403,8 @@ impl CuaServer {
 
     /// Full screenshot (of the focused display, if one is selected). Updates
     /// the coordinate view. Image only.
-    async fn shot_full(&self) -> Result<Content, ErrorData> {
-        let max_side = self.max_side;
+    async fn shot_full_side(&self, max_side: Option<u32>) -> Result<Content, ErrorData> {
+        let max_side = max_side.unwrap_or(self.max_side).clamp(16, MAX_IMAGE_SIDE);
         let region = *self.focus.lock().unwrap();
         let reply = self
             .blocking(move |c| {
@@ -388,18 +423,26 @@ impl CuaServer {
             ox: info.origin_x,
             oy: info.origin_y,
             src_w: info.source_width,
-            src_h: info.source_height,
+            image_size: (info.width, info.height),
+            max_side,
         };
         let b64 = base64::engine::general_purpose::STANDARD.encode(&reply.payload);
         Ok(Content::image(b64, info.mime))
     }
 
-    /// Region screenshot at up to native resolution. Does not touch the view.
-    async fn shot_region(&self, region: Rect, max_side: u32) -> Result<Content, ErrorData> {
+    /// A follow-up image should preserve the current coordinate system.
+    async fn shot_full(&self) -> Result<Content, ErrorData> {
+        let side = self.view.lock().unwrap().max_side;
+        self.shot_full_side(Some(side)).await
+    }
+
+    /// Region screenshot. Does not touch the view.
+    async fn shot_region(&self, region: Rect, max_side: Option<u32>) -> Result<Content, ErrorData> {
+        let max_side = Some(max_side.unwrap_or(MAX_IMAGE_SIDE).clamp(16, MAX_IMAGE_SIDE));
         let reply = self
             .blocking(move |c| {
                 c.call(&Request::Screenshot {
-                    max_side: Some(max_side),
+                    max_side,
                     format: ImageFormat::Png,
                     quality: None,
                     cursor: Some(true),
@@ -448,6 +491,7 @@ impl CuaServer {
         timeout_ms: u32,
         threshold: f32,
     ) -> Result<(bool, f32, f32), ErrorData> {
+        let region = region.or(*self.focus.lock().unwrap());
         self.blocking(move |c| {
             let t0 = Instant::now();
             let mut prev = Self::sample(c, region)?;
@@ -616,14 +660,16 @@ impl CuaServer {
         ))
     }
 
-    async fn do_zoom(&self, region: [i32; 4]) -> Result<Content, ErrorData> {
+    async fn do_zoom(&self, region: [i32; 4], max_side: Option<u32>) -> Result<Content, ErrorData> {
         let [x0, y0, x1, y1] = region;
-        let (w, h) = (x1 - x0, y1 - y0);
-        if w <= 0 || h <= 0 {
+        let view = *self.view.lock().unwrap();
+        view.check(x0, y0)?;
+        if x1 <= x0 || y1 <= y0 {
             return Err(bad("zoom region must be [x0, y0, x1, y1] with x1 > x0 and y1 > y0"));
         }
-        let rect = self.rect_to_scanout(x0, y0, w, h);
-        self.shot_region(rect, self.max_side).await
+        view.check(x1 - 1, y1 - 1)?;
+        let rect = self.rect_to_scanout(x0, y0, x1 - x0, y1 - y0);
+        self.shot_region(rect, max_side).await
     }
 
     fn rec_path_or_last(&self, p: Option<String>) -> Result<PathBuf, ErrorData> {
@@ -662,7 +708,8 @@ impl CuaServer {
     }
 
     /// Run one batch action. Returns the content to append.
-    async fn run_batch_action(&self, a: &BatchAction) -> Result<Vec<Content>, ErrorData> {
+    async fn run_batch_action(&self, item: &BatchItem) -> Result<Vec<Content>, ErrorData> {
+        let a = &item.base;
         let need = |v: &Option<[i32; 2]>, what: &str| -> Result<[i32; 2], ErrorData> {
             v.ok_or_else(|| bad(format!("{what} needs `coordinate`")))
         };
@@ -672,8 +719,8 @@ impl CuaServer {
         let ok_text = |s: &str| vec![Content::text(s.to_string())];
         let what = a.action.as_str();
         let out = match what {
-            "screenshot" => vec![self.shot_full().await?],
-            "zoom" => vec![self.do_zoom(a.region.ok_or_else(|| bad("zoom needs `region`"))?).await?],
+            "screenshot" => vec![self.shot_full_side(a.max_side.or(Some(self.max_side))).await?],
+            "zoom" => vec![self.do_zoom(a.region.ok_or_else(|| bad("zoom needs `region`"))?, a.max_side).await?],
             "cursor_position" => ok_text(&self.do_cursor_position().await?),
             "mouse_move" => {
                 self.do_move(need(&a.coordinate, what)?).await?;
@@ -721,7 +768,19 @@ impl CuaServer {
             }
             "wait" => {
                 tokio::time::sleep(Duration::from_secs_f32(a.duration.unwrap_or(1.0).clamp(0.0, 100.0))).await;
-                vec![self.shot_full().await?]
+                vec![self.shot_full_side(a.max_side.or(Some(self.max_side))).await?]
+            }
+            "pen_click" | "pen_stroke" if !self.tool_router.map.contains_key(what) => {
+                return Err(bad("pen gestures require cua mcp with cuad and --tools all"));
+            }
+            "pen_click" => {
+                self.do_pen_click(need(&a.coordinate, what)?, &item.style, &a.text).await?;
+                ok_text("OK")
+            }
+            "pen_stroke" => {
+                let pts = item.points.as_deref().ok_or_else(|| bad("pen_stroke needs `points`"))?;
+                self.do_pen_stroke(pts, &item.style, item.smooth, a.duration, &a.text).await?;
+                ok_text("OK")
             }
             other => return Err(bad(format!("unknown action {other}"))),
         };
@@ -741,9 +800,19 @@ impl CuaServer {
                 tool_router.remove_route(t);
             }
         }
+        if core_only || !backend.supports_pen() {
+            tool_router.remove_route("pen_click");
+            tool_router.remove_route("pen_stroke");
+            let batch = &mut tool_router.map.get_mut("computer_batch").unwrap().attr;
+            batch.input_schema = rmcp::handler::server::tool::schema_for_input::<BatchParams<BatchAction>>()
+                .expect("valid core batch schema");
+        } else {
+            let batch = &mut tool_router.map.get_mut("computer_batch").unwrap().attr;
+            batch.description = Some("Run actions in order, including pen_click and pen_stroke. Use one pen_stroke per pen lift. Stops at the first failure. End with screenshot to see the result.".into());
+        }
         Self {
             backend,
-            view: Arc::new(Mutex::new(View { scale: 1.0, ox: 0, oy: 0, src_w: 0, src_h: 0 })),
+            view: Arc::new(Mutex::new(View { scale: 1.0, ox: 0, oy: 0, src_w: 0, image_size: (0, 0), max_side })),
             focus: Arc::new(Mutex::new(None)),
             rec: Arc::new(Mutex::new(None)),
             last_rec: Arc::new(Mutex::new(None)),
@@ -785,23 +854,24 @@ impl CuaServer {
 
     #[tool(
         name = "screenshot",
-        description = "Take a screenshot of the whole screen, hardware cursor included, straight from the GPU scanout (works on Wayland, X11, lock screen and login screen, no dialog). The returned image is what subsequent click coordinates are relative to."
+        description = "Take a screenshot of the whole screen, hardware cursor included, straight from the GPU scanout (works on Wayland, X11, lock screen and login screen, no dialog). The returned image is what subsequent click coordinates are relative to. `max_side` overrides the default 2576 px long side (capped at 2576)."
     )]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, ErrorData> {
         if p.settle.unwrap_or(false) {
             let _ = self.wait_stable_inner(None, 600, 8000, 0.002).await?;
         }
         self.mark("screenshot");
-        Ok(CallToolResult::success(vec![self.shot_full().await?]))
+        let max_side = p.max_side.or(Some(self.max_side));
+        Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
     }
 
     #[tool(
         name = "zoom",
-        description = "Magnify a region [x0, y0, x1, y1] of the last screenshot at up to native resolution, to read small text or fine detail. Coordinates you pass to other tools still refer to the full-screen screenshot, never the zoomed image."
+        description = "Magnify a region [x0, y0, x1, y1] of the last screenshot at up to 2576 px (or `max_side`), to read small text or fine detail. Coordinates you pass to other tools still refer to the full-screen screenshot, never the zoomed image."
     )]
     async fn zoom(&self, Parameters(p): Parameters<ZoomParams>) -> Result<CallToolResult, ErrorData> {
         self.mark(format!("zoom {:?}", p.region));
-        Ok(CallToolResult::success(vec![self.do_zoom(p.region).await?]))
+        Ok(CallToolResult::success(vec![self.do_zoom(p.region, p.max_side).await?]))
     }
 
     #[tool(name = "left_click", description = "Click the left (primary) mouse button at [x, y]. `text` holds modifier keys during the click.")]
@@ -842,6 +912,24 @@ impl CuaServer {
         self.do_drag(p.start_coordinate, p.coordinate, &p.text).await?;
         self.done(format!("left_click_drag {:?} -> {:?}", p.start_coordinate, p.coordinate), p.settle.unwrap_or(false))
             .await
+    }
+
+    #[tool(
+        name = "pen_click",
+        description = "Tap with the stylus at [x,y] in screenshot pixels. Use for dots or stamps. Returns OK or a screenshot with settle=true."
+    )]
+    async fn pen_click(&self, Parameters(p): Parameters<PenClickParams>) -> Result<CallToolResult, ErrorData> {
+        self.do_pen_click(p.coordinate, &p.style, &p.text).await?;
+        self.done(format!("pen_click {:?}", p.coordinate), p.settle.unwrap_or(false)).await
+    }
+
+    #[tool(
+        name = "pen_stroke",
+        description = "Draw one continuous stylus stroke in screenshot pixels. Try points=[[100,200,0.3],[180,140,1],[260,200,0.3]], smooth=true for a tapered arc. Pressure and tilt interpolate. Use computer_batch for separate strokes or settle=true for a screenshot."
+    )]
+    async fn pen_stroke(&self, Parameters(p): Parameters<PenStrokeParams>) -> Result<CallToolResult, ErrorData> {
+        self.do_pen_stroke(&p.points, &p.style, p.smooth, p.duration, &p.text).await?;
+        self.done(format!("pen_stroke {} pts", p.points.len()), p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "mouse_move", description = "Move the cursor to [x, y] without clicking.")]
@@ -911,12 +999,13 @@ impl CuaServer {
         let secs = p.duration.clamp(0.0, 100.0);
         tokio::time::sleep(Duration::from_secs_f32(secs)).await;
         self.mark(format!("wait {secs}s"));
-        Ok(CallToolResult::success(vec![self.shot_full().await?]))
+        let max_side = p.max_side.or(Some(self.max_side));
+        Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
     }
 
     #[tool(
         name = "switch_display",
-        description = "Restrict screenshots to one monitor (by connector name as doctor lists them, or \"primary\"), or pass \"all\" to see the whole desktop again. Returns a screenshot of the selection; coordinates you pass afterwards are pixels of that screenshot. Use it when a window lives on a side monitor that is small in the full-desktop view."
+        description = "Restrict screenshots to one monitor (by connector name as doctor lists them, or \"primary\"), or pass \"all\" to see the whole desktop again. Returns a screenshot of the selection at up to 2576 px (or `max_side`); coordinates you pass afterwards are pixels of that screenshot. Use it when a window lives on a side monitor that is small in the full-desktop view."
     )]
     async fn switch_display(&self, Parameters(p): Parameters<SwitchDisplayParams>) -> Result<CallToolResult, ErrorData> {
         let want = p.display.trim();
@@ -942,30 +1031,32 @@ impl CuaServer {
             )
         };
         *self.focus.lock().unwrap() = chosen.flatten();
+        // If capture fails, reject coordinates until we have a fresh image.
+        self.view.lock().unwrap().image_size = (0, 0);
         self.mark(format!("switch_display {want}"));
-        Ok(CallToolResult::success(vec![self.shot_full().await?]))
+        Ok(CallToolResult::success(vec![self.shot_full_side(p.max_side).await?]))
     }
 
     #[tool(
         name = "computer_batch",
-        description = "Run several computer actions in one call, in order. Each item has the legacy single-tool shape: action plus coordinate / start_coordinate / text / scroll_direction / scroll_amount / duration / repeat / region. Stops at the first failure; later items are reported as not executed. End with a screenshot action to see the result."
+        description = "Run actions in order. Each item takes action and its parameters. Stops at the first failure. End with screenshot to see the result."
     )]
     async fn computer_batch(&self, Parameters(p): Parameters<BatchParams>) -> Result<CallToolResult, ErrorData> {
         let mut content = Vec::new();
         let mut failed = false;
         for (i, a) in p.actions.iter().enumerate() {
             if failed {
-                content.push(Content::text(format!("[{i}] {}: {NOT_EXECUTED}", a.action)));
+                content.push(Content::text(format!("[{i}] {}: {NOT_EXECUTED}", a.base.action)));
                 continue;
             }
             match self.run_batch_action(a).await {
                 Ok(items) => {
-                    content.push(Content::text(format!("[{i}] {}", a.action)));
+                    content.push(Content::text(format!("[{i}] {}", a.base.action)));
                     content.extend(items);
                 }
                 Err(e) => {
                     failed = true;
-                    content.push(Content::text(format!("[{i}] {} failed: {}", a.action, e.message)));
+                    content.push(Content::text(format!("[{i}] {} failed: {}", a.base.action, e.message)));
                 }
             }
         }
@@ -1004,7 +1095,7 @@ impl CuaServer {
         description = "Block until the screen (or a region) differs from how it looks now by at least threshold, then take a screenshot. Confirms an action had an effect without polling."
     )]
     async fn wait_for_change(&self, Parameters(p): Parameters<WaitChangeParams>) -> Result<CallToolResult, ErrorData> {
-        let region = self.region_xywh(p.region);
+        let region = self.region_xywh(p.region).or(*self.focus.lock().unwrap());
         let timeout = p.timeout_ms.unwrap_or(8000);
         let threshold = p.threshold.unwrap_or(0.01);
         let (changed, secs, ratio) = self
@@ -1283,10 +1374,12 @@ impl ServerHandler for CuaServer {
 /// What `cua mcp` takes on its command line.
 #[derive(Clone, Debug, Default)]
 pub struct ServeOptions {
-    /// Longest side of screenshots sent to the model; None = 1920.
+    /// Longest side of screenshots sent to the model; None = 2576.
     pub max_side: Option<u32>,
     /// Only the vendor-shaped tools (`--tools core`).
     pub core_only: bool,
+    /// Display-scoped Sky actions in place of the legacy mouse and keyboard tools.
+    pub sky: bool,
     /// Server name at `initialize`; None = "kmscua".
     pub name: Option<String>,
     /// Instructions at `initialize`; None = cua's (GPU scanout wording).
@@ -1301,7 +1394,10 @@ pub struct ServeOptions {
 /// Serve the tools on stdio with `backend` answering the requests, until
 /// the client hangs up. This is all `cua mcp` does.
 pub async fn serve_stdio(backend: Arc<dyn Backend>, opts: ServeOptions) -> anyhow::Result<()> {
-    let mut server = CuaServer::new(backend, opts.max_side.unwrap_or(DEFAULT_MAX_SIDE), opts.core_only);
+    let mut server = CuaServer::new(backend, opts.max_side.unwrap_or(MAX_IMAGE_SIDE), opts.core_only);
+    if opts.sky {
+        server = server.with_sky();
+    }
     if opts.name.is_some() || opts.instructions.is_some() {
         let name = opts.name.unwrap_or_else(|| DEFAULT_NAME.to_string());
         let instructions = opts.instructions.unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string());
@@ -1383,3 +1479,6 @@ mod preflight_tests {
         assert_eq!(resp["error"]["code"], -32601);
     }
 }
+
+#[cfg(test)]
+mod tests;

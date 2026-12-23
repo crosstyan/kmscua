@@ -28,8 +28,8 @@ seam. Pick the isolation level that fits the task:
 
 `cuad` runs as root, reads the GPU scanout below the compositor through
 [libdrmtap](https://github.com/fxd0h/libdrmtap) (DRM/KMS, zero-copy, EGL detile
-on NVIDIA), and injects input through two `uinput` devices created once at
-start. Capture and input work under GNOME Wayland, KDE, Xfce, X11, the greeter,
+on NVIDIA), and creates an absolute pointer, keyboard and optional
+tablet through `uinput`. Capture and input work under GNOME Wayland, KDE, Xfce, X11, the greeter,
 and the lock screen, and coexist cleanly with RustDesk.
 
 * **Capture**: `drmtap_grab_mapped` grabs tightly packed BGRX; the hardware
@@ -37,7 +37,8 @@ and the lock screen, and coexist cleanly with RustDesk.
   multi-threaded integer box filter followed by `fast_image_resize` (NEON /
   rayon) and fast PNG/JPEG encoding.
 * **Multi-monitor**: DRM reports every CRTC at `(0, 0)`. `cua layout` reads
-  Mutter's `DisplayConfig` over D-Bus (done automatically at `cua mcp` start)
+  Sway IPC when `SWAYSOCK` is set or Mutter’s `DisplayConfig` over D-Bus
+  (done automatically at `cua mcp` start)
   and builds one unified desktop coordinate space with the primary monitor 1:1.
 * **Recording**: grabs frames at a fixed rate into an out-of-process
   `gst-launch-1.0` H.264 pipeline (`nvv4l2h264enc`, `nvh264enc`, `x264enc`, or
@@ -74,7 +75,7 @@ Hardware-only verbs (`layout`, `wake`, `record`) exit with a clear error when
 
 ### Static X11 Sandboxes (`xcua`)
 
-`xcua` serves the same MCP tools and one-shot CLI verbs from a single
+`xcua` serves the legacy MCP tools and one-shot CLI verbs from a single
 unprivileged process with no daemon and no socket: it manages a private `Xvfb`
 (or attaches to `--display :N`), captures via `GetImage` / MIT-SHM + XFIXES
 cursor, and injects input via XTEST with dynamic Unicode keysym binding. It
@@ -114,17 +115,25 @@ cua providers [--config PATH] [--json]
 cua screenshot [-o shot.png] [--max-side 1280] [--jpeg] [--no-cursor] [--region x,y,w,h]
 cua click X Y [--button primary|secondary|left|right|middle] [--count 2]
 cua move X Y | drag X1 Y1 X2 Y2 | scroll X Y --dy 3
+cua pen-click X Y --pressure 0.7 --tilt-x 20 --tilt-y -10
+cua pen-stroke --smooth --duration 0.5 "100,200,0.2" "300,250,0.9,30,0" "390,310,0.1"
 cua key ctrl+shift+t | type "hello"
 cua layout [--clear] [--dry-run] | wake
 cua record start|stop|status|sheet|frames|changes|info
 ```
+
+CLI coordinates are native desktop pixels. A downscaled CLI screenshot does
+not change them. Each pen point uses `x,y[,pressure[,tilt_x[,tilt_y]]]`.
+Use `--pressure`, `--tilt-x`, `--tilt-y` for defaults and `--eraser` to
+flip the stylus. On `cuad`, `--modifiers shift` holds Shift for the gesture.
 
 ### MCP Server (`cua mcp` / `xcua mcp`)
 
 Register with Claude Code, Codex, or oh-my-pi:
 
 ```sh
-claude mcp add kmscua -- /usr/local/bin/cua mcp
+codex mcp add kmscua -- /usr/local/bin/cua mcp
+claude mcp add kmscua -- /usr/local/bin/cua mcp --tools all
 # Or for a private Sway session:
 claude mcp add kmscua-private -- /usr/local/bin/cua --private /tmp/priv-demo mcp
 ```
@@ -133,25 +142,63 @@ claude mcp add kmscua-private -- /usr/local/bin/cua --private /tmp/priv-demo mcp
 { "mcpServers": { "kmscua": { "type": "stdio", "command": "/usr/local/bin/cua", "args": ["mcp"] } } }
 ```
 
-The tool surface matches Anthropic's `computer_toolset_20260801` and Claude
-Code's computer-use MCP ([docs/vendor-tool-shapes.md](docs/vendor-tool-shapes.md)):
+`cua mcp` now defaults to `--tools sky`. The actions borrow names and
+parameters from the [observed Codex desktop interfaces](docs/vendor-tool-shapes.md#windows-sky-window2).
+They operate on the current desktop. There are no app handles, window IDs,
+accessibility indexes or per-window focus guarantees. Use
+`cua mcp --tools all` for the previous Claude-style names and coordinate
+arrays, or `--tools core` for that set without tablet, recording, diagnostic
+and wait-for-change tools. `xcua mcp` still defaults to `all`.
 
-| Tool | Params / Behavior |
+Start with `screenshot` or `switch_display`. Mouse and pen coordinates
+are pixels in the last full image. `zoom` leaves that mapping alone.
+`switch_display` crops the image. **It cannot isolate the keyboard or
+prevent a person moving the cursor.** For simultaneous work on GNOME use
+the [private desktop with a tablet](docs/private-desktop.md#paint-on-a-private-tablet).
+Sway can also [split a shared desktop into two seats](docs/multiseat.md).
+
+| Tool in the default profile | Arguments and behavior |
 |---|---|
-| `screenshot` | → image (default 1920 px long side via `--max-side`); sets coordinate space |
-| `zoom` | `region: [x0, y0, x1, y1]` → magnified crop (coordinates still refer to full screenshot) |
-| `left_click` `right_click` `middle_click` `double_click` `triple_click` | `coordinate: [x, y]`, optional `text` modifiers, `settle: true` |
-| `left_click_drag` | `coordinate`, optional `start_coordinate`, `text`, `settle` |
-| `mouse_move`, `left_mouse_down`, `left_mouse_up`, `cursor_position` | pointer control (`cursor_position` → `X=…, Y=…`) |
-| `scroll`, `type`, `key`, `hold_key`, `wait`, `computer_batch`, `switch_display` | scrolling, layout-aware typing (Unicode on `--private`/`xcua`, XKB + clipboard fallback on `cuad`), chords, batches, monitor focus |
+| `screenshot`, `switch_display` | Optional `max_side` up to 2576. Switch using `display` set to a connector name, `primary` or `all`. |
+| `zoom` | `region` is `[x0,y0,x1,y1]` with the end exclusive. |
+| `click` | `x`, `y`, optional `mouse_button` (left, middle, right), `click_count` (1–3). Left means primary, with `KMSCUA_BUTTONS=swapped\|normal` available to override detection. |
+| `drag`, `move` | Drag from `from_x,from_y` to `to_x,to_y`. Move takes `x,y`. |
+| `scroll` | At `x,y`, use signed wheel ticks in `scrollX` and/or `scrollY`. Positive means right or down. |
+| `press_key`, `type_text` | `key` such as `ctrl+s` and optional `repeat`, or literal `text`. |
+| `pen_click`, `pen_stroke` | Tap at `x,y` or draw one continuous stroke through `points`. Available on `cuad` and private sessions with `--tablet`. |
+| `computer_batch` | An `actions` array. Each item names its `action` and supplies its parameters. Stops on the first failure. Earlier actions may have taken effect. |
 
-Extras (omitted with `--tools core` to trim upfront schema tokens from ~18k to ~11k chars):
-`wait_for_stable`, `wait_for_change`, `record_start`, `record_mark`,
-`record_stop`, `record_status`, `record_frames`, `get_focused`, `doctor`.
+For example, after checking the canvas in a screenshot, pass the following
+arguments to `computer_batch` to draw two separate marks.
 
-Handedness is detected automatically from KWin, GNOME, Sway, or Hyprland
-(override with `KMSCUA_BUTTONS=swapped|normal`) so `left_click` always means
-the primary button.
+```json
+{
+  "actions": [
+    {"action":"pen_stroke","smooth":true,"duration":0.45,
+     "points":[[210,300,0.15],[310,224,0.95],[410,270,0.2]]},
+    {"action":"pen_click","x":430,"y":275,"pressure":0.65},
+    {"action":"screenshot","settle":true}
+  ]
+}
+```
+
+A stroke takes 1–1024 samples. Each can be `[x,y]`, `[x,y,pressure]` or
+`{"x":210,"y":300,"pressure":0.7,"tilt_x":-20,"tilt_y":10}`. Omitted fields
+inherit stroke defaults. Pressure ranges from 0 to 1 (default 0.5), tilt
+from −64 to 63 (default 0). Set `eraser: true` to flip the stylus. Use
+`smooth: true` for curves through the points or omit it for straight
+segments. Pressure and tilt interpolate in both cases. For two or more
+points, `duration` sets travel time in seconds (0.01–10). By default the
+path length determines the duration. Each call lifts the pen. Zero
+pressure alone does not lift it.
+
+Use `settle: true` on an action for a follow-up screenshot at the same
+scale, or use `wait_for_stable` and `wait_for_change`. The full profiles
+also include `get_focused`, `doctor`, and recording tools. On physical
+KMS, pass `text` for gesture modifiers such as `shift`. Check the daemon's
+`pen_device` in `cua status` and deploy matching `cua` and `cuad` builds.
+An empty device name means tablet input is unavailable. No gesture falls
+back to a mouse drag.
 
 ### Autonomous Live Runner (`cua live`)
 
@@ -335,9 +382,8 @@ docs/            architecture, prior art, vendor tool shapes, and field notes
 
 ### Roadmap & License
 
-See [TODO.md](TODO.md). The Codex accessibility-tree MCP profile is specified
-in [docs/vendor-tool-shapes.md](docs/vendor-tool-shapes.md) and intentionally
-deferred until models trained on Linux AT-SPI trees exist.
+See [TODO.md](TODO.md). The [vendor interface notes](docs/vendor-tool-shapes.md)
+cover additional accessibility-tree actions beyond the current screenshot tools.
 
 MIT License. `third_party/libdrmtap` is MIT (Mariano Abad, see
 `LICENSE.libdrmtap`); `worker/` incorporates Apache-2.0 planner components from

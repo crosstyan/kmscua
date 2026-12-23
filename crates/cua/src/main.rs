@@ -148,14 +148,12 @@ enum Cmd {
     Record(RecordCmd),
     /// Run the MCP server on stdio.
     Mcp {
-        /// Longest side of screenshots sent to the model (default 1920; Claude
-        /// accepts up to 2576, 1080p is the documented cost/accuracy balance).
+        /// Longest side of screenshots sent to the model (default 2576, the
+        /// Claude-family image limit).
         #[arg(long)]
         max_side: Option<u32>,
-        /// `all` (default) or `core`: only the vendor-shaped tools the model
-        /// was trained on, no wait_for_*, record_* or get_focused. Use `core`
-        /// in a harness that loads every tool schema into the context.
-        #[arg(long, default_value = "all")]
+        /// Sky-style actions (default), legacy `all`, or the smaller legacy `core` set.
+        #[arg(long, default_value = "sky", value_parser = ["sky", "all", "core"])]
         tools: String,
     },
 }
@@ -604,11 +602,6 @@ fn main() -> Result<()> {
             record_cmd(&client(&args), rc)
         }
         Cmd::Mcp { max_side, tools } => {
-            let core = match tools.as_str() {
-                "all" => false,
-                "core" => true,
-                other => bail!("--tools must be all or core, not {other}"),
-            };
             let backend = open_backend(&args)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
@@ -632,7 +625,8 @@ fn main() -> Result<()> {
                     backend,
                     ServeOptions {
                         max_side: *max_side,
-                        core_only: core,
+                        core_only: tools == "core",
+                        sky: tools == "sky",
                         ..Default::default()
                     },
                 )

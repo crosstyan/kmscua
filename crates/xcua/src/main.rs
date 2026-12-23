@@ -626,6 +626,7 @@ fn mcp(state: &State, display: Option<&str>, size: (u32, u32), shm: bool, max_si
         let opts = ServeOptions {
             max_side,
             core_only,
+            sky: false,
             name: Some("xcua".into()),
             instructions: Some(instructions(&d, state)),
             descriptions: DESCRIPTIONS.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect(),
