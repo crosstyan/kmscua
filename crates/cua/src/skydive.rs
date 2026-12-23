@@ -139,14 +139,18 @@ impl CaptureClock {
 }
 
 #[cfg(feature = "live-stream")]
+struct Feed {
+    clock: CaptureClock,
+    stream: kmscua_stream::Stream,
+    discard_pending: bool,
+}
+
+#[cfg(feature = "live-stream")]
 struct Display {
     session: String,
     revision: u64,
     region: kmscua_proto::Rect,
-    stream: Option<(CaptureClock, kmscua_stream::Stream)>,
-    // next_frame returns credit before it returns to us. The daemon may
-    // already have queued the next frame when a gesture is submitted.
-    discard_pending: bool,
+    feed: Option<Feed>,
 }
 
 #[cfg(feature = "live-stream")]
@@ -156,23 +160,19 @@ impl Display {
             seat::active()? == self.session,
             "active session changed"
         );
-        if self.stream.is_none() {
-            self.stream = Some((
-                CaptureClock {
-                    opened: Instant::now(),
-                    first_us: None,
-                },
-                kmscua_stream::Stream::open(client.socket_path(), fps)?,
-            ));
-            self.discard_pending = false;
+        let feed = match &mut self.feed {
+            Some(feed) => feed,
+            None => self.feed.insert(Feed {
+                clock: CaptureClock { opened: Instant::now(), first_us: None },
+                stream: kmscua_stream::Stream::open(client.socket_path(), fps)?,
+                discard_pending: false,
+            }),
+        };
+        if std::mem::take(&mut feed.discard_pending) {
+            feed.stream.next_frame()?;
         }
-        let (clock, stream) = self.stream.as_mut().unwrap();
-        if std::mem::take(&mut self.discard_pending) {
-            // Only one frame can be outstanding before a click or correction.
-            stream.next_frame()?;
-        }
-        let (header, rgba) = stream.next_frame()?;
-        let earliest = clock.captured(header.captured_us)?;
+        let (header, rgba) = feed.stream.next_frame()?;
+        let earliest = feed.clock.captured(header.captured_us)?;
         ensure!(
             header.layout_rev == self.revision
                 && header.region == self.region
@@ -205,6 +205,12 @@ fn video_size(w: u32, h: u32) -> Result<(u32, u32)> {
         }
         side -= 2;
     }
+}
+
+enum InputPermit {
+    Disarmed,
+    AwaitingFrame,
+    Fresh(Instant),
 }
 
 enum Source {
@@ -252,9 +258,10 @@ impl Source {
             Self::Private(d) => d.clear(),
             #[cfg(feature = "live-stream")]
             Self::Physical(d) => {
-                d.discard_pending = true;
                 if _paused {
-                    d.stream = None;
+                    d.feed = None;
+                } else if let Some(feed) = &mut d.feed {
+                    feed.discard_pending = true;
                 }
             }
             Self::Synthetic(_) => {}
@@ -366,8 +373,7 @@ pub(super) fn run_session(
             session,
             revision,
             region,
-            stream: None,
-            discard_pending: false,
+            feed: None,
         };
         serve(
             client,
@@ -496,19 +502,17 @@ fn serve(
         let mut remaining = cfg.max_actions;
         let has_budget = |rem: Option<u16>| rem.is_none_or(|n| n > 0);
         let mut generation = 0;
-        let mut instructed = false;
-        let mut frame: Option<Instant> = None;
+        let mut permit = InputPermit::Disarmed;
         let mut last_text = None;
         while output.read(&mut credit)? != 0 {
             let (epoch, paused) = ctl.snapshot();
             if generation != epoch {
                 generation = epoch;
                 last_text = None;
-                instructed = epoch == 1;
-                frame = None;
+                permit = if epoch == 1 { InputPermit::AwaitingFrame } else { InputPermit::Disarmed };
                 source.clear(&mut executor, paused);
                 if let Some(ui) = &mut overlay {
-                    ui.status(paused, cfg.execute && instructed && has_budget(remaining))?;
+                    ui.status(paused, cfg.execute && !matches!(permit, InputPermit::Disarmed) && has_budget(remaining))?;
                 }
             }
             match credit[0] {
@@ -535,7 +539,7 @@ fn serve(
                         continue;
                     };
                     if text.is_some() {
-                        instructed = true;
+                        permit = InputPermit::AwaitingFrame;
                         if let Some(ui) = &mut overlay {
                             ui.status(false, cfg.execute && has_budget(remaining))?;
                         }
@@ -551,7 +555,9 @@ fn serve(
                         input.write_all(text.as_bytes())?;
                     }
                     input.write_all(image.as_raw())?;
-                    frame = Some(captured);
+                    if !matches!(permit, InputPermit::Disarmed) {
+                        permit = InputPermit::Fresh(captured);
+                    }
                 }
                 b'A' | b'D' => {
                     let mut serial = [0; 8];
@@ -571,11 +577,12 @@ fn serve(
                             &mut last_text,
                             &mut std::io::stderr(),
                         )?
-                    } else if cfg.execute && instructed && has_budget(remaining) {
+                    } else if cfg.execute && !matches!(permit, InputPermit::Disarmed) && has_budget(remaining) {
                         let gesture = Gesture::parse(&value, size, region);
-                        let fresh = match (frame.take(), &mut source, &gesture) {
-                            (Some(t), _, _) => t.elapsed() < Duration::from_secs(1),
-                            (None, Source::Private(d), Ok(g)) => d.refresh_click(g, size)?,
+                        let token = std::mem::replace(&mut permit, InputPermit::AwaitingFrame);
+                        let fresh = match (token, &mut source, &gesture) {
+                            (InputPermit::Fresh(t), _, _) => t.elapsed() < Duration::from_secs(1),
+                            (InputPermit::AwaitingFrame, Source::Private(d), Ok(g)) => d.refresh_click(g, size)?,
                             _ => false,
                         };
                         if !fresh {
@@ -603,7 +610,9 @@ fn serve(
                         });
                         #[cfg(feature = "live-stream")]
                         if let Source::Physical(d) = &mut source {
-                            d.discard_pending = true;
+                            if let Some(feed) = &mut d.feed {
+                                feed.discard_pending = true;
+                            }
                         }
                         if result.is_err() {
                             source.clear(&mut executor, paused);

@@ -5,11 +5,18 @@ use opendyv_protocol::{ClientEvent, ServerEvent};
 use std::io::{Read, Write};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[derive(Default, PartialEq, Debug)]
+enum Permission {
+    #[default]
+    Disarmed,
+    Awaiting(String),
+    Armed,
+}
+
 #[derive(Default)]
 pub struct Controller {
     generation: u64,
-    awaiting: Option<String>,
-    armed: bool,
+    permission: Permission,
 }
 
 pub enum Tick {
@@ -23,8 +30,7 @@ impl Controller {
     }
 
     pub fn disarm(&mut self) {
-        self.armed = false;
-        self.awaiting = None;
+        self.permission = Permission::Disarmed;
     }
 
     pub async fn tick(&mut self, input: &mut (impl AsyncRead + Unpin)) -> Result<Tick> {
@@ -57,8 +63,7 @@ impl Controller {
 
     pub fn submitting(&mut self, prompt: &ClientEvent) {
         if let ClientEvent::InputTextAppend { event_id, .. } = prompt {
-            self.armed = false;
-            self.awaiting = Some(event_id.clone());
+            self.permission = Permission::Awaiting(event_id.clone());
         }
     }
 
@@ -67,9 +72,8 @@ impl Controller {
             client_event_id, ..
         } = event
         {
-            if self.awaiting.is_some() && self.awaiting == *client_event_id {
-                self.awaiting = None;
-                self.armed = true;
+            if matches!(&self.permission, Permission::Awaiting(id) if client_event_id.as_ref() == Some(id)) {
+                self.permission = Permission::Armed;
                 eprintln!("Skydive accepted the prompt");
             }
             return true;
@@ -79,7 +83,7 @@ impl Controller {
 
     pub fn dispatch(&self, kind: &str, value: serde_json::Value) -> Result<bool> {
         let tag = match kind {
-            "gesture" if self.armed => b'A',
+            "gesture" if self.permission == Permission::Armed => b'A',
             "draw" => b'D',
             _ => return Ok(false),
         };
@@ -118,12 +122,12 @@ mod tests {
         };
         c.submitting(&prompt);
         c.accepted(&accept(&ClientEvent::text_prompt("old task")));
-        assert!(!c.armed);
+        assert!(matches!(c.permission, Permission::Awaiting(_)));
         c.accepted(&accept(&prompt));
-        assert!(c.armed);
+        assert_eq!(c.permission, Permission::Armed);
         c.tick(&mut &b"P"[..]).await?;
         c.accepted(&accept(&prompt));
-        assert!(!c.armed);
+        assert_eq!(c.permission, Permission::Disarmed);
         let mut next = b"T\x02\0\0\0\0\0\0\0\x02\0\0\0go".as_slice();
         assert!(matches!(c.tick(&mut next).await?, Tick::Frame(Some(s)) if s=="go"));
         assert!(c.tick(&mut &b"V\x01\0\0\0\0\0\0\0"[..]).await.is_err());

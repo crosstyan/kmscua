@@ -9,27 +9,28 @@ use std::{
     time::Duration,
 };
 
+enum Phase {
+    Running { watch: Option<UnixStream>, correction: Option<String> },
+    Paused,
+    Stopped,
+}
+
 struct State {
     generation: u64,
-    paused: bool,
-    stopped: bool,
-    correction: Option<String>,
-    watch: Option<UnixStream>,
+    phase: Phase,
 }
 
 impl State {
-    fn pause(&mut self) {
+    fn enter(&mut self, phase: Phase) {
         self.generation += 1;
-        self.paused = true;
-        self.watch = None;
-        self.correction = None;
+        self.phase = phase;
     }
 
     fn poll(&mut self) {
-        if let Some(watch) = &mut self.watch {
+        if let Phase::Running { watch: Some(watch), .. } = &mut self.phase {
             // The daemon closes the pipe on device loss or monitor failure.
             if !matches!(watch.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
-                self.pause();
+                self.enter(Phase::Paused);
                 eprintln!(
                     "Paused on seat activity or monitor loss. Resume locally with a new instruction."
                 );
@@ -67,18 +68,14 @@ impl Control {
             physical,
             inner: Arc::new(Mutex::new(State {
                 generation: 1,
-                paused: false,
-                stopped: false,
-                correction: None,
-                watch,
+                phase: Phase::Running { watch, correction: None },
             })),
         })
     }
 
     pub(crate) fn stop(&self) {
         let mut s = self.inner.lock().unwrap();
-        s.pause();
-        s.stopped = true;
+        s.enter(Phase::Stopped);
         drop(s);
         if let Some(t) = self.transport.upgrade() {
             let _ = t.lock().unwrap().kill();
@@ -86,7 +83,7 @@ impl Control {
     }
 
     pub(crate) fn stopped(&self) -> bool {
-        self.inner.lock().unwrap().stopped
+        matches!(self.inner.lock().unwrap().phase, Phase::Stopped)
     }
 
     pub(crate) fn command(&self, line: &str) -> Result<()> {
@@ -97,15 +94,15 @@ impl Control {
             return Ok(());
         }
         let mut s = self.inner.lock().unwrap();
-        if s.stopped || line.is_empty() {
+        if matches!(s.phase, Phase::Stopped) || line.is_empty() {
             return Ok(());
         }
         s.poll();
         if line == ":pause" {
-            s.pause();
+            s.enter(Phase::Paused);
             eprintln!("Paused. Frames and actions suspended.");
         } else if line == ":resume" || line.starts_with(":resume ") {
-            ensure!(s.paused, "session already running");
+            ensure!(matches!(s.phase, Phase::Paused), "session already running");
             let generation = s.generation;
             drop(s);
             // Let the human's initiating click/Enter key release first.
@@ -115,18 +112,17 @@ impl Control {
             let monitor = self.physical.as_ref().map(watch).transpose()?;
             s = self.inner.lock().unwrap();
             ensure!(
-                s.generation == generation && !s.stopped,
+                s.generation == generation && matches!(s.phase, Phase::Paused),
                 "resume superseded"
             );
-            s.watch = monitor;
-            s.generation += 1;
-            s.paused = false;
-            s.correction = line
+            let correction = line
                 .strip_prefix(":resume ")
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned);
-            if self.execute && s.correction.is_none() {
+            let disarmed = self.execute && correction.is_none();
+            s.enter(Phase::Running { watch: monitor, correction });
+            if disarmed {
                 eprintln!(
                     "Session resumed. Input stays disarmed until a fresh instruction is accepted."
                 );
@@ -135,12 +131,11 @@ impl Control {
             }
         } else {
             ensure!(!line.starts_with(':'), "unknown control");
-            ensure!(
-                !s.paused,
-                "paused, use :resume followed by the new instruction"
-            );
+            let Phase::Running { correction, .. } = &mut s.phase else {
+                anyhow::bail!("paused, use :resume followed by the new instruction");
+            };
+            *correction = Some(line.to_owned());
             s.generation += 1;
-            s.correction = Some(line.to_owned());
         }
         Ok(())
     }
@@ -175,7 +170,7 @@ impl Control {
     pub(crate) fn snapshot(&self) -> (u64, bool) {
         let mut s = self.inner.lock().unwrap();
         s.poll();
-        (s.generation, s.paused)
+        (s.generation, !matches!(s.phase, Phase::Running { .. }))
     }
 
     pub(crate) fn cancelled(&self, generation: u64) -> bool {
@@ -185,10 +180,12 @@ impl Control {
     pub(crate) fn take_prompt(&self, generation: u64) -> Option<Option<String>> {
         let mut s = self.inner.lock().unwrap();
         s.poll();
-        if s.generation != generation || s.paused {
-            None
-        } else {
-            Some(s.correction.take())
+        if s.generation != generation {
+            return None;
+        }
+        match &mut s.phase {
+            Phase::Running { correction, .. } => Some(correction.take()),
+            _ => None,
         }
     }
 }
@@ -203,7 +200,7 @@ mod tests {
         let c = Control::new(Weak::new(), None, true)?;
         let (mut human, listener) = UnixStream::pair()?;
         listener.set_nonblocking(true)?;
-        c.inner.lock().unwrap().watch = Some(listener);
+        c.inner.lock().unwrap().phase = Phase::Running { watch: Some(listener), correction: None };
         assert!(!c.cancelled(1));
         human.write_all(&[1])?;
         assert!(c.cancelled(1));

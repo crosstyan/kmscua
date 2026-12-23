@@ -247,7 +247,7 @@ async fn stream(
         let _ = closed.wait_for(|v| *v).await;
     };
     tokio::pin!(disconnected);
-    while !state.finished {
+    while !state.finished() {
         tokio::select! {
             biased;
             _ = &mut deadline => {
@@ -276,9 +276,8 @@ async fn stream(
                     }
                 })?;
                 if let Some(error) = failure { return Err(error); }
-                if state.task_finished {
+                if state.take_task_end() {
                     controller.disarm();
-                    state.task_finished = false;
                     eprintln!("Task ended. Send a new instruction to continue.");
                 }
                 if let Some(reply) = reply { peer.send_event(&reply).await?; }

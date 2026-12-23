@@ -243,14 +243,28 @@ fn bind_listener(socket_path: &Path) -> Result<(UnixListener, SocketGuard)> {
     Ok((listener, SocketGuard(socket_path.to_path_buf())))
 }
 
+enum SessionPhase {
+    Starting,
+    Connected(Control),
+    Stopping,
+}
+
+impl SessionPhase {
+    fn control(&self) -> Option<Control> {
+        match self {
+            Self::Connected(ctl) => Some(ctl.clone()),
+            _ => None,
+        }
+    }
+}
+
 struct ActiveSession {
     id: u64,
-    ctl: Option<Control>,
+    phase: SessionPhase,
     started_at: Instant,
     last_activity: Instant,
     prompt: String,
     handle: Option<JoinHandle<()>>,
-    stopping: bool,
 }
 
 struct DaemonState {
@@ -279,10 +293,15 @@ impl SessionObserver for DaemonObserver {
     fn on_control(&self, ctl: Control) {
         {
             let mut st = self.state.lock().unwrap();
-            if let Some(act) = st.active.as_mut().filter(|a| a.id == self.session_id) {
-                act.ctl = Some(ctl);
-                act.last_activity = Instant::now();
-            }
+            let Some(act) = st.active.as_mut().filter(|a| {
+                a.id == self.session_id && matches!(a.phase, SessionPhase::Starting)
+            }) else {
+                drop(st);
+                ctl.stop();
+                return;
+            };
+            act.phase = SessionPhase::Connected(ctl);
+            act.last_activity = Instant::now();
         }
         self.signal_ready(Ok(()));
     }
@@ -324,12 +343,13 @@ fn status_snapshot(
     let (state_str, prompt, session_secs, idle_secs) = match &st.active {
         None => ("standby".to_owned(), None, 0, 0),
         Some(act) => {
-            let s = match &act.ctl {
-                Some(ctl) => {
+            let s = match &act.phase {
+                SessionPhase::Connected(ctl) => {
                     let (_, paused) = ctl.snapshot();
                     if paused { "paused" } else { "running" }
                 }
-                None => "running",
+                SessionPhase::Starting => "starting",
+                SessionPhase::Stopping => "stopping",
             };
             (
                 s.to_owned(),
@@ -360,8 +380,8 @@ fn stop_active_session(state: &Arc<Mutex<DaemonState>>) {
         let Some(act) = st.active.as_mut() else {
             return;
         };
-        act.stopping = true;
-        (act.id, act.ctl.clone(), act.handle.take())
+        let phase = std::mem::replace(&mut act.phase, SessionPhase::Stopping);
+        (act.id, phase.control(), act.handle.take())
     };
     if let Some(ctl) = ctl {
         ctl.stop();
@@ -388,21 +408,13 @@ fn handle_send(
     );
     let prompt = trimmed.to_owned();
 
-    // Fast path: inject into an already-warm session.
     let existing = {
-        let mut st = state.lock().unwrap();
-        if let Some(act) = st.active.as_mut() {
-            if let Some(ctl) = act.ctl.clone() {
-                if !ctl.stopped() {
-                    Some((ctl, st.sessions_started))
-                } else {
-                    None
-                }
-            } else {
-                bail!("session is still starting; retry shortly");
-            }
-        } else {
-            None
+        let st = state.lock().unwrap();
+        match st.active.as_ref().map(|s| &s.phase) {
+            Some(SessionPhase::Connected(ctl)) if !ctl.stopped() => Some((ctl.clone(), st.sessions_started)),
+            Some(SessionPhase::Starting) => bail!("session is still starting"),
+            Some(SessionPhase::Stopping) => bail!("session is stopping"),
+            _ => None,
         }
     };
 
@@ -439,12 +451,11 @@ fn handle_send(
         st.last_error = None;
         st.active = Some(ActiveSession {
             id,
-            ctl: None,
+            phase: SessionPhase::Starting,
             started_at: now,
             last_activity: now,
             prompt: prompt.clone(),
             handle: None,
-            stopping: false,
         });
         id
     };
@@ -475,7 +486,7 @@ fn handle_send(
                     let was_stopping = st
                         .active
                         .as_ref()
-                        .is_some_and(|a| a.id == session_id && a.stopping);
+                        .is_some_and(|a| a.id == session_id && matches!(a.phase, SessionPhase::Stopping));
                     if !was_stopping {
                         eprintln!("Skydive session error: {msg}");
                         st.last_error = Some(msg);
@@ -486,7 +497,7 @@ fn handle_send(
             if st.active.as_ref().is_some_and(|a| a.id == session_id) {
                 st.active = None;
             }
-        })?;
+        }).inspect_err(|_| state.lock().unwrap().active = None)?;
 
     {
         let mut st = state.lock().unwrap();
@@ -527,7 +538,7 @@ fn handle_request(
                 let st = state.lock().unwrap();
                 st.active
                     .as_ref()
-                    .and_then(|a| a.ctl.clone())
+                    .and_then(|a| a.phase.control())
                     .context("no active session to pause")?
             };
             ctl.command(":pause")?;
@@ -542,7 +553,7 @@ fn handle_request(
                 let st = state.lock().unwrap();
                 st.active
                     .as_ref()
-                    .and_then(|a| a.ctl.clone())
+                    .and_then(|a| a.phase.control())
                     .context("no active session to resume")?
             };
             let clean = prompt
@@ -671,7 +682,7 @@ fn serve_daemon(client: &Client, private_dir: Option<&Path>, args: &ServeArgs) -
                     let st = state.lock().unwrap();
                     st.active
                         .as_ref()
-                        .is_some_and(|a| !a.stopping && a.last_activity.elapsed() >= ttl)
+                        .is_some_and(|a| !matches!(a.phase, SessionPhase::Stopping) && a.last_activity.elapsed() >= ttl)
                 };
                 if expired {
                     eprintln!(

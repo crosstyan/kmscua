@@ -11,18 +11,37 @@ use opendyv_protocol::{
 };
 use serde_json::Value;
 
+#[derive(Default, PartialEq, Debug)]
+enum Progress {
+    #[default]
+    Active,
+    TaskEnded,
+    Closed,
+}
+
 #[derive(Default)]
 pub struct Preview {
     closed_ids: HashSet<String>,
     pending_checks: HashSet<Option<String>>,
     pub label: Option<String>,
-    pub finished: bool,
-    pub task_finished: bool,
+    progress: Progress,
     interactive: bool,
     pub ready: usize,
 }
 
 impl Preview {
+    pub fn finished(&self) -> bool {
+        self.progress == Progress::Closed
+    }
+
+    pub fn take_task_end(&mut self) -> bool {
+        if self.progress != Progress::TaskEnded {
+            return false;
+        }
+        self.progress = Progress::Active;
+        true
+    }
+
     pub fn new(interactive: bool) -> Self {
         Self {
             interactive,
@@ -51,9 +70,9 @@ impl Preview {
         event: ServerEvent,
         mut dispatch: impl FnMut(&str, Value) -> bool,
     ) -> Result<Option<ClientEvent>> {
-        ensure!(!self.finished, "Skydive session already ended");
+        ensure!(!self.finished(), "Skydive session already ended");
         let result = self.process(event, &mut dispatch);
-        self.finished |= result.is_err();
+        if result.is_err() { self.progress = Progress::Closed; }
         result
     }
 
@@ -82,7 +101,7 @@ impl Preview {
                     bail!("Skydive ended the session ({reason:?})")
                 }
                 eprintln!("Skydive closed the session  {reason:?}");
-                self.finished = true;
+                self.progress = Progress::Closed;
             }
             ServerEvent::ComputerSafetyStarted { check_id } => {
                 ensure!(
@@ -167,7 +186,7 @@ impl Preview {
         let mut failed = false;
         for (result, cmd) in results.iter_mut().zip(commands) {
             self.ready += 1;
-            if self.finished || self.task_finished {
+            if self.progress != Progress::Active {
                 continue;
             }
             let error = self.command(&cmd, failed, dispatch)?;
@@ -191,12 +210,12 @@ impl Preview {
     ) -> Result<Option<&'static str>> {
         use CommandKind::*;
         if self.interactive && matches!(cmd.kind, TaskFinish) {
-            self.task_finished = true;
+            self.progress = Progress::TaskEnded;
         } else if matches!(cmd.kind, Stop | Hangup | TaskFinish) {
-            self.finished = true;
+            self.progress = Progress::Closed;
         }
         if matches!(cmd.kind, Confirm | CancelConfirmation) {
-            self.finished = true;
+            self.progress = Progress::Closed;
             return Ok(Some("confirmation_denied"));
         }
         if let Other(kind) = &cmd.kind
@@ -205,7 +224,7 @@ impl Preview {
                 "pause" | "computer.pause" | "error" | "computer.error"
             )
         {
-            self.finished = true;
+            self.progress = Progress::Closed;
             return Ok(Some("session_paused"));
         }
         if !self.pending_checks.is_empty() {
@@ -258,7 +277,7 @@ mod tests {
         p.handle_with(event("computer.label", "stale", "Suppressed"), |_, _| false)?;
         p.handle(event("computer.stop", "last", ""))?;
         assert_eq!(p.label.as_deref(), Some("A blue square"));
-        assert!(p.finished);
+        assert!(p.finished());
         Ok(())
     }
 
@@ -312,7 +331,8 @@ mod tests {
                 true
             })?
             .unwrap();
-        assert!(state.task_finished && !state.finished);
+        assert!(state.take_task_end());
+        assert!(!state.take_task_end() && !state.finished());
         assert_eq!(
             serde_json::to_value(reply)?["results"][1]["status"],
             "failed"
@@ -397,7 +417,7 @@ mod tests {
                 json!({"type":"label","text":"Done"}),
             ]
         );
-        assert!(p.finished);
+        assert!(p.finished());
         assert_eq!(p.label.as_deref(), Some("Done"));
         let wire = serde_json::to_value(reply)?;
         assert_eq!(wire["results"][6]["status"], "succeeded");
@@ -534,7 +554,7 @@ mod tests {
             assert_eq!(results["results"][0]["status"], "failed");
             assert_eq!(results["results"][1]["status"], "failed");
             if matches!(kind, "computer.confirm" | "computer.pause") {
-                assert!(p.finished);
+                assert!(p.finished());
             }
         }
         let mut p = Preview::default();

@@ -12,17 +12,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Pointer {
-    window: u64,
-    position: (i32, i32),
-    moved_at: Option<Instant>,
+#[derive(Default)]
+enum Focus {
+    #[default]
+    Empty,
+    Ready { window: u64, position: Option<(i32, i32)> },
+    Consumed { window: u64, position: (i32, i32), moved_at: Option<Instant> },
 }
 
 pub(super) struct Desktop {
     inner: PrivateDesktop,
     pub region: Rect,
-    focus: Option<u64>,
-    pointer: Option<Pointer>,
+    focus: Focus,
 }
 
 impl Desktop {
@@ -32,24 +33,22 @@ impl Desktop {
         Ok(Self {
             inner,
             region,
-            focus: None,
-            pointer: None,
+            focus: Focus::Empty,
         })
     }
 
     pub fn clear(&mut self) {
-        self.focus = None;
-        self.pointer = None;
+        self.focus = Focus::Empty;
     }
 
     fn captured(&mut self, focus: Option<u64>) {
-        self.focus = focus;
-        // An ordinary video tick can also land between a move and a click.
-        // Never carry implicit coordinates into a different window.
-        self.pointer = self.pointer.take().filter(|p| Some(p.window) == focus);
-        if let Some(pointer) = &mut self.pointer {
-            pointer.moved_at = None;
-        }
+        let Some(window) = focus else { return self.clear() };
+        let position = match self.focus {
+            Focus::Ready { window: w, position } if w == window => position,
+            Focus::Consumed { window: w, position, .. } if w == window => Some(position),
+            _ => None,
+        };
+        self.focus = Focus::Ready { window, position };
     }
 
     pub fn next(&mut self, size: (u32, u32), execute: bool) -> Result<RgbaImage> {
@@ -84,7 +83,8 @@ impl Desktop {
     /// next video tick. Take an extra local frame and require the same
     /// focused Sway window across the pair. Never reuse a consumed frame.
     pub fn refresh_click(&mut self, gesture: &Gesture, size: (u32, u32)) -> Result<bool> {
-        let Some(moved_at) = self.pointer.as_mut().and_then(|p| p.moved_at.take()) else {
+        let Focus::Consumed { moved_at, .. } = &mut self.focus else { return Ok(false) };
+        let Some(moved_at) = moved_at.take() else {
             return Ok(false);
         };
         if !matches!(gesture, Gesture::Click { at: None, .. })
@@ -93,7 +93,7 @@ impl Desktop {
             return Ok(false);
         }
         self.next(size, true)?;
-        if self.pointer.is_none() || moved_at.elapsed() >= Duration::from_secs(1) {
+        if !matches!(self.focus, Focus::Ready { position: Some(_), .. }) || moved_at.elapsed() >= Duration::from_secs(1) {
             self.clear();
             return Ok(false);
         }
@@ -101,16 +101,14 @@ impl Desktop {
     }
 
     pub fn execute(&mut self, gesture: &Gesture) -> Result<()> {
-        let target = self
-            .focus
-            .take()
-            .context("no stable focused private window")?;
+        let Focus::Ready { window: target, position: current } = std::mem::take(&mut self.focus) else {
+            anyhow::bail!("no stable focused private window");
+        };
         let button = |b: &Button| match b {
             Button::Left => "left",
             Button::Right => "right",
             Button::Middle => "middle",
         };
-        let current = self.pointer.as_ref().map(|p| p.position);
         let pos = |at: Option<(i32, i32)>| at.or(current).context("no private pointer position");
         let send = |args: &[&str]| self.inner.guarded_request(target, args);
         let position = match gesture {
@@ -169,7 +167,7 @@ impl Desktop {
                 current
             }
         };
-        self.pointer = position.map(|position| Pointer {
+        self.focus = position.map_or(Focus::Empty, |position| Focus::Consumed {
             window: target,
             position,
             moved_at: matches!(gesture, Gesture::Move { .. }).then(Instant::now),
@@ -195,11 +193,11 @@ mod tests {
         for changed_focus in [true, false] {
             d.next(size, true)?;
             d.execute(&Gesture::Move { x: 40, y: 40 })?;
-            let pointer = d.pointer.as_mut().unwrap();
+            let Focus::Consumed { window, moved_at, .. } = &mut d.focus else { panic!() };
             if changed_focus {
-                pointer.window += 1;
+                *window += 1;
             } else {
-                *pointer.moved_at.as_mut().unwrap() -= Duration::from_secs(2);
+                *moved_at.as_mut().unwrap() -= Duration::from_secs(2);
             }
             assert!(!d.refresh_click(&click, size)?);
             assert!(d.execute(&click).is_err());
@@ -209,12 +207,11 @@ mod tests {
         d.next(size, true)?;
         d.execute(&Gesture::Move { x: 40, y: 40 })?;
         d.next(size, true)?;
-        let pointer = d.pointer.as_mut().unwrap();
-        assert_eq!(pointer.position, (40, 40));
-        assert!(pointer.moved_at.is_none());
-        pointer.window += 1;
+        let Focus::Ready { window, position } = &mut d.focus else { panic!() };
+        assert_eq!(*position, Some((40, 40)));
+        *window += 1;
         d.next(size, true)?;
-        assert!(d.focus.is_some() && d.pointer.is_none());
+        assert!(matches!(d.focus, Focus::Ready { position: None, .. }));
         assert!(d.execute(&click).is_err());
         Ok(())
     }
