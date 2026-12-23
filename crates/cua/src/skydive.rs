@@ -1,13 +1,16 @@
 //! The helper gets downscaled video. Only this controller can authorize input.
-pub(crate) mod daemon;
+mod control;
+mod daemon;
+mod libexec;
+mod overlay;
+mod seat;
 mod gesture;
 mod private;
-use super::control::Control;
-use super::overlay::{self, Overlay, OverlayMode};
+use control::Control;
+use overlay::{Overlay, OverlayMode};
 use anyhow::{ensure, Context, Result};
 use gesture::{Executor, Gesture};
 use image::{Rgba, RgbaImage};
-use kmscua_mcp::libexec;
 use kmscua_proto::{Client, Rect};
 use std::{
     io::{Read, Write},
@@ -150,7 +153,7 @@ struct Display {
 impl Display {
     fn next(&mut self, client: &Client, fps: u8, size: (u32, u32)) -> Result<(RgbaImage, Instant)> {
         ensure!(
-            super::seat::active()? == self.session,
+            seat::active()? == self.session,
             "active session changed"
         );
         if self.stream.is_none() {
@@ -179,7 +182,7 @@ impl Display {
         let scaled =
             image::imageops::resize(&rgba, size.0, size.1, image::imageops::FilterType::Nearest);
         ensure!(
-            super::seat::active()? == self.session,
+            seat::active()? == self.session,
             "active session changed"
         );
         Ok((scaled, earliest))
@@ -354,7 +357,7 @@ pub(super) fn run_session(
     #[cfg(feature = "live-stream")]
     {
         let name = cfg.display.as_deref().context("select a display")?;
-        let (session, revision, region) = super::frame::select_display(client, name, cfg.execute)?;
+        let (session, revision, region) = seat::select_display(client, name, cfg.execute)?;
         let executor = cfg
             .execute
             .then(|| Executor::new(client, &session, revision, cfg.gnome, region))
@@ -565,7 +568,6 @@ fn serve(
                         overlay::present(
                             overlay.as_mut(),
                             value,
-                            "Skydive",
                             &mut last_text,
                             &mut std::io::stderr(),
                         )?

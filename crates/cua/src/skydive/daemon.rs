@@ -22,8 +22,8 @@ use kmscua_proto::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::super::control::Control;
-use super::super::overlay::OverlayMode;
+use super::control::Control;
+use super::overlay::OverlayMode;
 use super::{run_session, SessionConfig, SessionObserver};
 
 const MAX_UDS_LINE: u64 = 32 * 1024;

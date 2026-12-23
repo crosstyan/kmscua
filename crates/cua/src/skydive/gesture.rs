@@ -1,7 +1,7 @@
 //! Convert a Skydive command to one complete gesture. Coordinates are bound to
 //! the selected scanout. The transport cannot send arbitrary cuad requests.
 
-use super::super::{focus, seat};
+use super::seat;
 use anyhow::{bail, ensure, Context, Result};
 use kmscua_mcp::{handedness, type_text_direct};
 use kmscua_proto::{read_json_frame, write_frame, Button, Client, Header, Rect, Reply, Request};
@@ -13,6 +13,27 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
+
+type Focus = Option<(String, String, String)>;
+
+#[cfg(feature = "atspi")]
+fn focus(rt: &Runtime) -> Result<Focus> {
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let Ok(ui) = kmscua_mcp::atspi::Ui::connect().await else {
+                return Ok(None);
+            };
+            ui.focus_token().await
+        })
+        .await
+        .context("focus check timed out")?
+    })
+}
+
+#[cfg(not(feature = "atspi"))]
+fn focus(_: &Runtime) -> Result<Focus> {
+    Ok(None)
+}
 
 type Point = (i32, i32);
 

@@ -419,7 +419,7 @@ mod tests {
         drop(tx);
         assert_eq!(
             rejection(&mut rx).await.unwrap().to_string(),
-            "Skydive rejected the requested platform. Use cua live for API inference."
+            "Skydive rejected the requested platform."
         );
     }
 

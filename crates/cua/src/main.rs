@@ -6,7 +6,8 @@
 //! (keyboard layout, clipboard paste, AT-SPI) finds the session environment
 //! itself, so it also works from an SSH shell.
 
-mod live;
+#[cfg(feature = "skydive")]
+mod skydive;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,14 +43,8 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Ask a vision planner about one monitor, private desktop, or image. Guide only unless --execute.
-    Live(live::Options),
-    /// Run L1 structured predicate/choice decisions over text or a screenshot.
-    Decide(live::decide::Options),
-    /// Inspect configured providers, roles, endpoints, and API key status.
-    Providers(live::config::ProvidersOptions),
-    /// Start a Skydive WebRTC session. Loopback unless --connect.
-    Skydive(live::skydive::Options),
+    #[cfg(feature = "skydive")]
+    Skydive(skydive::Options),
     /// Check the daemon (or private desktop), the session, and helper tools.
     Doctor,
     /// Daemon or private desktop status JSON.
@@ -407,19 +402,8 @@ fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     match &args.cmd {
-        Cmd::Live(options) => live::run(&client(&args), args.private.as_deref(), options),
-        Cmd::Skydive(options) => {
-            live::skydive::run(&client(&args), args.private.as_deref(), options)
-        }
-        Cmd::Decide(options) => {
-            let backend = if options.needs_backend() {
-                Some(open_backend(&args)?)
-            } else {
-                None
-            };
-            live::decide::run(backend.as_deref(), options)
-        }
-        Cmd::Providers(options) => live::config::run_providers(options),
+        #[cfg(feature = "skydive")]
+        Cmd::Skydive(options) => skydive::run(&client(&args), args.private.as_deref(), options),
         Cmd::Doctor => {
             let backend = open_backend(&args)?;
             let hand = match backend.handedness() {
@@ -606,6 +590,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 if args.private.is_none() {
+                    #[cfg(feature = "dbus")]
                     let c = client(&args);
                     // The daemon cannot see how the monitors are arranged; tell it
                     // before the model's first screenshot. Best effort: with one

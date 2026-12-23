@@ -11,7 +11,6 @@ pub mod backend;
 pub mod handedness;
 #[cfg(feature = "dbus")]
 pub mod layout;
-pub mod libexec;
 pub mod mcp;
 pub mod private_desktop;
 pub mod session;

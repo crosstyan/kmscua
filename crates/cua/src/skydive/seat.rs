@@ -47,7 +47,7 @@ fn loginctl(args: &[&str]) -> Result<String> {
         .arg("--no-pager")
         .args(args)
         .output()
-        .context("cua live needs loginctl to check seat0")?;
+        .context("cua skydive needs loginctl to check seat0")?;
     ensure!(out.status.success(), "cannot establish seat0 session state");
     String::from_utf8(out.stdout).context("invalid loginctl output")
 }
@@ -84,6 +84,63 @@ fn verify(session: &str, id: &str, uid: u32) -> Result<()> {
         "seat0 is locked or its lock state is unknown"
     );
     Ok(())
+}
+
+#[cfg(feature = "live-stream")]
+use kmscua_proto::{Client, Rect, Request, Status};
+
+#[cfg(feature = "live-stream")]
+pub(super) fn select_display(
+    client: &Client,
+    name: &str,
+    execute: bool,
+) -> Result<(String, u64, Rect)> {
+    let session = active()?;
+    let status: Status = client.call(&Request::Status)?.data()?;
+    ensure!(
+        status.layout_rev != 0,
+        "cannot verify layout, update cuad"
+    );
+    ensure!(
+        status.pointer_device == "kmscua absolute pointer",
+        "Skydive supports seat0 only"
+    );
+    if execute {
+        ensure!(
+            status
+                .displays
+                .iter()
+                .filter(|d| d.active)
+                .all(|d| d.desktop.is_some()),
+            "unplaced active display, run cua layout before using --execute"
+        );
+    }
+    let full = status
+        .displays
+        .iter()
+        .find(|d| d.active && d.name == name)
+        .and_then(|d| d.desktop)
+        .context("display is inactive or unplaced, check cua displays and cua layout")?;
+    // Screenshot composites every head intersecting the request. Do not
+    // share a mirrored or overlapping output under another connector's name.
+    let intersects = |other: Rect| {
+        let crosses = |a: i32, n: u32, b: i32, m: u32| {
+            i64::from(a) < i64::from(b) + i64::from(m) && i64::from(b) < i64::from(a) + i64::from(n)
+        };
+        crosses(full.x, full.width, other.x, other.width)
+            && crosses(full.y, full.height, other.y, other.height)
+    };
+    ensure!(
+        status
+            .displays
+            .iter()
+            .filter_map(|d| d.desktop)
+            .filter(|r| intersects(*r))
+            .count()
+            == 1,
+        "cannot isolate an overlapping display"
+    );
+    Ok((session, status.layout_rev, full))
 }
 
 #[cfg(test)]

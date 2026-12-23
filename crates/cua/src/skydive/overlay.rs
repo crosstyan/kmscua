@@ -1,8 +1,6 @@
-//! Shared GNOME Shell overlay bridge for `cua live` and `cua skydive`.
-
 use super::control::Control;
 use anyhow::{ensure, Context, Result};
-use kmscua_mcp::libexec;
+use super::libexec;
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -35,7 +33,6 @@ pub(crate) struct Overlay {
 pub(crate) fn present(
     ui: Option<&mut Overlay>,
     data: Value,
-    speaker: &str,
     last_text: &mut Option<String>,
     terminal: &mut impl Write,
 ) -> Result<bool> {
@@ -58,7 +55,7 @@ pub(crate) fn present(
         // Repeated labels can have different positions or IDs. Still
         // deliver those to Shell, but print the escaped text only once.
         if last_text.as_ref() != Some(&text) {
-            writeln!(terminal, "{speaker}  {text:?}")?;
+            writeln!(terminal, "Skydive  {text:?}")?;
             *last_text = Some(text);
         }
         return Ok(true);
@@ -197,23 +194,16 @@ mod tests {
         let mut out = vec![];
         let mut last = None;
         let label = json!({"type":"label","x":0,"y":10,"text":"Result\n\u{1b}[31m"});
-        assert!(present(None, label.clone(), "Skydive", &mut last, &mut out)?);
-        assert!(present(None, label.clone(), "Skydive", &mut last, &mut out)?);
+        assert!(present(None, label.clone(), &mut last, &mut out)?);
+        assert!(present(None, label.clone(), &mut last, &mut out)?);
         assert_eq!(
             String::from_utf8(out.clone())?,
             "Skydive  \"Result\\n\\u{1b}[31m\"\n"
         );
-        assert!(!present(None, json!({"type":"rect"}), "Skydive", &mut last, &mut out)?);
-        assert!(present(None, json!({"type":"clear"}), "Skydive", &mut last, &mut out)?);
+        assert!(!present(None, json!({"type":"rect"}), &mut last, &mut out)?);
+        assert!(present(None, json!({"type":"clear"}), &mut last, &mut out)?);
         assert!(last.is_none());
-        let mut live_out = vec![];
-        assert!(present(None, label.clone(), "Live", &mut last, &mut live_out)?);
-        assert_eq!(
-            String::from_utf8(live_out)?,
-            "Live  \"Result\\n\\u{1b}[31m\"\n"
-        );
-        last = None;
-        assert!(present(None, label, "Skydive", &mut last, &mut [0; 1].as_mut_slice()).is_err());
+        assert!(present(None, label, &mut last, &mut [0; 1].as_mut_slice()).is_err());
         assert!(last.is_none());
         Ok(())
     }

@@ -16,8 +16,13 @@ path = "src/lib.rs"
 name = "cua"
 path = "src/main.rs"
 
+[[test]]
+name = "skydive_daemon"
+required-features = ["skydive"]
+
 [features]
-live-stream = ["dep:kmscua-stream"]
+skydive = []
+live-stream = ["skydive", "dep:kmscua-stream"]
 default = ["atspi", "wayland-keymap"]
 # Query the session keymap for uinput typing. xcua has its own X11 keymap.
 wayland-keymap = ["dep:wayland-client", "dep:rustix", "dep:xkbcommon-dl"]
@@ -36,7 +41,6 @@ kmscua-proto = { path = "../proto" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml = "0.9"
 clap.workspace = true
 log.workspace = true
 env_logger.workspace = true

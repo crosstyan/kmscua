@@ -1,6 +1,3 @@
-//! Locate internal kmscua helper executables (`cua-planner`, `cua-skydive`,
-//! `kmscua-overlay`, etc.) across development builds and system installs.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Result};
@@ -83,36 +80,36 @@ mod tests {
 
         // 5. Fallback to sibling when nothing exists.
         assert_eq!(
-            resolve_with("cua-planner", Some(&env_dir), &exe, &sys).unwrap(),
-            bin_dir.join("cua-planner")
+            resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
+            bin_dir.join("cua-skydive")
         );
 
         // 4. Second system dir.
-        fs::write(sys2.join("cua-planner"), b"").unwrap();
+        fs::write(sys2.join("cua-skydive"), b"").unwrap();
         assert_eq!(
-            resolve_with("cua-planner", Some(&env_dir), &exe, &sys).unwrap(),
-            sys2.join("cua-planner")
+            resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
+            sys2.join("cua-skydive")
         );
 
         // 3. First system dir overrides second.
-        fs::write(sys1.join("cua-planner"), b"").unwrap();
+        fs::write(sys1.join("cua-skydive"), b"").unwrap();
         assert_eq!(
-            resolve_with("cua-planner", Some(&env_dir), &exe, &sys).unwrap(),
-            sys1.join("cua-planner")
+            resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
+            sys1.join("cua-skydive")
         );
 
         // 2. Sibling overrides system dirs.
-        fs::write(bin_dir.join("cua-planner"), b"").unwrap();
+        fs::write(bin_dir.join("cua-skydive"), b"").unwrap();
         assert_eq!(
-            resolve_with("cua-planner", Some(&env_dir), &exe, &sys).unwrap(),
-            bin_dir.join("cua-planner")
+            resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
+            bin_dir.join("cua-skydive")
         );
 
         // 1. KMSCUA_LIBEXEC_DIR overrides sibling.
-        fs::write(env_dir.join("cua-planner"), b"").unwrap();
+        fs::write(env_dir.join("cua-skydive"), b"").unwrap();
         assert_eq!(
-            resolve_with("cua-planner", Some(&env_dir), &exe, &sys).unwrap(),
-            env_dir.join("cua-planner")
+            resolve_with("cua-skydive", Some(&env_dir), &exe, &sys).unwrap(),
+            env_dir.join("cua-skydive")
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -121,7 +118,7 @@ mod tests {
     #[test]
     fn rejects_invalid_helper_names() {
         let exe = Path::new("/usr/local/bin/cua");
-        for bad in ["", "../cua-planner", "a/b", ".."] {
+        for bad in ["", "../cua-skydive", "a/b", ".."] {
             assert!(resolve_with(bad, None, exe, &[]).is_err(), "{bad:?}");
         }
     }

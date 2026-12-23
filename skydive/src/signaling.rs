@@ -81,7 +81,7 @@ pub fn service_error(code: Option<String>, message: Option<String>) -> anyhow::E
     let category = diagnostic(text.as_bytes());
     if category == "platform rejected" {
         return anyhow::anyhow!(
-            "Skydive rejected the requested platform. Use cua live for API inference."
+            "Skydive rejected the requested platform."
         );
     }
     anyhow::anyhow!("Skydive service error ({category})")

@@ -1,7 +1,3 @@
-//! Local-only controls shared by `cua live` and `cua skydive`.
-//! Changes invalidate pending input immediately, even while waiting on model inference
-//! or remote transport messages.
-
 use anyhow::{ensure, Context, Result};
 use kmscua_proto::Client;
 use std::{
