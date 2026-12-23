@@ -26,6 +26,7 @@ dbus = ["dep:zbus", "dep:futures-util"]
 atspi = ["dbus", "dep:atspi"]
 
 [dependencies]
+kmscua-pixels = { path = "../pixels" }
 kmscua-stream = { path = "../stream", optional = true }
 kmscua-proto = { path = "../proto" }
 anyhow.workspace = true

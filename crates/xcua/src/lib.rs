@@ -1,7 +1,7 @@
 pub mod backend;
 pub mod input;
 pub mod keysym;
-pub mod pixels;
+pub use kmscua_pixels as pixels;
 pub mod x11;
 pub mod xvfb;
 

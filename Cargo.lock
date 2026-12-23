@@ -606,6 +606,7 @@ dependencies = [
  "futures-util",
  "image",
  "kmscua-buildinfo",
+ "kmscua-pixels",
  "kmscua-proto",
  "kmscua-stream",
  "log",
@@ -628,9 +629,9 @@ dependencies = [
  "clap",
  "env_logger",
  "evdev",
- "fast_image_resize",
  "image",
  "kmscua-buildinfo",
+ "kmscua-pixels",
  "kmscua-proto",
  "kmscua-stream",
  "libc",
@@ -1256,6 +1257,16 @@ dependencies = [
 [[package]]
 name = "kmscua-buildinfo"
 version = "0.1.0"
+
+[[package]]
+name = "kmscua-pixels"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fast_image_resize",
+ "image",
+ "kmscua-proto",
+]
 
 [[package]]
 name = "kmscua-proto"
@@ -2581,9 +2592,9 @@ dependencies = [
  "clap",
  "cua",
  "env_logger",
- "fast_image_resize",
  "image",
  "kmscua-buildinfo",
+ "kmscua-pixels",
  "kmscua-proto",
  "libc",
  "log",

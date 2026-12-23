@@ -13,9 +13,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
-use image::{DynamicImage, ImageEncoder, ImageFormat as ImgFmt, ImageReader, RgbaImage};
+#[cfg(test)]
+use image::{codecs::png::PngEncoder, ImageEncoder};
+use kmscua_pixels::{finish, Shot};
+use image::{DynamicImage, ImageFormat as ImgFmt, ImageReader, RgbaImage};
 use kmscua_proto::{
     sample_stroke, Button, CursorInfo, DisplayInfo, Header, ImageFormat, PenPoint, Rect, Reply,
     Request, ScreenshotInfo, Status,
@@ -147,18 +148,23 @@ impl PrivateDesktop {
 
     /// Capture a frame and decode it as RGBA8 with strict dimension limits.
     pub fn decode_frame_rgba(&self) -> Result<RgbaImage> {
+        Ok(self.frame()?.1.into_rgba8())
+    }
+
+    fn frame(&self) -> Result<(Vec<u8>, DynamicImage)> {
+        let expected = (self.region.width, self.region.height);
         let png = self.request(&["frame"], MAX_FRAME_BYTES)?;
-        let mut reader = ImageReader::with_format(Cursor::new(png), ImgFmt::Png);
+        let mut reader = ImageReader::with_format(Cursor::new(&png), ImgFmt::Png);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(self.region.width);
-        limits.max_image_height = Some(self.region.height);
+        limits.max_image_width = Some(expected.0);
+        limits.max_image_height = Some(expected.1);
         reader.limits(limits);
-        let frame = reader.decode()?.into_rgba8();
+        let frame = reader.decode()?;
         ensure!(
-            frame.dimensions() == (self.region.width, self.region.height),
+            (frame.width(), frame.height()) == expected,
             "private desktop changed size"
         );
-        Ok(frame)
+        Ok((png, frame))
     }
 
     /// Query the raw JSON from `["focus"]`.
@@ -289,73 +295,34 @@ impl PrivateDesktop {
         quality: Option<u8>,
         region: Option<Rect>,
     ) -> Result<Reply> {
-        let t0 = Instant::now();
-        let rgba = self.decode_frame_rgba()?;
-        let grab_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-        let t1 = Instant::now();
-        let (origin_x, origin_y, src_w, src_h, mut img) = if let Some(r) = region {
-            ensure!(
-                r.x >= 0
-                    && r.y >= 0
-                    && r.width > 0
-                    && r.height > 0
-                    && (r.x as u32).checked_add(r.width).is_some_and(|e| e <= self.region.width)
-                    && (r.y as u32).checked_add(r.height).is_some_and(|e| e <= self.region.height),
-                "screenshot region outside private desktop ({}x{})",
-                self.region.width,
-                self.region.height
-            );
-            let cropped = image::imageops::crop_imm(&rgba, r.x as u32, r.y as u32, r.width, r.height).to_image();
-            (r.x, r.y, r.width, r.height, DynamicImage::ImageRgba8(cropped))
+        let r = region.unwrap_or(self.region);
+        let limit = max_side.unwrap_or(u32::MAX);
+        ensure!(limit > 0, "max_side must be > 0");
+        ensure!(
+            r.width > 0 && r.height > 0
+                && r.x >= 0 && r.y >= 0
+                && (r.x as u32).checked_add(r.width).is_some_and(|x| x <= self.region.width)
+                && (r.y as u32).checked_add(r.height).is_some_and(|y| y <= self.region.height),
+            "screenshot region outside private desktop ({}x{})",
+            self.region.width, self.region.height
+        );
+        let start = Instant::now();
+        let longest = r.width.max(r.height);
+        let (png, mut img) = self.frame()?;
+        if r != self.region {
+            img = img.crop_imm(r.x as u32, r.y as u32, r.width, r.height);
+        }
+        let grab_ms = start.elapsed().as_secs_f32() * 1000.0;
+        let (info, payload) = if format == ImageFormat::Png && r == self.region && longest <= limit {
+            let info = ScreenshotInfo {
+                width: r.width, height: r.height, source_width: r.width, source_height: r.height,
+                origin_x: r.x, origin_y: r.y, scale: 1.0, mime: format.mime().into(), cursor: None,
+                grab_ms, encode_ms: 0.0,
+            };
+            (info, png)
         } else {
-            (
-                0,
-                0,
-                self.region.width,
-                self.region.height,
-                DynamicImage::ImageRgba8(rgba),
-            )
-        };
-
-        if let Some(limit) = max_side {
-            ensure!(limit > 0, "max_side must be > 0");
-            if src_w.max(src_h) > limit {
-                img = img.thumbnail(limit, limit);
-            }
-        }
-        let (width, height) = (img.width(), img.height());
-
-        let mut payload = Vec::new();
-        match format {
-            ImageFormat::Png => {
-                let rgb = img.to_rgb8();
-                PngEncoder::new(&mut payload).write_image(
-                    rgb.as_raw(),
-                    width,
-                    height,
-                    image::ExtendedColorType::Rgb8,
-                )?;
-            }
-            ImageFormat::Jpeg => {
-                let q = quality.unwrap_or(85).clamp(1, 100);
-                let rgb = img.to_rgb8();
-                JpegEncoder::new_with_quality(&mut payload, q).encode_image(&rgb)?;
-            }
-        }
-        let encode_ms = t1.elapsed().as_secs_f32() * 1000.0;
-        let info = ScreenshotInfo {
-            width,
-            height,
-            source_width: src_w,
-            source_height: src_h,
-            scale: src_w.max(src_h) as f32 / width.max(height).max(1) as f32,
-            origin_x,
-            origin_y,
-            mime: format.mime().into(),
-            cursor: None,
-            grab_ms,
-            encode_ms,
+            let shot = Shot { rgba: img.into_rgba8(), origin: (r.x, r.y), cursor: None, grab_ms };
+            finish(shot, max_side, format, quality)?
         };
         let mut data = serde_json::to_value(info)?;
         data["layout_rev"] = json!(1u64);
@@ -777,7 +744,15 @@ mod tests {
         assert_eq!(decoded.dimensions(), (40, 40));
         assert!(decoded.get_pixel(20, 20)[0] > 200);
 
-        // Downscaled full-screen PNG.
+        let direct = desk.screenshot(Some(320), ImageFormat::Png, None, None)?;
+        assert_eq!(direct.payload, desk.request(&["frame"], MAX_FRAME_BYTES)?);
+        let count = mock.commands.lock().unwrap().len();
+        assert!(desk.screenshot(Some(0), ImageFormat::Png, None, None).is_err());
+        assert!(desk.screenshot(None, ImageFormat::Png, None, Some(Rect {
+            x: 1, y: 0, width: u32::MAX, height: 1
+        })).is_err());
+        assert_eq!(mock.commands.lock().unwrap().len(), count);
+
         let full = desk.call(&Request::Screenshot {
             max_side: Some(160),
             format: ImageFormat::Png,
