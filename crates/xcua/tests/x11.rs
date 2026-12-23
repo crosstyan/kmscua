@@ -390,6 +390,7 @@ impl Mcp {
         while Instant::now() < end {
             if let Some(st) = self.child.try_wait().unwrap() {
                 assert!(st.success(), "xcua mcp exited with {st}");
+                assert!(std::io::BufRead::fill_buf(&mut self.stdout).unwrap().is_empty(), "unexpected data after MCP shutdown");
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -460,7 +461,7 @@ fn mcp_with_display_set_starts_its_own() {
     assert!(wait_until(Duration::from_secs(15), || !alive(pid)), "mcp's Xvfb outlived it");
     assert!(cli.env_display().is_none());
 
-    let mut m = cli.mcp(&["--display", &decoy.display]);
+    let mut m = cli.mcp(&["--json", "--display", &decoy.display]);
     let doctor = m.tool("doctor", serde_json::json!({}));
     assert!(doctor.contains("640x480"), "{doctor}");
     assert!(cli.env_display().is_none(), "mcp --display wrote the state dir");

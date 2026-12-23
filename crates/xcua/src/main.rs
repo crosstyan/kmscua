@@ -34,7 +34,7 @@ struct Cli {
     display: Option<String>,
     #[arg(long, global = true, help = "Screen size WxH if an Xvfb has to be started [default: 1920x1080]. `up` refuses when xcua's display already runs at another size")]
     size: Option<String>,
-    #[arg(long, global = true, help = "Print the result as JSON (errors too, as {\"ok\": false, \"error\": …})")]
+    #[arg(long, global = true, help = "Print CLI results as JSON outside MCP (errors too, as {\"ok\": false, \"error\": …})")]
     json: bool,
     #[command(subcommand)]
     cmd: Cmd,
@@ -93,7 +93,7 @@ fn main() {
             e.exit();
         }
     };
-    let json = cli.json;
+    let json = cli.json && !matches!(cli.cmd, Cmd::Mcp { .. });
     let code = match run(cli) {
         Ok(out) => {
             if json {
