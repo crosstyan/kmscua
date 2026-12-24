@@ -5,10 +5,8 @@
 | [MCP](../crates/cua/src/mcp.rs) | Connect, select display, refresh | Awaiting frame → ready only after valid capture. Failure leaves coordinates unavailable |
 | [MCP](../crates/cua/src/mcp.rs) | Zoom or wait region | Read current view. Zoom preserves it. A full result replaces it |
 | [Batch](../crates/cua/src/mcp/sky.rs) | Next action | Run in order under one tool dispatch lock. First error ends batch |
-| [Xvfb](../crates/xcua/src/xvfb.rs) | Probe | Gone, live or silent. Verify nonce or process identity before signalling |
-| [Xvfb](../crates/xcua/src/xvfb.rs) | Start or adopt | Explicit attachment, persistent owner or MCP owner with registered users |
-| [Xvfb](../crates/xcua/src/xvfb.rs) | Client exits | Drop registration. Last client releases MCP-owned Xvfb. Persistent and external displays survive |
-| [X11](../crates/xcua/src/backend.rs) | Server replacement | Read retries once → reject next input → ready. Failed input reports restart immediately, never replayed |
+| [X11](../crates/cua/src/x11.rs) | Attach | One explicit server and fixed MIT-SHM mapping per session. Connection loss is terminal |
+| [XTEST](../crates/cua/src/x11/input.rs) | Hold or disconnect | Record this client's presses. Failed actions unwind to their entry depth. Exit releases the remaining controls |
 | [Private Sway](../private-desktop/start) | Launch | Bind private sockets → wait for bus and compositor → launch app → serve → reap groups and remove runtime |
 | [Tablet](../private-desktop/tablet.c) | In, down, up, out | Outside → hover → contact → hover → outside. Cancel or disconnect releases contact and exits proximity |
 | [Physical pen](../crates/cuad/src/input/pen.rs) | Stroke | Validate → approach → tip down → samples → release, including error cleanup |

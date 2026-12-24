@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 #[cfg(feature = "dbus")]
 use kmscua_mcp::layout;
 use kmscua_mcp::{
-    handedness, private_desktop::PrivateDesktop, type_text, Backend, ServeOptions,
+    handedness, private_desktop::PrivateDesktop, type_text, Backend,
 };
 use kmscua_proto::{
     validate_stroke, Button, Client, ImageFormat, PenPoint, Rect, Request, ScreenshotInfo,
@@ -20,6 +20,9 @@ use kmscua_proto::{
 struct Args {
     #[arg(long, conflicts_with = "private", help = "cuad socket (or KMSCUA_SOCKET)")]
     socket: Option<PathBuf>,
+    #[cfg(feature = "x11")]
+    #[arg(long, conflicts_with_all = ["socket", "private"], value_name = "DISPLAY", help = "Attach to a single X screen by :N, or env for $DISPLAY")]
+    x11: Option<String>,
     #[arg(help = "Use a private-desktop/start session directory (or KMSCUA_PRIVATE)")]
     #[arg(
         long,
@@ -256,7 +259,19 @@ fn client(args: &Args) -> Client {
     }
 }
 
+impl Args {
+    fn is_cuad(&self) -> bool {
+        #[cfg(feature = "x11")]
+        if self.x11.is_some() { return false; }
+        self.private.is_none()
+    }
+}
+
 fn open_backend(args: &Args) -> Result<Arc<dyn Backend>> {
+    #[cfg(feature = "x11")]
+    if let Some(name) = &args.x11 {
+        return Ok(Arc::new(kmscua_mcp::x11::X11::open(name)?));
+    }
     if let Some(dir) = &args.private {
         return Ok(Arc::new(PrivateDesktop::open(dir)?));
     }
@@ -270,7 +285,11 @@ fn main() -> Result<()> {
     let args = Args::parse();
     match &args.cmd {
         #[cfg(feature = "skydive")]
-        Cmd::Skydive(options) => skydive::run(&client(&args), args.private.as_deref(), options),
+        Cmd::Skydive(options) => {
+            #[cfg(feature = "x11")]
+            if args.x11.is_some() { bail!("Skydive has no X11 source"); }
+            skydive::run(&client(&args), args.private.as_deref(), options)
+        }
         Cmd::Doctor => {
             let backend = open_backend(&args)?;
             let hand = match backend.handedness() {
@@ -288,7 +307,7 @@ fn main() -> Result<()> {
             let backend = open_backend(&args)?;
             print_json(&backend.call(&Request::Displays)?.header.data)
         }
-        Cmd::Layout { .. } if args.private.is_some() => {
+        Cmd::Layout { .. } if !args.is_cuad() => {
             bail!("`cua layout` is only supported with the physical cuad daemon, not --private")
         }
         #[cfg(not(feature = "dbus"))]
@@ -424,7 +443,7 @@ fn main() -> Result<()> {
             type_text(backend.as_ref(), text)
         }
         Cmd::Wake => {
-            if args.private.is_some() {
+            if !args.is_cuad() {
                 bail!("`cua wake` is only supported with the physical cuad daemon, not --private");
             }
             client(&args).call(&Request::Wake).map(|_| ())
@@ -449,8 +468,8 @@ fn main() -> Result<()> {
         Cmd::Mcp { max_side } => {
             let backend = open_backend(&args)?;
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(async {
-                if args.private.is_none() {
+            let result = rt.block_on(async {
+                if args.is_cuad() {
                     #[cfg(feature = "dbus")]
                     let c = client(&args);
                     #[cfg(feature = "dbus")]
@@ -463,15 +482,10 @@ fn main() -> Result<()> {
                     #[cfg(not(feature = "dbus"))]
                     log::warn!("layout not pushed (built without the dbus feature); capturing the first display only");
                 }
-                kmscua_mcp::serve_stdio(
-                    backend,
-                    ServeOptions {
-                        max_side: *max_side,
-                        ..Default::default()
-                    },
-                )
-                .await
-            })
+                kmscua_mcp::serve_stdio(backend, *max_side).await
+            });
+            rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            result
         }
     }
 }

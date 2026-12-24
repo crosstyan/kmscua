@@ -86,8 +86,6 @@ pub struct CuaServer {
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
     hand: Arc<tokio::sync::Mutex<Option<(Instant, Handedness)>>>,
     max_side: u32,
-    identity: Arc<(String, String)>,
-    version: Option<Arc<str>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -476,29 +474,8 @@ impl CuaServer {
             ui: Arc::new(tokio::sync::Mutex::new(None)),
             hand: Arc::new(tokio::sync::Mutex::new(None)),
             max_side,
-            identity: Arc::new((DEFAULT_NAME.to_string(), DEFAULT_INSTRUCTIONS.to_string())),
-            version: None,
             tool_router,
         }
-    }
-
-    pub fn with_descriptions<'a>(mut self, descriptions: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        for (name, text) in descriptions {
-            if let Some(route) = self.tool_router.map.get_mut(name) {
-                route.attr.description = Some(text.to_string().into());
-            }
-        }
-        self
-    }
-
-    pub fn with_identity(mut self, name: impl Into<String>, instructions: impl Into<String>) -> Self {
-        self.identity = Arc::new((name.into(), instructions.into()));
-        self
-    }
-
-    pub fn with_version(mut self, version: impl Into<String>) -> Self {
-        self.version = Some(Arc::from(version.into()));
-        self
     }
 
     #[tool(
@@ -678,34 +655,28 @@ impl ServerHandler for CuaServer {
 
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                self.identity.0.clone(),
-                self.version.as_deref().unwrap_or(env!("KMSCUA_BUILD")).to_string(),
-            ))
-            .with_instructions(self.identity.1.clone())
+            .with_server_info(Implementation::new(DEFAULT_NAME, env!("KMSCUA_BUILD")))
+            .with_instructions(DEFAULT_INSTRUCTIONS)
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ServeOptions {
-    pub max_side: Option<u32>,
-    pub name: Option<String>,
-    pub instructions: Option<String>,
-    pub descriptions: Vec<(String, String)>,
-    pub version: Option<String>,
+pub async fn serve_stdio(backend: Arc<dyn Backend>, max_side: Option<u32>) -> anyhow::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let server = CuaServer::new(backend.clone(), max_side.unwrap_or(MAX_IMAGE_SIDE));
+    let result = tokio::select! {
+        r = serve(server) => r,
+        _ = term.recv() => Ok(()),
+        _ = hup.recv() => Ok(()),
+        _ = int.recv() => Ok(()),
+    };
+    backend.shutdown();
+    result
 }
 
-pub async fn serve_stdio(backend: Arc<dyn Backend>, opts: ServeOptions) -> anyhow::Result<()> {
-    let mut server = CuaServer::new(backend, opts.max_side.unwrap_or(MAX_IMAGE_SIDE));
-    if opts.name.is_some() || opts.instructions.is_some() {
-        let name = opts.name.unwrap_or_else(|| DEFAULT_NAME.to_string());
-        let instructions = opts.instructions.unwrap_or_else(|| DEFAULT_INSTRUCTIONS.to_string());
-        server = server.with_identity(name, instructions);
-    }
-    server = server.with_descriptions(opts.descriptions.iter().map(|(n, d)| (n.as_str(), d.as_str())));
-    if let Some(v) = opts.version {
-        server = server.with_version(v);
-    }
+async fn serve(server: CuaServer) -> anyhow::Result<()> {
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {

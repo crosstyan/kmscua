@@ -13,7 +13,7 @@ use image::{codecs::png::PngEncoder, ImageEncoder};
 use kmscua_pixels::{finish, Shot};
 use image::{DynamicImage, ImageFormat as ImgFmt, ImageReader, RgbaImage};
 use kmscua_proto::{
-    sample_stroke, Button, CursorInfo, DisplayInfo, Header, ImageFormat, PenPoint, Rect, Reply,
+    sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply,
     Request, ScreenshotInfo, Status,
 };
 use serde_json::json;
@@ -212,7 +212,7 @@ impl PrivateDesktop {
         ensure!(reply == b"OK\n", "unexpected private tablet acknowledgement");
         let last = points.last().unwrap();
         *self.pointer.lock().unwrap() = (last.x, last.y);
-        Ok(Self::ok_reply(json!({}), Vec::new()))
+        Ok(Reply::ok(json!({}), Vec::new()))
     }
 
     fn display_info(&self) -> DisplayInfo {
@@ -247,18 +247,6 @@ impl PrivateDesktop {
             pen_device: if self.tablet { "private-sway-tablet".into() } else { String::new() },
             cursor_supported: false,
             requests_served: self.requests_served.load(Ordering::Relaxed),
-        }
-    }
-
-    fn ok_reply(data: serde_json::Value, payload: Vec<u8>) -> Reply {
-        Reply {
-            header: Header {
-                ok: true,
-                error: None,
-                data,
-                bytes: payload.len() as u64,
-            },
-            payload,
         }
     }
 
@@ -308,7 +296,7 @@ impl PrivateDesktop {
         };
         let mut data = serde_json::to_value(info)?;
         data["layout_rev"] = json!(1u64);
-        Ok(Self::ok_reply(data, payload))
+        Ok(Reply::ok(data, payload))
     }
 
     fn format_focus(info: &serde_json::Value) -> String {
@@ -344,9 +332,9 @@ impl Backend for PrivateDesktop {
     fn call(&self, req: &Request) -> Result<Reply> {
         self.requests_served.fetch_add(1, Ordering::Relaxed);
         match req {
-            Request::Ping => Ok(Self::ok_reply(json!({}), Vec::new())),
-            Request::Status => Ok(Self::ok_reply(serde_json::to_value(self.status())?, Vec::new())),
-            Request::Displays => Ok(Self::ok_reply(
+            Request::Ping => Ok(Reply::ok(json!({}), Vec::new())),
+            Request::Status => Ok(Reply::ok(serde_json::to_value(self.status())?, Vec::new())),
+            Request::Displays => Ok(Reply::ok(
                 serde_json::to_value(vec![self.display_info()])?,
                 Vec::new(),
             )),
@@ -361,7 +349,7 @@ impl Backend for PrivateDesktop {
                     width: 0,
                     height: 0,
                 };
-                Ok(Self::ok_reply(serde_json::to_value(info)?, Vec::new()))
+                Ok(Reply::ok(serde_json::to_value(info)?, Vec::new()))
             }
             Request::Screenshot {
                 max_side,
@@ -373,7 +361,7 @@ impl Backend for PrivateDesktop {
             Request::PointerMove { x, y } => {
                 self.send_ok(&["move", &x.to_string(), &y.to_string()])?;
                 *self.pointer.lock().unwrap() = (*x, *y);
-                Ok(Self::ok_reply(json!({}), Vec::new()))
+                Ok(Reply::ok(json!({}), Vec::new()))
             }
             Request::Click {
                 x,
@@ -394,7 +382,7 @@ impl Backend for PrivateDesktop {
                     &count.to_string(),
                 ])?;
                 *self.pointer.lock().unwrap() = (*x, *y);
-                Ok(Self::ok_reply(json!({}), Vec::new()))
+                Ok(Reply::ok(json!({}), Vec::new()))
             }
             Request::PenClick { x, y, pressure, tilt_x, tilt_y, eraser, modifiers } => {
                 let point = PenPoint { x: *x, y: *y, pressure: *pressure, tilt_x: *tilt_x, tilt_y: *tilt_y };
@@ -425,7 +413,7 @@ impl Backend for PrivateDesktop {
                     Self::button_name(*button),
                 ])?;
                 *self.pointer.lock().unwrap() = (*to_x, *to_y);
-                Ok(Self::ok_reply(json!({}), Vec::new()))
+                Ok(Reply::ok(json!({}), Vec::new()))
             }
             Request::Scroll {
                 x,
@@ -446,16 +434,16 @@ impl Backend for PrivateDesktop {
                     &dy.to_string(),
                 ])?;
                 *self.pointer.lock().unwrap() = (*x, *y);
-                Ok(Self::ok_reply(json!({}), Vec::new()))
+                Ok(Reply::ok(json!({}), Vec::new()))
             }
             Request::KeyCombo { keys } => {
                 ensure!(!keys.is_empty(), "key combo cannot be empty");
                 self.send_ok(&["key", &keys.join("+")])?;
-                Ok(Self::ok_reply(json!({}), Vec::new()))
+                Ok(Reply::ok(json!({}), Vec::new()))
             }
             Request::Type { text, .. } => {
                 self.send_ok(&["type", text])?;
-                Ok(Self::ok_reply(json!({}), Vec::new()))
+                Ok(Reply::ok(json!({}), Vec::new()))
             }
             Request::Guarded { action, .. } => self.call(action),
             Request::Wake => bail!("wake is not supported on a private desktop"),

@@ -329,6 +329,13 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub fn ok(data: serde_json::Value, payload: Vec<u8>) -> Self {
+        Self {
+            header: Header { ok: true, error: None, data, bytes: payload.len() as u64 },
+            payload,
+        }
+    }
+
     pub fn into_result(self) -> Result<Reply> {
         if self.header.ok {
             Ok(self)

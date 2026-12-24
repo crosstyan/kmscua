@@ -13,6 +13,8 @@ pub trait Backend: Send + Sync {
         self.call(req)
     }
 
+    fn shutdown(&self) {}
+
     fn supports_holds(&self) -> bool { true }
 
     fn supports_pen(&self) -> bool {

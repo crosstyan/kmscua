@@ -7,7 +7,7 @@ Linux computer use over stdio MCP. The host agent supplies the model.
 | Use case | MCP server | Input and focus | Cost and limits |
 |---|---|---|---|
 | Paint while someone uses GNOME | [`cua --private DIR mcp`](docs/private-desktop.md) | Headless Sway, independent pointer, keyboard, tablet, read-only viewer | CPU rendering, temporary home, optional Xwayland |
-| Run an X11 app in CI | `xcua mcp` | Xvfb and XTEST, independent focus | No root, GPU, Wayland or pen. Optional window manager |
+| Run an X11 app in CI | `cua --x11 env mcp` | Xvfb and XTEST, independent focus | No root, GPU, Wayland or pen. Optional window manager |
 | Test the DRM and uinput path off seat0 | [`cuad` on vkms](docs/virtual-desktop.md) | Weston, virtual DRM card, udev seat | Root setup, kernel support, software rendering, host session bus |
 | Operate an existing desktop | `cua mcp` | Physical scanout and the user's seat | Root daemon. Pointer, keyboard and focus shared across monitors |
 | Share Sway windows with separate focus | [Sway seats](docs/multiseat.md) | Human and agent on different logical seats | Shared windows and pixels. Xwayland focus limitations |
@@ -17,7 +17,7 @@ Linux computer use over stdio MCP. The host agent supplies the model.
 ## Build
 
 ```sh
-cargo build --release --locked -p cua -p xcua
+cargo build --release --locked -p cua
 export PATH="$PWD/target/release:$PATH"
 ```
 
@@ -53,27 +53,21 @@ rmdir "$session"
 
 ### Xvfb
 
-Requires Xvfb. Replace `xterm` with the app to run.
+Requires Xvfb with MIT-SHM 1.2 and XTEST, `xvfb-run` and `xauth`. The wrapper owns the server. Replace `xterm` with the app to run. Keep its output off MCP stdout.
 
 ```sh
-export XCUA_STATE_DIR=$(mktemp -d)
-xcua up --size 1280x720
-codex mcp add x11 --env XCUA_STATE_DIR="$XCUA_STATE_DIR" -- "$PWD/target/release/xcua" mcp
-( . "$XCUA_STATE_DIR/env" && unset WAYLAND_DISPLAY && xterm ) &
-xcua doctor
+codex mcp add x11 -- xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
+    sh -c 'unset WAYLAND_DISPLAY; xterm </dev/null >&2 & exec "$1" --x11 env mcp' sh "$PWD/target/release/cua"
 ```
 
-| Command | Lifetime |
+| Target | Lifetime |
 |---|---|
-| `xcua mcp` alone | Auto-start, shared by clients in the same state directory, stop on last clean disconnect |
-| `xcua up` or `xcua up --wm auto` | Persistent until `xcua down` |
-| `xcua --display :N mcp` | Explicit attachment. External server stays running |
-| `xcua down` | Stops owned display and apps on it. For an attachment, forgets the display |
+| `xvfb-run` | One display for the command. Stop the client after saving |
+| `cua --x11 env mcp` | Use `DISPLAY` and `XAUTHORITY` from the launching shell |
+| `cua --x11 :N mcp` | Attach to an existing display. Relaunch after server loss or screen growth |
+| `cua mcp` | Always use `cuad` unless a private directory was selected |
 
-```sh
-codex mcp remove x11
-xcua down
-```
+One little-endian 32-bit BGRX screen. The X server fills shared memory directly. Set up a window manager separately when needed.
 
 ### Physical KMS
 
@@ -123,7 +117,7 @@ codex mcp add kmscua -- /usr/local/bin/cua mcp
 |---|---|
 | `live`, `decide`, `providers`, Go worker | Harness + MCP |
 | `--tools` profiles | One Sky-style schema on both servers |
-| `xcua` input and batch subcommands | `xcua mcp` |
+| `xcua` and built-in Xvfb lifecycle | `cua --x11 env mcp` |
 | Recording, replay, timeline tools, Jetson encoder | Screenshots and private preview only |
 
 ## Verification

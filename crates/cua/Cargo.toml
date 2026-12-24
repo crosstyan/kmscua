@@ -20,12 +20,20 @@ required-features = ["skydive"]
 [features]
 skydive = []
 live-stream = ["skydive", "dep:kmscua-stream"]
-default = ["atspi", "wayland-keymap"]
+default = ["atspi", "wayland-keymap", "x11"]
+x11 = ["dep:x11rb", "dep:memmap2", "dep:xkbcommon-dl", "dep:xkeysym"]
 wayland-keymap = ["dep:wayland-client", "dep:rustix", "dep:xkbcommon-dl"]
 dbus = ["dep:zbus", "dep:futures-util"]
 atspi = ["dbus", "dep:atspi"]
 
+[[test]]
+name = "x11"
+required-features = ["x11"]
+
 [dependencies]
+x11rb = { version = "0.13", features = ["xtest", "xfixes", "shm"], optional = true }
+memmap2 = { version = "0.9", optional = true }
+xkeysym = { version = "0.2", optional = true }
 kmscua-pixels = { path = "../pixels" }
 kmscua-stream = { path = "../stream", optional = true }
 kmscua-proto = { path = "../proto" }
@@ -39,7 +47,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 schemars = "1.0"
 rmcp = { version = "1.5.0", features = ["transport-io"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "signal"] }
 atspi = { version = "0.29", default-features = false, features = ["proxies", "connection", "tokio"], optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }

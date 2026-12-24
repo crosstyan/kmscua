@@ -9,6 +9,8 @@ pub mod private_desktop;
 pub mod session;
 #[cfg(feature = "wayland-keymap")]
 mod wayland_keymap;
+#[cfg(feature = "x11")]
+pub mod x11;
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -18,7 +20,7 @@ use kmscua_proto::{Client, Request, Status};
 
 pub use backend::Backend;
 pub use kmscua_proto as proto;
-pub use mcp::{serve_stdio, CuaServer, ServeOptions};
+pub use mcp::{serve_stdio, CuaServer};
 
 #[derive(Default)]
 struct TypingMap {

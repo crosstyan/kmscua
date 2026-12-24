@@ -1,34 +1,33 @@
+use std::ops::{Deref, DerefMut};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use image::{codecs::jpeg::JpegEncoder, ImageEncoder, RgbaImage};
+use image::{codecs::jpeg::JpegEncoder, ImageBuffer, ImageEncoder, Rgba, RgbaImage};
 use kmscua_proto::{CursorInfo, ImageFormat, Rect, ScreenshotInfo};
 
-pub struct Shot {
-    pub rgba: RgbaImage,
+pub struct Shot<B = Vec<u8>> {
+    pub rgba: ImageBuffer<Rgba<u8>, B>,
     pub origin: (i32, i32),
     pub cursor: Option<CursorInfo>,
     pub grab_ms: f32,
 }
 
-pub fn finish(
-    shot: Shot,
+pub fn finish<B: Deref<Target = [u8]>>(
+    shot: Shot<B>,
     max_side: Option<u32>,
     format: ImageFormat,
     quality: Option<u8>,
 ) -> Result<(ScreenshotInfo, Vec<u8>)> {
     let t0 = Instant::now();
     let (sw, sh) = shot.rgba.dimensions();
-    let (img, scale) = match max_side.filter(|&m| m > 0) {
-        Some(m) if sw > m || sh > m => {
-            let img = downscale_to(&shot.rgba, m);
-            let s = sw.max(sh) as f32 / img.width().max(img.height()) as f32;
-            (img, s)
-        }
-        _ => (shot.rgba, 1.0),
+    let side = sw.max(sh);
+    let scaled = max_side.filter(|&m| m > 0 && m < side).map(|m| downscale_to(&shot.rgba, m));
+    let (w, h, bytes) = match &scaled {
+        Some(image) => (image.width(), image.height(), image.as_ref()),
+        None => (sw, sh, &shot.rgba.as_raw()[..]),
     };
-    let (w, h) = img.dimensions();
-    let buf = encode(img, format, quality)?;
+    let scale = side as f32 / w.max(h) as f32;
+    let buf = encode(bytes, w, h, format, quality)?;
     let info = ScreenshotInfo {
         width: w,
         height: h,
@@ -45,8 +44,7 @@ pub fn finish(
     Ok((info, buf))
 }
 
-fn encode(img: RgbaImage, format: ImageFormat, quality: Option<u8>) -> Result<Vec<u8>> {
-    let (w, h) = img.dimensions();
+fn encode(bytes: &[u8], w: u32, h: u32, format: ImageFormat, quality: Option<u8>) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity((w * h) as usize);
     match format {
         ImageFormat::Png => {
@@ -55,45 +53,32 @@ fn encode(img: RgbaImage, format: ImageFormat, quality: Option<u8>) -> Result<Ve
                 image::codecs::png::CompressionType::Fast,
                 image::codecs::png::FilterType::Sub,
             );
-            enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
-                .context("encode png")?;
+            enc.write_image(bytes, w, h, image::ExtendedColorType::Rgba8).context("encode png")?;
         }
         ImageFormat::Jpeg => {
-            let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
+            let rgb: Vec<_> = bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
             let enc = JpegEncoder::new_with_quality(&mut buf, quality.unwrap_or(85).clamp(1, 100));
-            enc.write_image(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
-                .context("encode jpeg")?;
+            enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).context("encode jpeg")?;
         }
     }
     Ok(buf)
 }
 
-fn downscale_to(src: &RgbaImage, max_side: u32) -> RgbaImage {
+fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_side: u32) -> RgbaImage {
     let (w, h) = src.dimensions();
     let side = w.max(h);
-    let scale = |v| {
-        ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32
-    };
+    let scale = |v| ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32;
     resample(src, scale(w), scale(h))
 }
 
-pub fn resample(src: &RgbaImage, dw: u32, dh: u32) -> RgbaImage {
+pub fn resample<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, dw: u32, dh: u32) -> RgbaImage {
     use fast_image_resize as fr;
     let (sw, sh) = src.dimensions();
-    let input =
-        fr::images::ImageRef::new(sw, sh, src.as_raw(), fr::PixelType::U8x4).expect("image ref");
+    let input = fr::images::ImageRef::new(sw, sh, src.as_raw(), fr::PixelType::U8x4).expect("image ref");
     let mut dst = fr::images::Image::new(dw, dh, fr::PixelType::U8x4);
-    let filter = if sw % dw == 0 && sh % dh == 0 {
-        fr::FilterType::Box
-    } else {
-        fr::FilterType::Bilinear
-    };
-    let opts = fr::ResizeOptions::new()
-        .use_alpha(false)
-        .resize_alg(fr::ResizeAlg::Convolution(filter));
-    fr::Resizer::new()
-        .resize(&input, &mut dst, &opts)
-        .expect("resize");
+    let filter = if sw % dw == 0 && sh % dh == 0 { fr::FilterType::Box } else { fr::FilterType::Bilinear };
+    let opts = fr::ResizeOptions::new().use_alpha(false).resize_alg(fr::ResizeAlg::Convolution(filter));
+    fr::Resizer::new().resize(&input, &mut dst, &opts).expect("resize");
     RgbaImage::from_raw(dw, dh, dst.into_vec()).expect("sized buffer")
 }
 
@@ -105,15 +90,15 @@ pub fn clamp_rect(r: Rect, fw: u32, fh: u32) -> Option<Rect> {
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    Some(Rect {
-        x: x0 as i32,
-        y: y0 as i32,
-        width: x1 - x0,
-        height: y1 - y0,
-    })
+    Some(Rect { x: x0 as i32, y: y0 as i32, width: x1 - x0, height: y1 - y0 })
 }
 
-pub fn composite_cursor(img: &mut RgbaImage, region: &Rect, c: &CursorInfo, px: &[u32]) {
+pub fn composite_cursor<B: DerefMut<Target = [u8]>>(
+    img: &mut ImageBuffer<Rgba<u8>, B>,
+    region: &Rect,
+    c: &CursorInfo,
+    px: &[u32],
+) {
     let (w, h) = img.dimensions();
     for row in 0..c.height {
         let y = c.y + row as i32 - region.y;
@@ -151,12 +136,7 @@ mod tests {
 
     #[test]
     fn finish_reports_scale_like_cuad() {
-        let shot = Shot {
-            rgba: RgbaImage::new(3840, 2160),
-            origin: (0, 0),
-            cursor: None,
-            grab_ms: 0.0,
-        };
+        let shot = Shot { rgba: RgbaImage::new(3840, 2160), origin: (0, 0), cursor: None, grab_ms: 0.0 };
         let (info, png) = finish(shot, Some(1920), ImageFormat::Png, None).unwrap();
         assert_eq!((info.width, info.height), (1920, 1080));
         assert_eq!((info.source_width, info.source_height), (3840, 2160));
@@ -166,29 +146,9 @@ mod tests {
 
     #[test]
     fn clamp_rect_clips() {
-        let r = clamp_rect(
-            Rect {
-                x: -10,
-                y: 5,
-                width: 50,
-                height: 2000,
-            },
-            100,
-            100,
-        )
-        .unwrap();
+        let r = clamp_rect(Rect { x: -10, y: 5, width: 50, height: 2000 }, 100, 100).unwrap();
         assert_eq!((r.x, r.y, r.width, r.height), (0, 5, 40, 95));
-        assert!(clamp_rect(
-            Rect {
-                x: 200,
-                y: 0,
-                width: 5,
-                height: 5
-            },
-            100,
-            100
-        )
-        .is_none());
+        assert!(clamp_rect(Rect { x: 200, y: 0, width: 5, height: 5 }, 100, 100).is_none());
     }
 }
 
