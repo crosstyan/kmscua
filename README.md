@@ -83,7 +83,7 @@ sudo systemctl restart cuad
 codex mcp add kmscua -- /usr/local/bin/cua mcp
 ```
 
-`cua layout` reads Mutter or Sway. MCP tries this on startup. Re-run after rearranging displays. For another harness, use the same executable and arguments after `--`.
+Launch from the target session. Wayland, clipboard and accessibility use the caller’s display and bus variables. `cua layout` reads Mutter or Sway. MCP tries this on startup. Re-run after rearranging displays. For another harness, use the same executable and arguments after `--`.
 
 ## Actions
 

@@ -32,8 +32,6 @@ struct Node {
 
 impl Ui {
     pub async fn connect() -> Result<Self> {
-        let env = crate::session::hydrate();
-        crate::session::apply(&env);
         let a = AccessibilityConnection::new()
             .await
             .context("connect to the AT-SPI bus (is a graphical session running for this user?)")?;

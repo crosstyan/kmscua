@@ -88,8 +88,6 @@ struct LogicalMonitor(i32, i32, f64, u32, bool, Vec<MonitorSpec>, HashMap<String
 type State = (u32, Vec<Monitor>, Vec<LogicalMonitor>, HashMap<String, OwnedValue>);
 
 pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
-    let env = crate::session::hydrate();
-    crate::session::apply(&env);
     let conn = zbus::Connection::session()
         .await
         .context("connect to the session bus (is a graphical session running for this user?)")?;

@@ -14,7 +14,7 @@ use wayland_client::{
 };
 use xkbcommon_dl as xkb;
 
-use crate::{session, TypingMap};
+use crate::TypingMap;
 
 pub(super) fn query() -> Result<Option<TypingMap>> {
     let Some(name) = std::env::var_os("KMSCUA_WAYLAND_SEAT").filter(|s| !s.is_empty()) else {
@@ -27,13 +27,12 @@ pub(super) fn query() -> Result<Option<TypingMap>> {
 }
 
 fn query_seat(requested: Option<&str>) -> Result<Option<TypingMap>> {
-    let env = session::hydrate();
-    let Some(display) = env.get("WAYLAND_DISPLAY") else {
+    let Some(display) = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     let mut path = PathBuf::from(display);
     if !path.is_absolute() {
-        let Some(dir) = env.get("XDG_RUNTIME_DIR") else {
+        let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
         path = PathBuf::from(dir).join(path);

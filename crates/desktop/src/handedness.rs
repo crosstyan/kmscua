@@ -36,7 +36,6 @@ pub async fn detect() -> Handedness {
             _ => log::warn!("KMSCUA_BUTTONS={v} ignored: want swapped or normal"),
         }
     }
-    crate::session::apply(&crate::session::hydrate());
     #[cfg(feature = "dbus")]
     if let Ok(conn) = zbus::Connection::session().await {
         if let Some(h) = kwin(&conn).await {

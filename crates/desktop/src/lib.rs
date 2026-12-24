@@ -5,7 +5,6 @@ pub mod handedness;
 #[cfg(feature = "dbus")]
 pub mod layout;
 pub mod private_desktop;
-pub mod session;
 #[cfg(feature = "wayland-keymap")]
 mod wayland_keymap;
 #[cfg(feature = "x11")]
@@ -14,7 +13,7 @@ pub mod x11;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use kmscua::{Client, Request, Status};
 
 pub use backend::Backend;
@@ -143,42 +142,39 @@ fn direct_typing_prepares_every_key_or_rejects_the_whole_string() {
     assert!(direct_requests("a\0", None).is_err());
 }
 
-fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {
-    let env = session::hydrate();
-    let tried: &[(&str, &[&str])] = &[
-        ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-    let mut last = None;
-    for (bin, args) in tried {
-        match Command::new(bin)
-            .args(*args)
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                child.stdin.take().unwrap().write_all(text.as_bytes())?;
-                let out = child.wait_with_output()?;
-                if out.status.success() {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    c.call(&Request::KeyCombo {
-                        keys: vec![chord.into()],
-                    })?;
-                    return Ok(());
-                }
-                last = Some(format!("{bin}: {}", String::from_utf8_lossy(&out.stderr).trim()));
-            }
-            Err(e) => last = Some(format!("{bin}: {e}")),
+fn clipboard() -> Option<(&'static str, &'static [&'static str])> {
+    let set = |key| std::env::var_os(key).is_some_and(|v| !v.is_empty());
+    if set("WAYLAND_DISPLAY") {
+        return which("wl-copy").then_some(("wl-copy", &["--type", "text/plain;charset=utf-8"]));
+    }
+    if set("DISPLAY") {
+        if which("xclip") {
+            return Some(("xclip", &["-selection", "clipboard"]));
+        }
+        if which("xsel") {
+            return Some(("xsel", &["--clipboard", "--input"]));
         }
     }
-    bail!(
-        "cannot paste text outside the keyboard layout: no working clipboard tool ({}); install wl-clipboard or xclip",
-        last.unwrap_or_default()
-    )
+    None
+}
+
+fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {
+    let (bin, args) = clipboard().context("no clipboard helper for the selected display")?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let sent = child.stdin.take().unwrap().write_all(text.as_bytes());
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("{bin}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    sent?;
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    c.call(&Request::KeyCombo { keys: vec![chord.into()] })?;
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -187,7 +183,6 @@ pub struct Doctor {
     pub socket: String,
     pub daemon: Option<Status>,
     pub daemon_error: Option<String>,
-    pub session_env: std::collections::HashMap<String, String>,
     pub clipboard_tool: Option<String>,
     pub can_screenshot: bool,
     pub can_input: bool,
@@ -208,16 +203,9 @@ pub fn doctor(c: &Client) -> Doctor {
             (None, Some(format!("{e:#}")))
         }
     };
-    let session_env = session::hydrate();
-    if !session_env.contains_key("WAYLAND_DISPLAY") && !session_env.contains_key("DISPLAY") {
-        notes.push("no graphical session found for this uid; clipboard paste and AT-SPI are unavailable, screenshots and input still work".into());
-    }
-    let clipboard_tool = ["wl-copy", "xclip", "xsel"]
-        .iter()
-        .find(|b| which(b))
-        .map(|s| s.to_string());
+    let clipboard_tool = clipboard().map(|(bin, _)| bin.to_owned());
     if clipboard_tool.is_none() {
-        notes.push("no clipboard tool: characters outside the keyboard layout cannot be pasted (apt install wl-clipboard)".into());
+        notes.push("Unicode paste requires WAYLAND_DISPLAY with wl-copy or DISPLAY with xclip or xsel".into());
     }
     if let Some(d) = &daemon {
         let mine = env!("KMSCUA_BUILD_ID");
@@ -260,10 +248,8 @@ pub fn doctor(c: &Client) -> Doctor {
         daemon_error,
         can_screenshot: can,
         can_input: can,
-        can_paste_unicode: clipboard_tool.is_some()
-            && (session_env.contains_key("WAYLAND_DISPLAY") || session_env.contains_key("DISPLAY")),
+        can_paste_unicode: clipboard_tool.is_some(),
         clipboard_tool,
-        session_env,
         buttons: None,
         notes,
     }
