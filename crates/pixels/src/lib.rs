@@ -65,9 +65,10 @@ fn encode(bytes: &[u8], w: u32, h: u32, format: ImageFormat, quality: Option<u8>
     Ok(buf)
 }
 
-fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_side: u32) -> Result<RgbaImage> {
+pub fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_side: u32) -> Result<RgbaImage> {
     let (w, h) = src.dimensions();
     let side = w.max(h);
+    let max_side = max_side.min(side);
     let scale = |v| ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32;
     let (width, height) = (scale(w), scale(h));
     let mut out = RgbaImage::new(width, height);

@@ -121,6 +121,9 @@ def check_mcp(cua, directory, tablet, control):
             result = rpc("tools/call", dict(name="screenshot", arguments={"max_side":480}), 3)
             frame = base64.b64decode(result["content"][0]["data"])
             assert struct.unpack(">II", frame[16:24]) == (480, 360)
+            wait = dict(name="wait_for_stable", arguments={"region":[60,60,24,12], "quiet_ms":30})
+            result = rpc("tools/call", wait, 5)
+            assert result["content"][0]["text"].startswith("settled"), result
             actions = [
                 dict(action="click", x=240, y=177),
                 dict(action="press_key", key="ctrl+a"),

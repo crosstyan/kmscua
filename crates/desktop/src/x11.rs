@@ -229,12 +229,24 @@ impl Session {
     }
 }
 
-impl Backend for X11 {
-    fn call(&self, req: &Request) -> Result<Reply> {
-        use Request::*;
+impl X11 {
+    fn session(&self) -> Result<std::sync::MutexGuard<'_, Session>> {
         let mut s = self.session.lock().unwrap();
         ensure!(!self.cancelled.load(Ordering::Relaxed), "X11 session closed");
         s.requests += 1;
+        Ok(s)
+    }
+}
+
+impl Backend for X11 {
+    fn sample(&self, region: Option<Rect>) -> Result<image::RgbaImage> {
+        let mut s = self.session()?;
+        kmscua_pixels::downscale_to(&s.grab(region, false)?.rgba, crate::backend::SAMPLE_SIZE)
+    }
+
+    fn call(&self, req: &Request) -> Result<Reply> {
+        use Request::*;
+        let mut s = self.session()?;
         let data = match req {
             Status => json!(s.status()?),
             Displays => json!(s.status()?.displays),

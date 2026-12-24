@@ -149,7 +149,10 @@ fn capture_requires_shm_and_preserves_colors() {
         let (_, img) = shot(&b, None, None);
         assert_eq!(img.get_pixel(200, 175).0, [255, 0, 0, 255], "shm={shm}");
         assert_eq!(img.get_pixel(20, 20).0, [0, 0, 0, 255], "shm={shm}");
-        let (_, img) = shot(&b, None, Some(Rect { x: 150, y: 150, width: 10, height: 10 }));
+        assert_eq!(b.sample(None).unwrap(), shot(&b, Some(320), None).1);
+        let rect = Some(Rect { x: 150, y: 150, width: 10, height: 10 });
+        let (_, img) = shot(&b, None, rect);
+        assert_eq!(b.sample(rect).unwrap(), img);
         assert_eq!(img.get_pixel(5, 5).0, [255, 0, 0, 255], "shm={shm} region");
     }
 }

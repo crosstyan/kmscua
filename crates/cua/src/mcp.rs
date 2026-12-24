@@ -25,6 +25,11 @@ use pen::{PenStrokeParams, PenStyle};
 const MAX_IMAGE_SIDE: u32 = 2576;
 const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
 
+enum Until {
+    Changed,
+    Stable(u32),
+}
+
 #[derive(Clone, Copy)]
 struct View {
     source: Rect,
@@ -167,7 +172,7 @@ pub struct WaitStableParams {
     pub quiet_ms: Option<u32>,
     #[schemars(description = "Give up after this long, default 8000 ms")]
     pub timeout_ms: Option<u32>,
-    #[schemars(description = "Fraction of pixels allowed to differ between samples, default 0.002")]
+    #[schemars(range(min = 0.0, max = 1.0), description = "Fraction of pixels allowed to differ between samples, default 0.002")]
     pub threshold: Option<f32>,
 }
 
@@ -177,7 +182,7 @@ pub struct WaitChangeParams {
     pub region: Option<[i32; 4]>,
     #[schemars(description = "Give up after this long, default 8000 ms")]
     pub timeout_ms: Option<u32>,
-    #[schemars(description = "Fraction of pixels that must differ from the starting frame, default 0.01")]
+    #[schemars(range(min = 0.0, max = 1.0), description = "Fraction of pixels that must differ from the starting frame, default 0.01")]
     pub threshold: Option<f32>,
 }
 
@@ -255,71 +260,50 @@ impl CuaServer {
         Ok((Content::image(b64, info.mime), view))
     }
 
-    fn sample(backend: &dyn Backend, region: Option<Rect>) -> anyhow::Result<Vec<u8>> {
-        let reply = backend.call(&Request::Screenshot {
-            max_side: Some(320),
-            format: ImageFormat::Png,
-            quality: None,
-            cursor: Some(false),
-            region,
-        })?;
-        Ok(image::load_from_memory(&reply.payload)?.into_rgba8().into_raw())
+    fn changed_ratio(a: &image::RgbaImage, b: &image::RgbaImage) -> f32 {
+        if a.dimensions() != b.dimensions() || a.is_empty() { return 1.0; }
+        let changed = a.pixels().zip(b.pixels()).filter(|(p,q)| {
+            (0..3).map(|i| u16::from(p[i].abs_diff(q[i]))).sum::<u16>() > 48
+        }).count();
+        changed as f32 / (a.len()/4) as f32
     }
 
-    fn changed_ratio(a: &[u8], b: &[u8]) -> f32 {
-        if a.len() != b.len() || a.is_empty() {
-            return 1.0;
+    async fn wait_pixels(&self, region: Option<Rect>, until: Until, timeout: u32, threshold: f32)
+        -> Result<(bool, f32, f32), ErrorData> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(bad("threshold must be a fraction from 0 to 1"));
         }
-        let n = a.len() / 4;
-        let mut diff = 0usize;
-        for i in 0..n {
-            let o = i * 4;
-            let d = (a[o] as i32 - b[o] as i32).abs()
-                + (a[o + 1] as i32 - b[o + 1] as i32).abs()
-                + (a[o + 2] as i32 - b[o + 2] as i32).abs();
-            if d > 48 {
-                diff += 1;
-            }
-        }
-        diff as f32 / n as f32
-    }
-
-    async fn wait_stable_inner(
-        &self,
-        region: Option<Rect>,
-        quiet_ms: u32,
-        timeout_ms: u32,
-        threshold: f32,
-    ) -> Result<(bool, f32, f32), ErrorData> {
         let region = region.or(self.screen.lock().unwrap().region());
+        let timeout = Duration::from_millis(timeout.into());
         self.blocking(move |c| {
-            let t0 = Instant::now();
-            let mut prev = Self::sample(c, region)?;
-            let mut quiet_since = Instant::now();
+            let start = Instant::now();
+            let mut base = c.sample(region)?;
+            let mut quiet = Instant::now();
             loop {
-                std::thread::sleep(Duration::from_millis(120));
-                let cur = Self::sample(c, region)?;
-                let last_ratio = Self::changed_ratio(&prev, &cur);
-                if last_ratio > threshold {
-                    quiet_since = Instant::now();
-                }
-                prev = cur;
-                if quiet_since.elapsed() >= Duration::from_millis(quiet_ms as u64) {
-                    return Ok((true, t0.elapsed().as_secs_f32(), last_ratio));
-                }
-                if t0.elapsed() >= Duration::from_millis(timeout_ms as u64) {
-                    return Ok((false, t0.elapsed().as_secs_f32(), last_ratio));
+                std::thread::sleep(Duration::from_millis(120).min(timeout.saturating_sub(start.elapsed())));
+                let next = c.sample(region)?;
+                let ratio = Self::changed_ratio(&base, &next);
+                let matched = match until {
+                    Until::Changed => ratio >= threshold,
+                    Until::Stable(ms) => {
+                        if ratio > threshold { quiet = Instant::now(); }
+                        base = next;
+                        quiet.elapsed() >= Duration::from_millis(ms.into())
+                    }
+                };
+                let elapsed = start.elapsed();
+                if matched || elapsed >= timeout {
+                    return Ok((matched, elapsed.as_secs_f32(), ratio));
                 }
             }
-        })
-        .await
+        }).await
     }
 
     async fn done(&self, settle: bool) -> Result<CallToolResult, ErrorData> {
         if !settle {
             return ok();
         }
-        let (stable, secs, _) = self.wait_stable_inner(None, 600, 8000, 0.002).await?;
+        let (stable, secs, _) = self.wait_pixels(None, Until::Stable(600), 8000, 0.002).await?;
         Ok(CallToolResult::success(vec![
             Content::text(if stable {
                 format!("OK; screen settled after {secs:.1}s")
@@ -484,7 +468,7 @@ impl CuaServer {
     )]
     async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, ErrorData> {
         if p.settle.unwrap_or(false) {
-            let _ = self.wait_stable_inner(None, 600, 8000, 0.002).await?;
+            let _ = self.wait_pixels(None, Until::Stable(600), 8000, 0.002).await?;
         }
         let max_side = p.max_side.or(Some(self.max_side));
         Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
@@ -571,7 +555,7 @@ impl CuaServer {
     async fn wait_for_stable(&self, Parameters(p): Parameters<WaitStableParams>) -> Result<CallToolResult, ErrorData> {
         let region = self.region_xywh(p.region)?;
         let (stable, secs, ratio) = self
-            .wait_stable_inner(region, p.quiet_ms.unwrap_or(600), p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.002))
+            .wait_pixels(region, Until::Stable(p.quiet_ms.unwrap_or(600)), p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.002))
             .await?;
         Ok(CallToolResult::success(vec![
             Content::text(format!(
@@ -589,26 +573,8 @@ impl CuaServer {
         description = "Block until the screen (or a region) differs from how it looks now by at least threshold, then take a screenshot. Confirms an action had an effect without polling."
     )]
     async fn wait_for_change(&self, Parameters(p): Parameters<WaitChangeParams>) -> Result<CallToolResult, ErrorData> {
-        let region = self.region_xywh(p.region)?.or(self.screen.lock().unwrap().region());
-        let timeout = p.timeout_ms.unwrap_or(8000);
-        let threshold = p.threshold.unwrap_or(0.01);
-        let (changed, secs, ratio) = self
-            .blocking(move |c| {
-                let t0 = Instant::now();
-                let base = Self::sample(c, region)?;
-                loop {
-                    std::thread::sleep(Duration::from_millis(120));
-                    let cur = Self::sample(c, region)?;
-                    let r = Self::changed_ratio(&base, &cur);
-                    if r >= threshold {
-                        return Ok((true, t0.elapsed().as_secs_f32(), r));
-                    }
-                    if t0.elapsed() >= Duration::from_millis(timeout as u64) {
-                        return Ok((false, t0.elapsed().as_secs_f32(), r));
-                    }
-                }
-            })
-            .await?;
+        let region = self.region_xywh(p.region)?;
+        let (changed, secs, ratio) = self.wait_pixels(region, Until::Changed, p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.01)).await?;
         Ok(CallToolResult::success(vec![
             Content::text(format!(
                 "{} after {:.1}s (change ratio {:.4})",

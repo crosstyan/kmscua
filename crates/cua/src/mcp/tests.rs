@@ -121,3 +121,14 @@ fn every_pixel_partition_covers_its_source_once() {
         }
     }
 }
+
+#[test]
+fn change_detection_compares_geometry_and_rgb_only() {
+    use image::{Rgba, RgbaImage};
+    let a = RgbaImage::new(4, 2);
+    let mut b = RgbaImage::from_pixel(4, 2, Rgba([16, 16, 16, 255]));
+    assert_eq!(CuaServer::changed_ratio(&a, &b), 0.0);
+    b.put_pixel(1,1,Rgba([17,16,16,0]));
+    assert_eq!(CuaServer::changed_ratio(&a, &b), 0.125);
+    assert_eq!(CuaServer::changed_ratio(&a, &RgbaImage::new(2,4)), 1.0);
+}

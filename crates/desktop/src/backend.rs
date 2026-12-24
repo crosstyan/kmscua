@@ -1,12 +1,21 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use kmscua::{Client, Reply, Request, Status};
+use kmscua::{Client, ImageFormat, Rect, Reply, Request, Status};
+
+pub(crate) const SAMPLE_SIZE: u32 = 320;
 
 use crate::handedness::Handedness;
 
 pub trait Backend: Send + Sync {
     fn call(&self, req: &Request) -> Result<Reply>;
+
+    fn sample(&self, region: Option<Rect>) -> Result<image::RgbaImage> {
+        let reply = self.call(&Request::Screenshot {
+            max_side: Some(SAMPLE_SIZE), format: ImageFormat::Png, quality: None, cursor: Some(false), region,
+        })?;
+        Ok(image::load_from_memory(&reply.payload)?.into_rgba8())
+    }
 
     fn call_timeout(&self, req: &Request, timeout: Duration) -> Result<Reply> {
         let _ = timeout;
