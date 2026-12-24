@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
-use image::RgbaImage;
-use kmscua_pixels::{clamp_rect, composite_cursor, finish, resample, Shot};
+use image::{GenericImage, RgbaImage};
+use kmscua_pixels::{clamp_rect, composite_cursor, finish, resize_into, Shot};
 use kmscua::{CursorInfo, DisplayInfo, ImageFormat, LayoutMonitor, Rect, ScreenshotInfo};
 use libdrmtap::{Config, DrmTap};
 
@@ -314,13 +314,21 @@ impl Capturer {
                 continue;
             }
             let native = Rect { x: nx0 as i32, y: ny0 as i32, width: nx1 - nx0, height: ny1 - ny0 };
-            let mut img = grab_native(&mut h.tap, &h.info.name, native)?;
+            let dest = Rect { x: inter.x - region.x, y: inter.y - region.y, ..inter };
+            let mut temp = (native.width != dest.width || native.height != dest.height)
+                .then(|| RgbaImage::new(native.width, native.height));
+            let (img, x, y) = match &mut temp {
+                Some(img) => (img, 0, 0),
+                None => (&mut out, dest.x as u32, dest.y as u32),
+            };
+            grab_native(&mut h.tap, &h.info.name, native, img, (x, y))?;
             if with_cursor {
                 match h.read_cursor(&self.motion) {
                     Ok((c, info)) => {
                         if c.visible() {
                             if let Some(px) = c.pixels() {
-                                composite_cursor(&mut img, &native, &info, px);
+                                let mut view = img.sub_image(x, y, native.width, native.height);
+                                composite_cursor(&mut *view, &native, &info, px);
                             }
                             cursor = Some(to_desktop(&info, &d, w, hgt));
                         } else if hidden.is_none() {
@@ -330,12 +338,9 @@ impl Capturer {
                     Err(e) => log::debug!("{}: cursor unavailable this frame: {e}", h.info.name),
                 }
             }
-            let piece = if img.dimensions() == (inter.width, inter.height) {
-                img
-            } else {
-                resample(&img, inter.width, inter.height)
-            };
-            image::imageops::replace(&mut out, &piece, (inter.x - region.x) as i64, (inter.y - region.y) as i64);
+            if let Some(img) = temp {
+                resize_into(&img, &mut out, dest)?;
+            }
         }
         Ok(Shot {
             rgba: out,
@@ -367,7 +372,7 @@ impl Capturer {
     }
 }
 
-fn grab_native(tap: &mut DrmTap, name: &str, rect: Rect) -> Result<RgbaImage> {
+fn grab_native(tap: &mut DrmTap, name: &str, rect: Rect, img: &mut RgbaImage, at: (u32, u32)) -> Result<()> {
     let frame = tap.grab_mapped().map_err(|e| anyhow!("grab_mapped({name}): {e}"))?;
     let (fw, fh, stride) = (frame.width(), frame.height(), frame.stride() as usize);
     let data = frame
@@ -378,29 +383,27 @@ fn grab_native(tap: &mut DrmTap, name: &str, rect: Rect) -> Result<RgbaImage> {
         FOURCC_XB24 | FOURCC_AB24 => false,
         other => bail!("unsupported scanout fourcc {other:#x}"),
     };
-    let rect = clamp_rect(rect, fw, fh).ok_or_else(|| anyhow!("region outside the {name} scanout"))?;
-    let mut rgba = RgbaImage::new(rect.width, rect.height);
-    let out = rgba.as_mut();
+    if clamp_rect(rect, fw, fh) != Some(rect) || stride < fw as usize * 4 {
+        bail!("invalid or changed scanout geometry on {name}");
+    }
+    blit(data, stride, rect, swap_rb, img, at);
+    Ok(())
+}
+
+fn blit(data: &[u8], stride: usize, rect: Rect, swap: bool, dest: &mut RgbaImage, (x, y): (u32, u32)) {
     let row_bytes = rect.width as usize * 4;
+    let pitch = dest.width() as usize * 4;
+    let out = dest.as_mut();
+    let red = if swap { 2 } else { 0 };
     for row in 0..rect.height as usize {
-        let src_off = (rect.y as usize + row) * stride + rect.x as usize * 4;
-        let src = &data[src_off..src_off + row_bytes];
-        let dst = &mut out[row * row_bytes..(row + 1) * row_bytes];
-        if swap_rb {
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 0xff;
-            }
-        } else {
-            dst.copy_from_slice(src);
-            for d in dst.chunks_exact_mut(4) {
-                d[3] = 0xff;
-            }
+        let i = (rect.y as usize + row) * stride + rect.x as usize * 4;
+        let j = (y as usize + row) * pitch + x as usize * 4;
+        let src = data[i..i + row_bytes].chunks_exact(4);
+        let dst = out[j..j + row_bytes].chunks_exact_mut(4);
+        for (d, s) in dst.zip(src) {
+            d.copy_from_slice(&[s[red], s[1], s[2-red], 255]);
         }
     }
-    Ok(rgba)
 }
 
 fn cursor_info(c: &libdrmtap::Cursor) -> CursorInfo {
@@ -674,8 +677,25 @@ mod tests {
     #[test]
     fn resample_exact_size() {
         let src = RgbaImage::from_pixel(100, 50, image::Rgba([10, 20, 30, 255]));
-        let out = resample(&src, 75, 38);
-        assert_eq!(out.dimensions(), (75, 38));
-        assert_eq!(out.get_pixel(10, 10).0, [10, 20, 30, 255]);
+        let mut out = RgbaImage::new(80, 48);
+        resize_into(&src, &mut out, Rect { x: 2, y: 3, width: 75, height: 38 }).unwrap();
+        for (x, y, p) in out.enumerate_pixels() {
+            let inside = (2..77).contains(&x) && (3..41).contains(&y);
+            assert_eq!(p.0, if inside { [10, 20, 30, 255] } else { [0; 4] });
+        }
+    }
+
+    #[test]
+    fn padded_scanouts_write_only_their_own_columns() {
+        let src: Vec<_> = (0..40).collect();
+        let rect = Rect { x: 1, y: 0, width: 2, height: 2 };
+        let mut out = RgbaImage::new(4, 3);
+        blit(&src, 20, rect, false, &mut out, (2, 1));
+        blit(&src, 20, rect, true, &mut out, (0, 0));
+        assert_eq!(out.get_pixel(0, 0).0, [6, 5, 4, 255]);
+        assert_eq!(out.get_pixel(1, 1).0, [30, 29, 28, 255]);
+        assert_eq!(out.get_pixel(2, 1).0, [4, 5, 6, 255]);
+        assert_eq!(out.get_pixel(3, 2).0, [28, 29, 30, 255]);
+        assert_eq!(out.get_pixel(2, 0).0, [0; 4]);
     }
 }

@@ -1,4 +1,4 @@
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -56,9 +56,9 @@ fn encode(bytes: &[u8], w: u32, h: u32, format: ImageFormat, quality: Option<u8>
             enc.write_image(bytes, w, h, image::ExtendedColorType::Rgba8).context("encode png")?;
         }
         ImageFormat::Jpeg => {
-            let rgb: Vec<_> = bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-            let enc = JpegEncoder::new_with_quality(&mut buf, quality.unwrap_or(85).clamp(1, 100));
-            enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).context("encode jpeg")?;
+            let view = ImageBuffer::<Rgba<u8>, _>::from_raw(w, h, bytes).context("short RGBA view")?;
+            let mut enc = JpegEncoder::new_with_quality(&mut buf, quality.unwrap_or(85).clamp(1, 100));
+            enc.encode_image(&view).context("encode jpeg")?;
         }
     }
     Ok(buf)
@@ -68,18 +68,23 @@ fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_sid
     let (w, h) = src.dimensions();
     let side = w.max(h);
     let scale = |v| ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32;
-    resample(src, scale(w), scale(h))
+    let (width, height) = (scale(w), scale(h));
+    let mut out = RgbaImage::new(width, height);
+    resize_into(src, &mut out, Rect { x: 0, y: 0, width, height }).expect("valid output");
+    out
 }
 
-pub fn resample<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, dw: u32, dh: u32) -> RgbaImage {
+pub fn resize_into<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, out: &mut RgbaImage, dest: Rect) -> Result<()> {
     use fast_image_resize as fr;
     let (sw, sh) = src.dimensions();
-    let input = fr::images::ImageRef::new(sw, sh, src.as_raw(), fr::PixelType::U8x4).expect("image ref");
-    let mut dst = fr::images::Image::new(dw, dh, fr::PixelType::U8x4);
-    let filter = if sw % dw == 0 && sh % dh == 0 { fr::FilterType::Box } else { fr::FilterType::Bilinear };
+    let Rect { x, y, width, height } = dest;
+    anyhow::ensure!(width > 0 && height > 0, "empty resize target");
+    let input = fr::images::ImageRef::new(sw, sh, src.as_raw(), fr::PixelType::U8x4)?;
+    let mut image = fr::images::Image::from_slice_u8(out.width(), out.height(), out.as_mut(), fr::PixelType::U8x4)?;
+    let mut dst = fr::images::CroppedImageMut::new(&mut image, x.try_into()?, y.try_into()?, width, height)?;
+    let filter = if sw % width == 0 && sh % height == 0 { fr::FilterType::Box } else { fr::FilterType::Bilinear };
     let opts = fr::ResizeOptions::new().use_alpha(false).resize_alg(fr::ResizeAlg::Convolution(filter));
-    fr::Resizer::new().resize(&input, &mut dst, &opts).expect("resize");
-    RgbaImage::from_raw(dw, dh, dst.into_vec()).expect("sized buffer")
+    Ok(fr::Resizer::new().resize(&input, &mut dst, &opts)?)
 }
 
 pub fn clamp_rect(r: Rect, fw: u32, fh: u32) -> Option<Rect> {
@@ -93,8 +98,8 @@ pub fn clamp_rect(r: Rect, fw: u32, fh: u32) -> Option<Rect> {
     Some(Rect { x: x0 as i32, y: y0 as i32, width: x1 - x0, height: y1 - y0 })
 }
 
-pub fn composite_cursor<B: DerefMut<Target = [u8]>>(
-    img: &mut ImageBuffer<Rgba<u8>, B>,
+pub fn composite_cursor(
+    img: &mut impl image::GenericImage<Pixel = Rgba<u8>>,
     region: &Rect,
     c: &CursorInfo,
     px: &[u32],
@@ -120,12 +125,13 @@ pub fn composite_cursor<B: DerefMut<Target = [u8]>>(
             let cb = cur & 0xff;
             let cg = (cur >> 8) & 0xff;
             let cr = (cur >> 16) & 0xff;
-            let p = img.get_pixel_mut(x as u32, y as u32);
+            let mut p = img.get_pixel(x as u32, y as u32);
             let inv = 255 - a;
             p[0] = (cr + p[0] as u32 * inv / 255).min(255) as u8;
             p[1] = (cg + p[1] as u32 * inv / 255).min(255) as u8;
             p[2] = (cb + p[2] as u32 * inv / 255).min(255) as u8;
             p[3] = 0xff;
+            img.put_pixel(x as u32, y as u32, p);
         }
     }
 }
