@@ -141,8 +141,7 @@ impl PrivateDesktop {
         cmd.push("guard");
         cmd.push(id.as_str());
         cmd.extend_from_slice(args);
-        ensure!(self.request(&cmd, 16)? == b"OK\n", "unexpected private input acknowledgement");
-        Ok(())
+        self.send_ok(&cmd)
     }
 
     fn send_ok(&self, args: &[&str]) -> Result<()> {
@@ -414,94 +413,61 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+    use std::sync::mpsc;
     use std::thread;
 
     struct MockPrivate {
         dir: tempfile::TempDir,
-        stop: Arc<AtomicBool>,
-        commands: Arc<Mutex<Vec<Vec<String>>>>,
-        handle: Option<thread::JoinHandle<()>>,
+        commands: mpsc::Receiver<Vec<String>>,
+        handle: Option<thread::JoinHandle<Result<()>>>,
     }
 
     impl MockPrivate {
-        fn start(width: u32, height: u32) -> Self {
-            Self::with_tablet(width, height, false)
-        }
-
-        fn with_tablet(width: u32, height: u32, tablet: bool) -> Self {
-            let dir = tempfile::Builder::new()
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir()
-                .unwrap();
-            let sock = dir.path().join("control.sock");
-            let listener = UnixListener::bind(&sock).unwrap();
-            listener.set_nonblocking(true).unwrap();
-
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_bg = stop.clone();
-            let commands = Arc::new(Mutex::new(Vec::new()));
-            let commands_bg = commands.clone();
-
+        fn start(tablet: bool) -> Result<Self> {
+            let dir =
+                tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+            let listener = UnixListener::bind(dir.path().join("control.sock"))?;
+            let (tx, commands) = mpsc::channel();
             let handle = thread::spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let mut body = Vec::new();
-                            let _ = stream.read_to_end(&mut body);
-                            let args: Vec<String> = serde_json::from_slice(&body).unwrap();
-                            commands_bg.lock().unwrap().push(args.clone());
-                            let resp = match args.first().map(String::as_str) {
-                                Some("info") => {
-                                    let mut out = b"+".to_vec();
-                                    out.extend_from_slice(
-                                        json!({"backend":"sway","width":width,"height":height,"tablet":tablet})
-                                            .to_string()
-                                            .as_bytes(),
-                                    );
-                                    out
-                                }
-                                Some("focus") => {
-                                    let mut out = b"+".to_vec();
-                                    out.extend_from_slice(
-                                        json!({"id":42,"pid":1234,"app_id":"demo.app","title":"Hello"})
-                                            .to_string()
-                                            .as_bytes(),
-                                    );
-                                    out
-                                }
-                                Some("move" | "click" | "drag" | "scroll" | "key" | "type" | "pen") => {
-                                    b"+OK\n".to_vec()
-                                }
-                                _ => b"-unknown command".to_vec(),
-                            };
-                            let _ = stream.write_all(&resp);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
+                for stream in listener.incoming() {
+                    let mut stream = stream?;
+                    let mut body = Vec::new();
+                    if stream.read_to_end(&mut body)? == 0 {
+                        break;
                     }
+                    let args: Vec<String> = serde_json::from_slice(&body)?;
+                    let reply = match args[0].as_str() {
+                        "info" => {
+                            json!({"backend":"sway","width":320,"height":200,"tablet":tablet}).to_string()
+                        }
+                        "focus" => {
+                            json!({"id":42,"pid":1234,"app_id":"demo.app","title":"Hello"}).to_string()
+                        }
+                        "move" | "click" | "drag" | "scroll" | "key" | "type" | "pen" => "OK\n".into(),
+                        _ => bail!("unexpected command {args:?}"),
+                    };
+                    tx.send(args)?;
+                    write!(stream, "+{reply}")?;
                 }
+                Ok(())
             });
-
-            Self { dir, stop, commands, handle: Some(handle) }
+            Ok(Self { dir, commands, handle: Some(handle) })
         }
     }
 
     impl Drop for MockPrivate {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
+            drop(UnixStream::connect(self.dir.path().join("control.sock")));
+            let result = self.handle.take().unwrap().join();
+            if !thread::panicking() {
+                result.unwrap().unwrap();
             }
         }
     }
 
     #[test]
     fn private_pen_sends_one_validated_timeline() -> Result<()> {
-        let mock = MockPrivate::with_tablet(320, 200, true);
+        let mock = MockPrivate::start(true)?;
         let desk = PrivateDesktop::open(mock.dir.path())?;
         assert!(desk.supports_pen());
         assert!(!desk.status().pen_device.is_empty());
@@ -516,7 +482,7 @@ mod tests {
             eraser: true,
             modifiers: vec![],
         })?;
-        let commands = mock.commands.lock().unwrap();
+        let commands = mock.commands.try_iter().collect::<Vec<_>>();
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[1][0], "pen");
         let stroke: serde_json::Value = serde_json::from_str(&commands[1][1])?;
@@ -530,7 +496,7 @@ mod tests {
 
     #[test]
     fn backend_status_displays_cursor_input_screenshot_and_focus() -> Result<()> {
-        let mock = MockPrivate::start(320, 200);
+        let mock = MockPrivate::start(false)?;
         let desk = PrivateDesktop::open(mock.dir.path())?;
         assert!(desk.types_unicode());
         assert!(desk.handedness().is_some_and(|h| !h.swapped));
@@ -576,18 +542,17 @@ mod tests {
 
         desk.call(&Request::KeyCombo { keys: vec!["ctrl".into(), "s".into()] })?;
 
-        let count = mock.commands.lock().unwrap().len();
         assert!(desk.screenshot(Some(0), ImageFormat::Png, None, None, false).is_err());
         assert!(desk.capture(Some(Rect { x: 1, y: 0, width: u32::MAX, height: 1 }), false).is_err());
-        assert_eq!(mock.commands.lock().unwrap().len(), count);
 
         let focus = desk.focused().unwrap()?;
         assert!(focus.contains("demo.app") && focus.contains("Hello") && focus.contains("42"));
 
-        let cmds = mock.commands.lock().unwrap();
-        assert!(cmds.iter().any(|c| c == &["click", "60", "40", "right", "2"]));
-        assert!(cmds.iter().any(|c| c == &["type", "héllo"]));
-        assert!(cmds.iter().any(|c| c == &["key", "ctrl+s"]));
+        let commands: Vec<_> = mock.commands.try_iter().map(|args| args.join(" ")).collect();
+        assert_eq!(
+            commands,
+            ["info", "move 50 30", "click 60 40 right 2", "type héllo", "key ctrl+s", "focus"]
+        );
         Ok(())
     }
 }
