@@ -122,7 +122,7 @@ Launch from the target session. Wayland, clipboard and accessibility use the cal
 | Native input subcommands | MCP actions or [typed daemon requests](docs/clients.md) |
 | `xcua` and built-in Xvfb lifecycle | `cua --x11 env mcp` |
 | Recording, replay, timeline tools, Jetson encoder | External clients can import [DMA-BUFs](docs/clients.md#dma-buf) |
-| `cua skydive` and GNOME overlay | Separate local `kmscua-skydive` project |
+| `cua skydive` and GNOME overlay | [KMSCast](https://github.com/crosstyan/kmscast) · `kmscast` and `kmscast-peer` |
 
 ## Verification
 
