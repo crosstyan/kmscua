@@ -1,4 +1,5 @@
 use std::ops::Deref;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -21,7 +22,7 @@ pub fn finish<B: Deref<Target = [u8]>>(
     let t0 = Instant::now();
     let (sw, sh) = shot.rgba.dimensions();
     let side = sw.max(sh);
-    let scaled = max_side.filter(|&m| m > 0 && m < side).map(|m| downscale_to(&shot.rgba, m));
+    let scaled = max_side.filter(|&m| m > 0 && m < side).map(|m| downscale_to(&shot.rgba, m)).transpose()?;
     let (w, h, bytes) = match &scaled {
         Some(image) => (image.width(), image.height(), image.as_ref()),
         None => (sw, sh, &shot.rgba.as_raw()[..]),
@@ -64,14 +65,14 @@ fn encode(bytes: &[u8], w: u32, h: u32, format: ImageFormat, quality: Option<u8>
     Ok(buf)
 }
 
-fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_side: u32) -> RgbaImage {
+fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_side: u32) -> Result<RgbaImage> {
     let (w, h) = src.dimensions();
     let side = w.max(h);
     let scale = |v| ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32;
     let (width, height) = (scale(w), scale(h));
     let mut out = RgbaImage::new(width, height);
-    resize_into(src, &mut out, Rect { x: 0, y: 0, width, height }).expect("valid output");
-    out
+    resize_into(src, &mut out, Rect { x: 0, y: 0, width, height })?;
+    Ok(out)
 }
 
 pub fn resize_into<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, out: &mut RgbaImage, dest: Rect) -> Result<()> {
@@ -84,7 +85,15 @@ pub fn resize_into<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, out:
     let mut dst = fr::images::CroppedImageMut::new(&mut image, x.try_into()?, y.try_into()?, width, height)?;
     let filter = if sw % width == 0 && sh % height == 0 { fr::FilterType::Box } else { fr::FilterType::Bilinear };
     let opts = fr::ResizeOptions::new().use_alpha(false).resize_alg(fr::ResizeAlg::Convolution(filter));
-    Ok(fr::Resizer::new().resize(&input, &mut dst, &opts)?)
+    static WORKERS: LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> = LazyLock::new(|| {
+        let mut builder = rayon::ThreadPoolBuilder::new();
+        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            builder = builder.num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)));
+        }
+        builder.build()
+    });
+    let pool = WORKERS.as_ref().map_err(|e| anyhow::anyhow!("resize workers: {e}"))?;
+    Ok(pool.install(|| fr::Resizer::new().resize(&input, &mut dst, &opts))?)
 }
 
 pub fn clamp_rect(r: Rect, fw: u32, fh: u32) -> Option<Rect> {
@@ -163,7 +172,7 @@ fn thin_crops_keep_the_last_source_pixel() {
     for (w, h) in [(1, 161), (161, 1)] {
         let mut src = RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]));
         src.put_pixel(w - 1, h - 1, image::Rgba([255, 0, 0, 255]));
-        let dst = downscale_to(&src, 16);
+        let dst = downscale_to(&src, 16).unwrap();
         assert_eq!(dst.dimensions(), (w.min(16), h.min(16)));
         assert!(dst.get_pixel(dst.width() - 1, dst.height() - 1)[0] > 0);
     }

@@ -1296,6 +1296,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "kmscua",
+ "rayon",
 ]
 
 [[package]]
