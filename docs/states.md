@@ -13,7 +13,7 @@
 | [KMS](../crates/cuad/src/server.rs) | Hotplug or layout update | Recompute geometry → advance revision. Unverified revision blocks guarded input and streaming |
 | [Cursor](../crates/cuad/src/capture/hotspot.rs) | Stable motion | Candidate → confirmed after independent agreement for the same shape |
 | [Activity monitor](../crates/cuad/src/server/activity.rs) | Arm seat0 | Idle → active → finished. Activity, device loss or monitor failure invalidates control |
-| [DMA-BUF stream](../crates/kms/src/stream.rs) | Next frame | Idle → borrowed frame → acknowledged. Abandoning a frame shuts down the stream |
+| [DMA-BUF stream](../crates/kms/src/stream.rs) | Next frame | Per client, idle → borrowed frame → acknowledged. Abandonment or ten seconds without ACK disconnects that client |
 
 ## Resource lifetimes
 

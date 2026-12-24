@@ -34,7 +34,7 @@ cargo run --locked -p kmscua --example frames
 | Step | Contract |
 |---|---|
 | Grant | Socket access and `cuad --stream-user USER` or `KMSCUA_STREAM_USER=USER`. Disabled by default. Trust this UID with the full primary buffer, including other windows |
-| Start | 1–60 fps. First successful export completes the handshake |
+| Start | Up to four independent clients, 1–60 fps each. First successful export completes the handshake |
 | Receive | `let frame = stream.next_frame()?;` One fresh `SCM_RIGHTS` descriptor per frame, even for a reused framebuffer ID |
 | Inspect | `frame.header` carries sequence, capture time in µs since daemon start, layout revision, region, render node, fourcc, modifier, planes, offsets and pitches |
 | Import | `frame.as_fd()` from `std::os::fd::AsFd`. Check geometry, revision and format before import. The compositor can reuse scanout storage |

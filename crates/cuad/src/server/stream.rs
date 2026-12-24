@@ -7,7 +7,9 @@ use kmscua::{write_frame, Header, Rect};
 use kmscua::stream::{recv_ack, send_frame, FrameHeader, MAX_FPS};
 use libdrmtap::ExportedFrame;
 
-use super::{reply_err, CaptureCmd, Daemon};
+use super::{reply_err, CaptureCmd};
+
+const MAX_STREAMS: usize = 4;
 
 pub(super) struct Export {
     pub frame: ExportedFrame,
@@ -17,10 +19,19 @@ pub(super) struct Export {
     pub layout_rev: u64,
 }
 
-impl Daemon {
-    pub(super) fn start_stream(&mut self, mut socket: UnixStream, fps: u8) -> Result<()> {
+pub(super) struct Streams {
+    uid: Option<u32>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Streams {
+    pub fn new(uid: Option<u32>) -> Self {
+        Self { uid, workers: Vec::new() }
+    }
+
+    pub fn start(&mut self, mut socket: UnixStream, fps: u8, tx: &Sender<CaptureCmd>, started: Instant) -> Result<()> {
         let uid = rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw();
-        if Some(uid) != self.stream_uid {
+        if Some(uid) != self.uid {
             return reply_err(
                 &mut socket,
                 "raw scanout export requires cuad --stream-user USER".into(),
@@ -29,16 +40,12 @@ impl Daemon {
         if !(1..=MAX_FPS).contains(&fps) {
             return reply_err(&mut socket, format!("stream fps must be 1..={MAX_FPS}"));
         }
-        if self
-            .stream_worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-        {
-            return reply_err(&mut socket, "primary scanout stream already in use".into());
+        self.workers.retain(|worker| !worker.is_finished());
+        if self.workers.len() >= MAX_STREAMS {
+            return reply_err(&mut socket, "scanout stream limit reached".into());
         }
-        let tx = self.capture_tx.clone();
-        let started = self.started;
-        self.stream_worker = Some(std::thread::Builder::new().name("scanout".into()).spawn(
+        let tx = tx.clone();
+        self.workers.push(std::thread::Builder::new().name("scanout".into()).spawn(
             move || {
                 if let Err(e) = serve(socket, fps, tx, started) {
                     log::debug!("scanout stream ended: {e:#}");
@@ -135,34 +142,43 @@ mod tests {
     }
 
     #[test]
-    fn credit_and_layout_follow_capture() {
-        let (server, mut client) = UnixStream::pair().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+    fn independent_credit_and_bounded_subscriptions() -> Result<()> {
         let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || serve(server, 60, tx, Instant::now()));
-        let next = || match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
-            CaptureCmd::Export(reply) => reply,
-            _ => unreachable!(),
+        let started = Instant::now();
+        let connect = |streams: &mut Streams| -> Result<(Header, UnixStream)> {
+            let (server, mut client) = UnixStream::pair()?;
+            client.set_read_timeout(Some(Duration::from_secs(2)))?;
+            streams.start(server, 60, &tx, started)?;
+            let header = serde_json::from_slice(&read_json_frame(&mut client)?)?;
+            Ok((header, client))
         };
-        next()
-            .send(Ok(export(4)))
-            .unwrap_or_else(|_| panic!("export receiver closed"));
-        let header: Header =
-            serde_json::from_slice(&read_json_frame(&mut client).unwrap()).unwrap();
-        assert!(header.ok);
-        let (first, _) = recv_frame(&client).unwrap();
-        assert_eq!((first.seq, first.layout_rev), (1, 4));
-        assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
-        send_ack(&client, 60).unwrap();
-        next()
-            .send(Ok(export(5)))
-            .unwrap_or_else(|_| panic!("export receiver closed"));
-        let (second, _) = recv_frame(&client).unwrap();
-        assert_eq!((second.seq, second.layout_rev), (2, 5));
-        drop(client);
-        assert!(worker.join().unwrap().is_err());
+        let mut streams = Streams::new(None);
+        assert!(!connect(&mut streams)?.0.ok);
+        assert!(rx.try_recv().is_err());
+        streams.uid = Some(rustix::net::sockopt::socket_peercred(UnixStream::pair()?.0)?.uid.as_raw());
+        let producer = std::thread::spawn(move || {
+            for rev in 1..=MAX_STREAMS as u64+1 {
+                let CaptureCmd::Export(reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+                assert!(reply.send(Ok(export(rev))).is_ok());
+            }
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        });
+        let mut clients = Vec::new();
+        for rev in 1..=MAX_STREAMS as u64 {
+            let (header, client) = connect(&mut streams)?;
+            assert!(header.ok);
+            let (frame, _) = recv_frame(&client)?;
+            assert_eq!((frame.seq, frame.layout_rev), (1, rev));
+            clients.push(client);
+        }
+        assert!(!connect(&mut streams)?.0.ok);
+        send_ack(&clients[1], 60)?;
+        let (frame, _) = recv_frame(&clients[1])?;
+        assert_eq!((frame.seq, frame.layout_rev), (2, MAX_STREAMS as u64+1));
+        producer.join().unwrap();
+        drop(clients);
+        for worker in streams.workers { worker.join().unwrap(); }
+        Ok(())
     }
 
     #[test]

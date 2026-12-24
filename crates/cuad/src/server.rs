@@ -164,8 +164,7 @@ impl CaptureWorker {
 
 pub struct Daemon {
     activity: activity::Watch,
-    stream_uid: Option<u32>,
-    stream_worker: Option<std::thread::JoinHandle<()>>,
+    streams: stream::Streams,
     capture_tx: Sender<CaptureCmd>,
     pub input: Input,
     desktop_update: DesktopUpdate,
@@ -221,8 +220,7 @@ impl Daemon {
             .expect("spawn capture thread");
         Self {
             activity: activity::Watch::new(seat),
-            stream_uid,
-            stream_worker: None,
+            streams: stream::Streams::new(stream_uid),
             capture_tx: tx,
             input,
             desktop_update,
@@ -297,7 +295,7 @@ impl Daemon {
         };
         self.served += 1;
         if let Request::Stream { fps } = req {
-            return self.start_stream(stream, fps);
+            return self.streams.start(stream, fps, &self.capture_tx, self.started);
         }
         if let Request::ActivityWatch = req {
             return self.activity.start(stream);
