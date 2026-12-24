@@ -934,3 +934,20 @@ fn wm_failures_say_the_display_is_up() {
     drop(cli);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn teardown_only_releases_buttons_owned_by_this_client() {
+    let Some(x) = xvfb("scope") else { return };
+    let peer = backend(&x, false);
+    let button = |button, down| Request::PointerButton { button, down };
+    peer.call(&button(Button::Right, true)).unwrap();
+    {
+        let agent = backend(&x, false);
+        agent.call(&button(Button::Left, true)).unwrap();
+    }
+    let (conn, screen) = RustConnection::connect(Some(&x.display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let mask = u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask);
+    peer.call(&button(Button::Right, false)).unwrap();
+    assert_eq!(mask & 0x500, 0x400);
+}

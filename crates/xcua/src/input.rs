@@ -481,27 +481,7 @@ impl Input {
     }
 
     pub fn release_all(&mut self) {
-        if let Ok(Ok(km)) = self.conn.query_keymap().map(|c| c.reply()) {
-            for (byte, bits) in km.keys.iter().enumerate() {
-                for bit in 0..8 {
-                    if bits & (1 << bit) != 0 {
-                        let _ = self.key_code((byte * 8 + bit) as u8, false);
-                    }
-                }
-            }
-        }
-        if let Ok(Ok(p)) = self.conn.query_pointer(self.root).map(|c| c.reply()) {
-            let mask = u16::from(p.mask);
-            for b in 1..=5u8 {
-                if mask & (0x80 << b) != 0 {
-                    let _ = self.press(b, false);
-                }
-            }
-        }
-        self.down_keys.clear();
-        self.down_buttons.clear();
-        self.unbind();
-        let _ = self.sync();
+        self.release_since(&Held::default());
     }
 }
 
