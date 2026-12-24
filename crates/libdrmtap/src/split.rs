@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr;
 
-pub use kmscua::stream::DmaBufDesc;
+use kmscua::stream::{DmaBufDesc, Pixels};
 
 use super::{check, ffi, DrmTap, Error, Frame, Result};
 
@@ -19,47 +19,19 @@ fn invalid(message: &str) -> Error {
     }
 }
 
-trait NativeDescriptor {
-    fn buffer_size(&self) -> Result<usize>;
-    fn with_fd(self, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc;
-}
-
-impl NativeDescriptor for DmaBufDesc {
-    fn buffer_size(&self) -> Result<usize> {
-        const MAX_DIM: u32 = 32768;
-        const MAX_BYTES: u64 = 7680 * 4320 * 4;
-        let bpp = match &self.format.to_le_bytes() {
-            b"XR24" | b"AR24" | b"XB24" | b"AB24" | b"XR30" | b"AR30" | b"XB30" | b"AB30" => 4,
-            b"XR48" | b"AR48" | b"XB48" | b"AB48" | b"XR4H" | b"AR4H" | b"XB4H" | b"AB4H" => 8,
-            _ => return Err(invalid("unsupported DMA-BUF fourcc")),
-        };
-        let bytes = u64::from(self.pitches[0]) * u64::from(self.height);
-        if !(1..=MAX_DIM).contains(&self.width)
-            || !(1..=MAX_DIM).contains(&self.height)
-            || self.pitches[0] < self.width * bpp
-            || self.pitches[0] & 3 != 0
-            || bytes > MAX_BYTES
-            || self.num_planes > 4
-        {
-            return Err(invalid("invalid DMA-BUF geometry"));
-        }
-        Ok(bytes as usize)
-    }
-
-    fn with_fd(self, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc {
-        ffi::drmtap_dmabuf_desc {
-            dma_buf_fd: fd.as_raw_fd(),
-            width: self.width,
-            height: self.height,
-            format: self.format,
-            modifier: self.modifier,
-            fb_id: self.fb_id,
-            num_planes: self.num_planes,
-            offsets: self.offsets,
-            pitches: self.pitches,
-            hdr_eotf: self.hdr_eotf,
-            hdr_max_nits: self.hdr_max_nits,
-        }
+fn with_fd(desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc {
+    ffi::drmtap_dmabuf_desc {
+        dma_buf_fd: fd.as_raw_fd(),
+        width: desc.width,
+        height: desc.height,
+        format: desc.format,
+        modifier: desc.modifier,
+        fb_id: desc.fb_id,
+        num_planes: desc.num_planes,
+        offsets: desc.offsets,
+        pitches: desc.pitches,
+        hdr_eotf: desc.hdr_eotf,
+        hdr_max_nits: desc.hdr_max_nits,
     }
 }
 
@@ -95,7 +67,7 @@ impl DrmTap {
             hdr_eotf: desc.hdr_eotf,
             hdr_max_nits: desc.hdr_max_nits,
         };
-        desc.buffer_size()?;
+        desc.plane_bytes().map_err(invalid)?;
         let fd = unsafe { BorrowedFd::borrow_raw(frame.dma_buf_fd()) }
             .try_clone_to_owned()
             .map_err(|e| Error {
@@ -109,15 +81,6 @@ impl DrmTap {
 pub struct RenderContext {
     ctx: *mut ffi::drmtap_ctx,
     pixels: Vec<u8>,
-}
-
-#[derive(Debug)]
-pub struct ConvertedFrame<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub format: u32,
-    pub data: &'a [u8],
 }
 
 impl RenderContext {
@@ -142,8 +105,8 @@ impl RenderContext {
         })
     }
 
-    pub fn convert(&mut self, desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> Result<ConvertedFrame<'_>> {
-        let size = desc.buffer_size()?;
+    pub fn convert(&mut self, desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> Result<Pixels<'_>> {
+        let size = desc.plane_bytes().map_err(invalid)?;
         if self.pixels.len() < size {
             self.pixels.resize(size, 0);
         }
@@ -151,7 +114,7 @@ impl RenderContext {
             return Err(invalid("unaligned conversion buffer"));
         }
         let dst = self.pixels.as_mut_ptr().cast();
-        let input = desc.with_fd(fd);
+        let input = with_fd(desc, fd);
         let mut out = unsafe { std::mem::zeroed::<ffi::drmtap_frame_info>() };
         unsafe {
             check(self.ctx, ffi::drmtap_set_output_buffer(self.ctx, dst, size))?;
@@ -171,7 +134,7 @@ impl RenderContext {
         {
             return Err(invalid("invalid converted frame"));
         }
-        Ok(ConvertedFrame {
+        Ok(Pixels {
             width: out.width,
             height: out.height,
             stride: out.stride,
@@ -211,13 +174,13 @@ mod tests {
     #[test]
     fn metadata_uses_only_the_receivers_fd() {
         let desc = example();
-        assert_eq!(desc.buffer_size().unwrap(), 8192 * 1080);
+        assert_eq!(desc.plane_bytes().unwrap(), 8192 * 1080);
         let mut json = serde_json::to_value(desc).unwrap();
         assert!(json.get("dma_buf_fd").is_none());
         let received: DmaBufDesc = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(received, desc);
         let fd: OwnedFd = File::open("/dev/null").unwrap().into();
-        let raw = received.with_fd(fd.as_fd());
+        let raw = with_fd(&received, fd.as_fd());
         assert_eq!(raw.dma_buf_fd, fd.as_raw_fd());
         assert_eq!(raw.modifier, desc.modifier);
         assert_eq!(raw.offsets, desc.offsets);
@@ -231,6 +194,10 @@ mod tests {
     #[test]
     fn rejects_invalid_geometry_before_allocating() {
         for desc in [
+            DmaBufDesc {
+                num_planes: 0,
+                ..example()
+            },
             DmaBufDesc {
                 num_planes: 5,
                 ..example()
@@ -264,7 +231,7 @@ mod tests {
                 ..example()
             },
         ] {
-            assert!(desc.buffer_size().is_err());
+            assert!(desc.plane_bytes().is_err());
         }
     }
 

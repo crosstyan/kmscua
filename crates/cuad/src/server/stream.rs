@@ -114,7 +114,7 @@ mod tests {
     use kmscua::stream::{recv_frame, send_ack};
 
     fn export(rev: u64) -> Export {
-        let desc = libdrmtap::DmaBufDesc {
+        let desc = kmscua::stream::DmaBufDesc {
             width: 2,
             height: 1,
             format: u32::from_le_bytes(*b"XR24"),

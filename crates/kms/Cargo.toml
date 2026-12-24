@@ -5,11 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "Wire protocol and client for the kmscua daemon (cuad)"
 
-[lib]
-path = "src/lib.rs"
+[features]
+linear = ["dep:memmap2", "rustix/fs", "rustix/event"]
 
 [dependencies]
+memmap2 = { version = "0.9", optional = true }
 rustix = { version = "1", features = ["net", "time"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

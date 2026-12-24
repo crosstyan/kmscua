@@ -20,6 +20,7 @@
 
 | Owner | Invariant |
 |---|---|
+| [Linear DMA-BUF](../crates/kms/src/stream/linear.rs) | Validate the plane and backing size, wait for the write fence, map read-only. Bracket the borrowed view with `DMA_BUF_IOCTL_SYNC` read start and end. The guard ends access during unwinding |
 | [DMA-BUF](../crates/libdrmtap/src/split.rs) | Clone the descriptor while the frame owns it. Conversion borrows the descriptor and pixel vector synchronously. Clear the output pointer on success and error before reallocation |
 | [XKB](../crates/desktop/src/wayland_keymap.rs) | Keep source bytes alive during compilation. Each handle owns one reference. Mutate the keyboard state exclusively |
 

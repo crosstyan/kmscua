@@ -160,3 +160,69 @@ fn consumer_borrows_the_original_buffer_until_ack() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "linear")]
+#[test]
+fn linear_requires_a_complete_supported_dma_buf() -> Result<()> {
+    use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
+    let (server, socket) = UnixStream::pair()?;
+    let mut stream = Stream { socket, fps: 24 };
+    let fd = memfd_create("fixture", MemfdFlags::CLOEXEC)?;
+    ftruncate(&fd, 128)?;
+    send_frame(&server, &frame(1), &fd)?;
+    let mut f = stream.next_frame()?;
+    let linear = DmaBufDesc { modifier: 0, ..f.header.desc };
+    for desc in [
+        f.header.desc,
+        DmaBufDesc { hdr_eotf: 1, ..linear },
+        DmaBufDesc { num_planes: 2, ..linear },
+        DmaBufDesc { format: u32::from_le_bytes(*b"XR30"), ..linear },
+    ] {
+        f.header.desc = desc;
+        assert!(f.with_linear(|_| unreachable!())?.is_none());
+    }
+    f.header.desc = DmaBufDesc { offsets: [4; 4], ..linear };
+    assert!(f.with_linear(|_| ()).unwrap_err().to_string().contains("short DMA-BUF"));
+    f.header.desc = linear;
+    assert!(f.with_linear(|_| ()).unwrap_err().to_string().contains("begin DMA-BUF read"));
+    Ok(())
+}
+
+#[cfg(feature = "linear")]
+#[test]
+#[ignore = "requires /dev/udmabuf"]
+fn linear_dma_buf_reads_the_shared_plane_at_its_offset() -> Result<()> {
+    use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    #[repr(C)]
+    struct Create { memfd: u32, flags: u32, offset: u64, size: u64 }
+    let memory = memfd_create("pixels", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    ftruncate(&memory, size)?;
+    fcntl_add_seals(&memory, SealFlags::SHRINK | SealFlags::GROW)?;
+    let device = std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf")?;
+    let create = Create { memfd: memory.as_raw_fd() as u32, flags: 1, offset: 0, size };
+    let raw = unsafe { libc::ioctl(device.as_raw_fd(), libc::_IOW::<Create>(b'u' as _, 0x42), &create) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let dma = unsafe { OwnedFd::from_raw_fd(raw) };
+    let (server, socket) = UnixStream::pair()?;
+    let mut stream = Stream { socket, fps: 24 };
+    let mut header = frame(1);
+    header.desc.modifier = 0;
+    header.desc.offsets[0] = 64;
+    header.desc.pitches[0] = 40;
+    send_frame(&server, &header, &dma)?;
+    let f = stream.next_frame()?;
+    rustix::io::pwrite(&memory, b"pixels", 64)?;
+    let len = f.with_linear(|pixels| {
+        assert_eq!((pixels.width, pixels.height, pixels.stride), (8, 4, 40));
+        assert_eq!(&pixels.data[..6], b"pixels");
+        pixels.data.len()
+    })?;
+    assert_eq!(len, Some(160));
+    f.ack()?;
+    assert_eq!(recv_ack(&server)?, 24);
+    Ok(())
+}

@@ -30,6 +30,38 @@ pub struct DmaBufDesc {
     pub hdr_max_nits: u32,
 }
 
+impl DmaBufDesc {
+    pub fn plane_bytes(&self) -> Result<usize, &'static str> {
+        const MAX_DIM: u32 = 32768;
+        const MAX_BYTES: u64 = 7680 * 4320 * 4;
+        let bpp = match &self.format.to_le_bytes() {
+            b"XR24" | b"AR24" | b"XB24" | b"AB24" | b"XR30" | b"AR30" | b"XB30" | b"AB30" => 4,
+            b"XR48" | b"AR48" | b"XB48" | b"AB48" | b"XR4H" | b"AR4H" | b"XB4H" | b"AB4H" => 8,
+            _ => return Err("unsupported DMA-BUF fourcc"),
+        };
+        let bytes = u64::from(self.pitches[0]) * u64::from(self.height);
+        if !(1..=MAX_DIM).contains(&self.width)
+            || !(1..=MAX_DIM).contains(&self.height)
+            || self.pitches[0] < self.width * bpp
+            || self.pitches[0] & 3 != 0
+            || bytes > MAX_BYTES
+            || !(1..=4).contains(&self.num_planes)
+        {
+            return Err("invalid DMA-BUF geometry");
+        }
+        Ok(bytes as usize)
+    }
+}
+
+#[derive(Debug)]
+pub struct Pixels<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub data: &'a [u8],
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrameHeader {
     pub seq: u64,
@@ -195,6 +227,9 @@ impl Drop for Frame<'_> {
         }
     }
 }
+
+#[cfg(feature = "linear")]
+mod linear;
 
 #[cfg(test)]
 mod tests;
