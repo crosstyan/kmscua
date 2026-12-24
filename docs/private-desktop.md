@@ -6,6 +6,7 @@
 |---|---|
 | `--private DIR` or `KMSCUA_PRIVATE` | One headless Sway output, 1280×720 by default. Use an owned directory with mode 0700 |
 | `DIR/control.sock` | Capture and input. Anyone with access can control the app |
+| MCP and Rust capture | `zwlr_screencopy_manager_v1`, region-sized `wl_shm`. Restart the private launcher when upgrading from PNG-only sessions |
 | `DIR/preview.sock` | Read-only frames. Anyone with access can see the app |
 | `HOME`, `XDG_RUNTIME_DIR`, session bus | Temporary. Save outside the temporary home before quitting |
 | Working directory, Unix account, files and network | Shared. Proxy variables omitted. Use a separate account, container or VM for untrusted apps |

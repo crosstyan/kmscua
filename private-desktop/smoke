@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import io
 import json
 import os
 import select
@@ -14,6 +15,16 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+def preview(directory):
+    with socket.socket(socket.AF_UNIX) as viewer:
+        viewer.settimeout(2)
+        viewer.connect(str(directory / "preview.sock"))
+        with viewer.makefile("rb") as stream:
+            image = stream.read()
+        assert image.startswith(b"\x89PNG")
+        assert struct.unpack(">II", image[16:24]) == (960, 720)
+        return image
 
 def check_tablet(directory, control, title, guard):
     start = [0, 110, 120, 0.3, -30, 20]
@@ -41,13 +52,7 @@ def check_tablet(directory, control, title, guard):
         client.sendall(json.dumps(["pen", body]).encode())
         client.shutdown(socket.SHUT_WR)
         time.sleep(0.25)
-        with socket.socket(socket.AF_UNIX) as viewer:
-            viewer.settimeout(2)
-            viewer.connect(str(directory / "preview.sock"))
-            with viewer.makefile("rb") as stream:
-                image = stream.read()
-            assert image.startswith(b"\x89PNG")
-            assert struct.unpack(">II", image[16:24]) == (960, 720)
+        preview(directory)
     before = time.monotonic()
     title("Clicked 1 at 140,160")
     control("pen", stroke([0, 180, 200, 0.8, 0, 0], eraser=True))
@@ -70,6 +75,24 @@ def check_mcp(cua, directory, tablet, control):
         path = Path(out) / "shot.png"
         cli("screenshot", "-o", path, "--max-side", "160")
         assert struct.unpack(">II", path.read_bytes()[16:24]) == (160, 120)
+        import cairo
+        def read(data):
+            return cairo.ImageSurface.create_from_png(io.BytesIO(data))
+        control("move", "45", "45")
+        cli("screenshot", "-o", path, "--no-cursor")
+        scene = read(path.read_bytes())
+        assert scene.get_data()[:] == read(control("frame")).get_data()[:]
+        cli("screenshot", "-o", path)
+        assert read(path.read_bytes()).get_data()[:] == read(preview(directory)).get_data()[:]
+        cli("screenshot", "-o", path, "--region", "305,281,287,139", "--no-cursor")
+        crop = read(path.read_bytes())
+        assert (crop.get_width(), crop.get_height()) == (287, 139)
+        raw = scene.get_data()
+        assert crop.get_data()[:] == b"".join(
+            raw[(y*960+305)*4:(y*960+592)*4] for y in range(281,420)
+        )
+        cli("screenshot", "-o", path, "--region", "305,281,287,139", "--jpeg")
+        assert path.read_bytes().startswith(b"\xff\xd8")
 
     with subprocess.Popen(
         [cua, "--private", directory, "mcp"],

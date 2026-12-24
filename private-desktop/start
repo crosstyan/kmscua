@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -128,13 +129,11 @@ def serve_preview(listener, env):
         except OSError:
             return
         with client:
-            client.settimeout(3)
             try:
-                frame = subprocess.run(
-                    ["grim", "-c", "-l", "0", "-o", "HEADLESS-1", "-"],
-                    env=env, capture_output=True, check=True, timeout=5,
+                subprocess.run(
+                    ["grim", "-c", "-l", "1", "-o", "HEADLESS-1", "-"],
+                    env=env, stdout=client, stderr=subprocess.DEVNULL, check=True, timeout=5,
                 )
-                client.sendall(frame.stdout)
             except (OSError, subprocess.SubprocessError):
                 pass
 
@@ -145,7 +144,17 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet):
         ).stdout
 
     def query(kind):
-        return json.loads(run("swaymsg", "-s", env["SWAYSOCK"], "-r", "-t", kind))
+        opcode = {"get_outputs": 3, "get_tree": 4}[kind]
+        header = struct.Struct("=6sII")
+        with socket.socket(socket.AF_UNIX) as ipc:
+            ipc.settimeout(2)
+            ipc.connect(env["SWAYSOCK"])
+            ipc.sendall(header.pack(b"i3-ipc", 0, opcode))
+            with ipc.makefile("rb") as stream:
+                magic, size, reply = header.unpack(stream.read(header.size))
+                if magic != b"i3-ipc" or reply != opcode or size > 8 << 20:
+                    raise RuntimeError("invalid Sway reply")
+                return json.loads(stream.read(size))
 
     def geometry():
         outputs = query("get_outputs")
@@ -186,6 +195,8 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet):
                 return json.dumps(info).encode() + b"\n"
             case ["focus"]:
                 return json.dumps(focused(query("get_tree")) or {}).encode() + b"\n"
+            case ["screencopy"]:
+                return os.fsencode(env["WAYLAND_DISPLAY"])
             case ["frame"]:
                 return run("grim", "-l", "1", "-o", "HEADLESS-1", "-")
             case ["click", x, y, *rest] if len(rest) <= 2:
@@ -231,7 +242,7 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet):
                 with client.makefile("rb") as stream:
                     body = stream.read(512 * 1024)
                 result = b"+" + request(json.loads(body), client)
-            except (ValueError, subprocess.SubprocessError, OSError, RuntimeError) as error:
+            except (ValueError, subprocess.SubprocessError, OSError, RuntimeError, struct.error) as error:
                 result = b"-" + str(error).encode()
             try:
                 client.sendall(result)

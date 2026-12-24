@@ -8,6 +8,7 @@
 | [X11](../crates/desktop/src/x11.rs) | Attach | One explicit server and fixed MIT-SHM mapping per session. Connection loss is terminal |
 | [XTEST](../crates/desktop/src/x11/input.rs) | Hold or disconnect | Record this client's presses. Failed actions unwind to their entry depth. Exit releases the remaining controls |
 | [Private Sway](../private-desktop/start) | Launch | Bind private sockets → wait for bus and compositor → launch app → serve → reap groups and remove runtime |
+| [Screencopy](../crates/desktop/src/screencopy.rs) | Private capture | Request region → check format, size and stride → submit size-sealed SHM → map only after ready. Timeout or failure drops the connection |
 | [Tablet](../private-desktop/tablet.c) | In, down, up, out | Outside → hover → contact → hover → outside. Cancel or disconnect releases contact and exits proximity |
 | [Physical pen](../crates/cuad/src/input/pen.rs) | Stroke | Validate → approach → tip down → samples → release, including error cleanup |
 | [KMS](../crates/cuad/src/server.rs) | Hotplug or layout update | Recompute geometry → advance revision. Unverified revision blocks guarded input and streaming |

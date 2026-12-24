@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{anyhow, ensure, Result};
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use wayland_client::{
     protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat},
     Connection, Dispatch, EventQueue, QueueHandle, WEnum,
@@ -110,21 +109,7 @@ impl Probe {
     fn sync(&mut self, conn: &Connection, queue: &mut EventQueue<Self>, deadline: Instant) -> Result<()> {
         self.synced = false;
         conn.display().sync(&queue.handle(), ());
-        loop {
-            queue.dispatch_pending(self)?;
-            if self.synced {
-                return Ok(());
-            }
-            queue.flush()?;
-            let Some(guard) = queue.prepare_read() else { continue };
-            let mut fds = [PollFd::new(conn, PollFlags::IN)];
-            let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
-            ensure!(
-                Instant::now() < deadline && poll(&mut fds, Some(&timeout))? > 0,
-                "Wayland keyboard timed out"
-            );
-            guard.read()?;
-        }
+        crate::screencopy::dispatch(queue, self, deadline, |s| s.synced)
     }
 }
 

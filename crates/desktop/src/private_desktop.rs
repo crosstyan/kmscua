@@ -1,4 +1,5 @@
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -8,13 +9,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-#[cfg(test)]
-use image::{codecs::png::PngEncoder, ImageEncoder};
 use kmscua_pixels::{finish, Shot};
-use image::{DynamicImage, ImageFormat as ImgFmt, ImageReader, RgbaImage};
+use crate::screencopy::{self, Frame};
 use kmscua::{
     sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply,
-    Request, ScreenshotInfo, Status,
+    Request, Status,
 };
 use serde_json::json;
 
@@ -22,7 +21,6 @@ use crate::backend::Backend;
 use crate::handedness::Handedness;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_FRAME_BYTES: u64 = 80 << 20;
 
 pub struct PrivateDesktop {
     dir: PathBuf,
@@ -89,15 +87,11 @@ impl PrivateDesktop {
         self.region
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub fn request(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
+    fn request(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         self.request_with_timeout(args, limit, DEFAULT_TIMEOUT)
     }
 
-    pub fn request_with_timeout(
+    fn request_with_timeout(
         &self,
         args: &[&str],
         limit: u64,
@@ -132,24 +126,15 @@ impl PrivateDesktop {
         Ok(response)
     }
 
-    pub fn decode_frame_rgba(&self) -> Result<RgbaImage> {
-        Ok(self.frame()?.1.into_rgba8())
-    }
-
-    fn frame(&self) -> Result<(Vec<u8>, DynamicImage)> {
-        let expected = (self.region.width, self.region.height);
-        let png = self.request(&["frame"], MAX_FRAME_BYTES)?;
-        let mut reader = ImageReader::with_format(Cursor::new(&png), ImgFmt::Png);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(expected.0);
-        limits.max_image_height = Some(expected.1);
-        reader.limits(limits);
-        let frame = reader.decode()?;
-        ensure!(
-            (frame.width(), frame.height()) == expected,
-            "private desktop changed size"
-        );
-        Ok((png, frame))
+    pub fn capture(&self, region: Option<Rect>, cursor: bool) -> Result<Frame> {
+        let r = region.unwrap_or(self.region);
+        ensure!(kmscua_pixels::clamp_rect(r, self.region.width, self.region.height) == Some(r),
+            "screenshot region outside private desktop");
+        let path = self.request(&["screencopy"], 108)?;
+        let path = Path::new(std::ffi::OsStr::from_bytes(&path));
+        ensure!(path.is_absolute(), "expected a private Wayland socket");
+        let socket = UnixStream::connect(path)?;
+        screencopy::capture(socket, r, cursor, Instant::now() + DEFAULT_TIMEOUT)
     }
 
     pub fn focus_json(&self) -> Result<serde_json::Value> {
@@ -245,7 +230,7 @@ impl PrivateDesktop {
             pointer_device: "private-sway-pointer".into(),
             keyboard_device: "private-sway-keyboard".into(),
             pen_device: if self.tablet { "private-sway-tablet".into() } else { String::new() },
-            cursor_supported: false,
+            cursor_supported: true,
             requests_served: self.requests_served.load(Ordering::Relaxed),
         }
     }
@@ -264,36 +249,18 @@ impl PrivateDesktop {
         format: ImageFormat,
         quality: Option<u8>,
         region: Option<Rect>,
+        cursor: bool,
     ) -> Result<Reply> {
-        let r = region.unwrap_or(self.region);
-        let limit = max_side.unwrap_or(u32::MAX);
-        ensure!(limit > 0, "max_side must be > 0");
-        ensure!(
-            r.width > 0 && r.height > 0
-                && r.x >= 0 && r.y >= 0
-                && (r.x as u32).checked_add(r.width).is_some_and(|x| x <= self.region.width)
-                && (r.y as u32).checked_add(r.height).is_some_and(|y| y <= self.region.height),
-            "screenshot region outside private desktop ({}x{})",
-            self.region.width, self.region.height
-        );
+        ensure!(max_side != Some(0), "max_side must be > 0");
         let start = Instant::now();
-        let longest = r.width.max(r.height);
-        let (png, mut img) = self.frame()?;
-        if r != self.region {
-            img = img.crop_imm(r.x as u32, r.y as u32, r.width, r.height);
+        let Frame {mut pixels, bgra, region: r} = self.capture(region, cursor)?;
+        for p in pixels.chunks_exact_mut(4) {
+            if bgra { p.swap(0,2); }
+            p[3] = 255;
         }
-        let grab_ms = start.elapsed().as_secs_f32() * 1000.0;
-        let (info, payload) = if format == ImageFormat::Png && r == self.region && longest <= limit {
-            let info = ScreenshotInfo {
-                width: r.width, height: r.height, source_width: r.width, source_height: r.height,
-                origin_x: r.x, origin_y: r.y, scale: 1.0, mime: format.mime().into(), cursor: None,
-                grab_ms, encode_ms: 0.0,
-            };
-            (info, png)
-        } else {
-            let shot = Shot { rgba: img.into_rgba8(), origin: (r.x, r.y), cursor: None, grab_ms };
-            finish(shot, max_side, format, quality)?
-        };
+        let rgba = image::ImageBuffer::from_raw(r.width, r.height, pixels).context("invalid SHM geometry")?;
+        let shot = Shot { rgba, origin: (r.x, r.y), cursor: None, grab_ms: start.elapsed().as_secs_f32()*1000.0 };
+        let (info, payload) = finish(shot, max_side, format, quality)?;
         let mut data = serde_json::to_value(info)?;
         data["layout_rev"] = json!(1u64);
         Ok(Reply::ok(data, payload))
@@ -356,8 +323,8 @@ impl Backend for PrivateDesktop {
                 format,
                 quality,
                 region,
-                ..
-            } => self.screenshot(*max_side, *format, *quality, *region),
+                cursor,
+            } => self.screenshot(*max_side, *format, *quality, *region, cursor.unwrap_or(true)),
             Request::PointerMove { x, y } => {
                 self.send_ok(&["move", &x.to_string(), &y.to_string()])?;
                 *self.pointer.lock().unwrap() = (*x, *y);
@@ -523,18 +490,6 @@ mod tests {
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
 
-            let img = image::RgbImage::from_fn(width, height, |x, y| {
-                if (40..80).contains(&x) && (20..60).contains(&y) {
-                    image::Rgb([240, 20, 20])
-                } else {
-                    image::Rgb([16, 32, 64])
-                }
-            });
-            let mut png = Vec::new();
-            PngEncoder::new(&mut png)
-                .write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgb8)
-                .unwrap();
-
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = stop.clone();
             let commands = Arc::new(Mutex::new(Vec::new()));
@@ -565,12 +520,6 @@ mod tests {
                                             .to_string()
                                             .as_bytes(),
                                     );
-                                    out
-                                }
-                                Some("frame") => {
-                                    let mut out = Vec::with_capacity(1 + png.len());
-                                    out.push(b'+');
-                                    out.extend_from_slice(&png);
                                     out
                                 }
                                 Some("move" | "click" | "drag" | "scroll" | "key" | "type" | "pen") => {
@@ -688,40 +637,12 @@ mod tests {
             keys: vec!["ctrl".into(), "s".into()],
         })?;
 
-        let reply = desk.call(&Request::Screenshot {
-            max_side: Some(160),
-            format: ImageFormat::Jpeg,
-            quality: Some(80),
-            cursor: Some(false),
-            region: Some(Rect { x: 40, y: 20, width: 40, height: 40 }),
-        })?;
-        let info: ScreenshotInfo = reply.data()?;
-        assert_eq!((info.width, info.height), (40, 40));
-        assert_eq!((info.origin_x, info.origin_y), (40, 20));
-        assert_eq!(reply.header.data["layout_rev"].as_u64(), Some(1));
-        let decoded = image::load_from_memory_with_format(&reply.payload, ImgFmt::Jpeg)?.to_rgb8();
-        assert_eq!(decoded.dimensions(), (40, 40));
-        assert!(decoded.get_pixel(20, 20)[0] > 200);
-
-        let direct = desk.screenshot(Some(320), ImageFormat::Png, None, None)?;
-        assert_eq!(direct.payload, desk.request(&["frame"], MAX_FRAME_BYTES)?);
         let count = mock.commands.lock().unwrap().len();
-        assert!(desk.screenshot(Some(0), ImageFormat::Png, None, None).is_err());
-        assert!(desk.screenshot(None, ImageFormat::Png, None, Some(Rect {
+        assert!(desk.screenshot(Some(0), ImageFormat::Png, None, None, false).is_err());
+        assert!(desk.capture(Some(Rect {
             x: 1, y: 0, width: u32::MAX, height: 1
-        })).is_err());
+        }), false).is_err());
         assert_eq!(mock.commands.lock().unwrap().len(), count);
-
-        let full = desk.call(&Request::Screenshot {
-            max_side: Some(160),
-            format: ImageFormat::Png,
-            quality: None,
-            cursor: None,
-            region: None,
-        })?;
-        let full_info: ScreenshotInfo = full.data()?;
-        assert_eq!((full_info.width, full_info.height), (160, 100));
-        assert_eq!(full_info.source_width, 320);
 
         let focus = desk.focused().unwrap()?;
         assert!(focus.contains("demo.app") && focus.contains("Hello") && focus.contains("42"));

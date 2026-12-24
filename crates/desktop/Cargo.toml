@@ -7,8 +7,8 @@ description = "Desktop backends, focus, layout and typing for unprivileged clien
 
 [features]
 default = ["atspi", "wayland-keymap"]
-x11 = ["dep:x11rb", "dep:memmap2", "dep:xkbcommon-dl", "dep:xkeysym"]
-wayland-keymap = ["dep:wayland-client", "dep:rustix", "dep:xkbcommon-dl"]
+x11 = ["dep:x11rb", "dep:xkbcommon-dl", "dep:xkeysym"]
+wayland-keymap = ["dep:xkbcommon-dl"]
 dbus = ["dep:zbus", "dep:tokio"]
 atspi = ["dbus", "dep:atspi", "dep:futures-util"]
 
@@ -16,7 +16,7 @@ atspi = ["dbus", "dep:atspi", "dep:futures-util"]
 kmscua = { path = "../kms" }
 tokio = { version = "1", features = ["rt", "macros"], optional = true }
 x11rb = { version = "0.13", features = ["xtest", "xfixes", "shm"], optional = true }
-memmap2 = { version = "0.9", optional = true }
+memmap2 = "0.9"
 xkeysym = { version = "0.2", optional = true }
 kmscua-pixels = { path = "../pixels" }
 anyhow.workspace = true
@@ -27,8 +27,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 atspi = { version = "0.29", default-features = false, features = ["proxies", "connection", "tokio"], optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
-wayland-client = { version = "0.31.15", optional = true }
-rustix = { version = "1", features = ["event"], optional = true }
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["event", "fs"] }
 xkbcommon-dl = { version = "0.4", optional = true }
 
 [dev-dependencies]

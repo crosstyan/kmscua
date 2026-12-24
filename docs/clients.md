@@ -47,4 +47,4 @@ cargo run --locked -p kmscua --example frames
 | Software consumer | Optional [`libdrmtap::RenderContext::convert`](../crates/libdrmtap/src/split.rs) reads into reusable CPU storage |
 | MCP | PNG or JPEG response, then base64 for MCP |
 | Xvfb | MIT-SHM, in-place channel conversion and cursor |
-| Private Sway | PNG from grim |
+| Private Sway | Scoped Wayland screencopy into a shared memory file. Shell and viewer requests use PNG from grim |
