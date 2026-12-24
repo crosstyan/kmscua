@@ -172,7 +172,7 @@ fn linear_requires_a_complete_supported_dma_buf() -> Result<()> {
         f.header.desc,
         DmaBufDesc { hdr_eotf: 1, ..linear },
         DmaBufDesc { num_planes: 2, ..linear },
-        DmaBufDesc { format: u32::from_le_bytes(*b"XR30"), ..linear },
+        DmaBufDesc { format: u32::from_le_bytes(*b"XR48"), ..linear },
     ] {
         f.header.desc = desc;
         assert!(f.with_linear(|_| unreachable!())?.is_none());
@@ -210,20 +210,24 @@ fn linear_dma_buf_reads_the_shared_plane_at_its_offset() -> Result<()> {
     let dma = unsafe { OwnedFd::from_raw_fd(raw) };
     let (server, socket) = UnixStream::pair()?;
     let mut stream = Stream { socket, fps: 24 };
-    let mut header = frame(1);
-    header.desc.modifier = 0;
-    header.desc.offsets[0] = 64;
-    header.desc.pitches[0] = 40;
-    send_frame(&server, &header, &dma)?;
-    let f = stream.next_frame()?;
-    rustix::io::pwrite(&memory, b"pixels", 64)?;
-    let len = f.with_linear(|pixels| {
-        assert_eq!((pixels.width, pixels.height, pixels.stride), (8, 4, 40));
-        assert_eq!(&pixels.data[..6], b"pixels");
-        pixels.data.len()
-    })?;
-    assert_eq!(len, Some(160));
-    f.ack()?;
-    assert_eq!(recv_ack(&server)?, 24);
+    for (seq, format) in [(1, *b"XR24"), (2, *b"XB30")] {
+        let mut header = frame(seq);
+        header.desc.format = u32::from_le_bytes(format);
+        header.desc.modifier = 0;
+        header.desc.offsets[0] = 64;
+        header.desc.pitches[0] = 40;
+        send_frame(&server, &header, &dma)?;
+        let f = stream.next_frame()?;
+        rustix::io::pwrite(&memory, &format, 64)?;
+        let len = f.with_linear(|pixels| {
+            assert_eq!(pixels.format, header.desc.format);
+            assert_eq!((pixels.width, pixels.height, pixels.stride), (8, 4, 40));
+            assert_eq!(&pixels.data[..4], &format);
+            pixels.data.len()
+        })?;
+        assert_eq!(len, Some(160));
+        f.ack()?;
+        assert_eq!(recv_ack(&server)?, 24);
+    }
     Ok(())
 }

@@ -37,7 +37,7 @@ impl Frame<'_> {
         if desc.modifier != 0
             || desc.hdr_eotf != 0
             || desc.num_planes != 1
-            || !matches!(&desc.format.to_le_bytes(), b"XR24" | b"AR24" | b"XB24" | b"AB24")
+            || desc.bytes_per_pixel() != Some(4)
         {
             return Ok(None);
         }

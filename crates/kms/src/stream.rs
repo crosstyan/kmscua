@@ -31,14 +31,18 @@ pub struct DmaBufDesc {
 }
 
 impl DmaBufDesc {
+    fn bytes_per_pixel(&self) -> Option<u32> {
+        match &self.format.to_le_bytes() {
+            b"XR24" | b"AR24" | b"XB24" | b"AB24" | b"XR30" | b"AR30" | b"XB30" | b"AB30" => Some(4),
+            b"XR48" | b"AR48" | b"XB48" | b"AB48" | b"XR4H" | b"AR4H" | b"XB4H" | b"AB4H" => Some(8),
+            _ => None,
+        }
+    }
+
     pub fn plane_bytes(&self) -> Result<usize, &'static str> {
         const MAX_DIM: u32 = 32768;
         const MAX_BYTES: u64 = 7680 * 4320 * 4;
-        let bpp = match &self.format.to_le_bytes() {
-            b"XR24" | b"AR24" | b"XB24" | b"AB24" | b"XR30" | b"AR30" | b"XB30" | b"AB30" => 4,
-            b"XR48" | b"AR48" | b"XB48" | b"AB48" | b"XR4H" | b"AR4H" | b"XB4H" | b"AB4H" => 8,
-            _ => return Err("unsupported DMA-BUF fourcc"),
-        };
+        let bpp = self.bytes_per_pixel().ok_or("unsupported DMA-BUF fourcc")?;
         let bytes = u64::from(self.pitches[0]) * u64::from(self.height);
         if !(1..=MAX_DIM).contains(&self.width)
             || !(1..=MAX_DIM).contains(&self.height)
