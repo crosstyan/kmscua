@@ -1,103 +1,56 @@
-# Prior art and why kmscua looks the way it does
+# Capture measurements
 
-Research done 2026-09-22 on a Jetson Orin running Ubuntu 22.04, GNOME Shell 42.9 on
-Wayland. Everything marked *measured* was run on that machine; the rest is linked.
+## MCP round trips, 2026-12-24
 
-## What was tried on this machine (measured)
+Linux x86-64, release builds, [GTK fixture](../private-desktop/demo), 1536×864. One persistent stdio client per version. Alternate the request order, discard two warmups, time 25 calls per action. Median of three runs in milliseconds, including JSON and base64.
 
-| Path | Result on GNOME 42 Wayland |
+| Backend | Action | `06c17be` median / p90 | `118eb15` median / p90 |
+|---|---|---:|---:|
+| Sway | Screenshot | 34.94 / 52.78 | 6.62 / 22.62 |
+| Sway | Screenshot, `max_side=864` | 36.93 / 57.48 | 8.60 / 21.16 |
+| Sway | Zoom | 30.78 / 45.68 | 1.50 / 16.62 |
+| Sway | Focus | 7.21 / 7.94 | 1.28 / 2.25 |
+| Xvfb | Screenshot | 7.23 / 11.28 | 3.03 / 7.03 |
+| Xvfb | Screenshot, `max_side=864` | 10.19 / 13.07 | 6.16 / 7.43 |
+| Xvfb | Zoom | 1.02 / 1.07 | 0.79 / 0.86 |
+| Xvfb | Focus | 1.01 / 1.10 | 0.33 / 0.35 |
+
+| Control | Details |
 |---|---|
-| [`org.gnome.Shell.Screenshot`](https://gitlab.gnome.org/GNOME/gnome-shell/-/work_items/4895) D-Bus | `AccessDenied`. GNOME 41 restricted private D-Bus APIs to an allowlist of well-known bus names (gnome-shell!1970). |
-| [`org.freedesktop.portal.Screenshot`](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html) | Cancels for a caller without a foreground window. |
-| `gnome-screenshot -f` | Works, only because its bus name is on the allowlist. GNOME 49 [removed that exception](https://extensions.gnome.org/extension/9127/allow-gnome-screenshot/). |
-| Portal [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) + [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) | Works, but re-prompts every process start: `restore_token` for RemoteDesktop needs xdg-desktop-portal 1.18 and [xdg-desktop-portal-gnome 45](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/main/NEWS). ScreenCast-only restore exists since [1.12](https://github.com/flatpak/xdg-desktop-portal/pull/638) / GNOME 42. |
-| `org.gnome.Mutter.RemoteDesktop` + `org.gnome.Mutter.ScreenCast` (the private API [gnome-remote-desktop](https://gitlab.gnome.org/GNOME/gnome-remote-desktop) uses) | Works with no dialog from any same-uid process: full 3840x2160 frame via PipeWire, pointer and keyboard injection in the same pixel space. Confirmed on Shell 50 by [deskwright](https://github.com/tristanmuzzu/deskwright). Rejected for kmscua because it is a private API that any release can close, and GNOME-only. |
-| [AT-SPI2](https://www.freedesktop.org/wiki/Accessibility/AT-SPI2/) | Works for GTK, Qt, VTE; Flutter exposes a one-node shell; Electron needs `--force-renderer-accessibility`; GL canvases and video expose nothing. `Cache.GetItems` (one round trip for a whole tree) exists on GTK and gnome-shell, not on Flutter. Extents on Wayland are window-relative logical pixels. Used for `get_focused` only. |
-| DRM/KMS scanout via [libdrmtap](https://github.com/fxd0h/libdrmtap) + uinput | Works, no compositor involved, works on the lock screen and the GDM greeter. This is the [RustDesk unattended-Wayland](https://github.com/rustdesk/rustdesk/discussions/15417) mechanism. Chosen. |
+| Zoom | `[10,20,210,160]` after the scaled screenshot |
+| Sway | Separate private sessions. The new capture includes the cursor. The decoded images differed only in the cursor area |
+| Xvfb | Shared X server, 24-bit depth. Decoded pixels matched. Full screenshot medians ranged from 3.38–10.10 ms before and 1.99–5.12 ms after |
+| Resource lifetime | 102 scaled screenshots per backend. Steady descriptor counts of 9 (Sway) and 10 (Xvfb). No private frame mappings between requests |
 
-The last row needed three things upstream did not provide on Tegra: an `aarch64` build, an
-out-of-tree `uinput.ko` (the L4T kernel ships without `CONFIG_INPUT_UINPUT`), and a patch
-routing the cursor plane through EGL because the cursor buffer lives in nvmap and `mmap`
-returns `ENOSYS`. The patch is [`patches/libdrmtap-cursor-egl-fallback.patch`](../patches/libdrmtap-cursor-egl-fallback.patch).
+## DMA-BUF handoff
 
-## Wayland primitives, version map
+Synthetic Linux `udmabuf`, XR24, one plane, tight pitch. [Metadata client](../crates/kms/examples/frames.rs) and [kernel test](../crates/kms/src/stream/tests.rs).
 
-| Primitive | Needs | Dialog |
-|---|---|---|
-| portal ScreenCast `restore_token` | [xdg-desktop-portal 1.12](https://github.com/flatpak/xdg-desktop-portal/pull/638), xdp-gnome 42 | once |
-| portal RemoteDesktop `restore_token` | xdp 1.18, [xdp-gnome 45](https://github.com/GNOME/xdg-desktop-portal-gnome/blob/main/NEWS) | once |
-| portal `ConnectToEIS` ([libei](https://gitlab.freedesktop.org/libinput/libei)) | [mutter 45](https://bugs.debian.org/1050241), xdp-gnome 45 | once |
-| Mutter private RemoteDesktop / ScreenCast | GNOME 3.26+ | none, private |
-| `org.gnome.Shell.Screenshot` | allowlisted names only since 41 | n/a |
-| [gnome-remote-desktop headless login](https://release.gnome.org/46/) | GNOME 46 | none, RDP auth |
-| KWin [`ScreenShot2` + `EIS.RemoteDesktop`](https://github.com/isac322/kwin-mcp) | Plasma 6 | none |
-| [wlr-screencopy](https://www.mankier.com/1/wayvnc) + [virtual pointer/keyboard](https://github.com/niri-wm/niri/pull/4548) | wlroots, niri | none |
-| DRM/KMS + uinput | CAP_SYS_ADMIN, `/dev/uinput` | none, any compositor |
+| Input | Pixel bytes | Header including length | Descriptor | ACK |
+|---|---:|---:|---:|---:|
+| 3840×2160 | 33,177,600 | 285 B | 1 | 1 B |
+| 7680×4320 | 132,710,400 | 285 B | 1 | 1 B |
 
-## Community projects, ranked by relevance
+Header size varies with metadata. These runs used no render-node path. Physical GPU and encoder costs depend on the buffer layout and import path.
 
-1. **[agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux)** (Rust,
-   MIT; vendored in [codex-desktop-linux](https://github.com/ilysenko/codex-desktop-linux)).
-   The most serious Linux implementation: MCP, AT-SPI snapshots, a uinput absolute pointer,
-   ydotool, xdotool, a thorough `doctor`. Capture chain is GNOME Shell D-Bus, a shell
-   extension, the portal, then `gnome-screenshot`; no PipeWire, no DRM. The extension is
-   ESM and declares Shell 45-50, so on 42 it degrades to `gnome-screenshot`. kmscua's
-   absolute-pointer design comes from its `abs_pointer.rs`.
-2. **[deskwright](https://github.com/tristanmuzzu/deskwright)** (Apache-2.0). GNOME-only
-   MCP: AT-SPI, a shell extension for screenshots and windows, the private Mutter
-   RemoteDesktop API for input, optional headless `gnome-shell --headless` sessions.
-3. **[kwin-mcp](https://github.com/isac322/kwin-mcp)** (MIT). The KDE Plasma 6 equivalent:
-   `org.kde.KWin.EIS.RemoteDesktop`, `ScreenShot2`, AT-SPI, isolated `kwin_wayland --virtual`
-   sessions.
-4. **[RustDesk unattended Wayland](https://rustdesk.com/blog/unattended-remote-access-wayland)**
-   (AGPL-3.0, [merged 2026-08](https://github.com/rustdesk/rustdesk/discussions/15417)). Not
-   portals, not mutter: the root `--service` reads the KMS scanout via
-   [libdrmtap](https://github.com/fxd0h/libdrmtap) (MIT) and ships the dma-buf over a
-   unix socket, the user `--server` EGL-detiles on a render node, input is uinput. Works
-   at the greeter. kmscua lifts the design, links libdrmtap directly, and rewrites the
-   uinput side; nothing from RustDesk's source is copied.
-5. **[Cua Driver](https://cua.ai/docs/explanation/linux-and-wayland)**
-   ([trycua/cua](https://github.com/trycua/cua)). AT-SPI + XTEST + a painted cursor; native
-   Wayland behind a preview flag, mutation refused on GNOME/KDE Wayland except a validated
-   Sway config.
-6. **[open-codex-computer-use](https://github.com/iFurySt/open-codex-computer-use)**. The
-   macOS Swift server is the product; the Linux runtime is a Go shim spawning Python per
-   call with GDK root capture, which is black on Wayland.
-7. **[oh-my-pi](https://github.com/can1357/oh-my-pi) `computer` tool**. Rust natives: X11 via
-   RandR/XTEST, Wayland via the portal RemoteDesktop plus libei, PipeWire capture compiled
-   out of release builds. Off by default. A kmscua backend for `pi-natives` would make it
-   work on Wayland.
-8. **[Grok Bot](https://cursor.com/docs/grok-bot)** (xAI + Cursor). Computer use runs in a
-   cloud Debian VM per bot; the local machine only gets approved shell. A UX reference,
-   not a backend.
-9. **[Bytebot](https://github.com/bytebot-ai/bytebot)**, [OSWorld](https://github.com/xlang-ai/OSWorld),
-   [Agent S](https://github.com/simular-ai/agent-s), [UI-TARS desktop](https://github.com/bytedance/UI-TARS-desktop),
-   [Open Interpreter](https://github.com/openinterpreter/openinterpreter),
-   [Self-Operating Computer](https://github.com/OthersideAI/self-operating-computer),
-   [OpenClaw](https://docs.openclaw.ai/nodes/computer-use): all X11 (Xvfb, xdotool or
-   pyautogui). Not Wayland.
+## Jetson Orin, 2026-09-22
 
-No vendor ships native Linux GUI control as of 2026-09:
-[OpenAI Codex computer use](https://learn.chatgpt.com/docs/computer-use) is macOS/Windows
-([Linux issue open](https://github.com/openai/codex/issues/42846)), Anthropic's
-[Claude Desktop Linux beta](https://support.claude.com/en/articles/10065433-install-claude-desktop)
-excludes computer use, and Cursor's Linux app runs the GUI in the cloud.
+Ubuntu 22.04, GNOME Shell 42.9, Wayland.
 
-## Why only `get_focused` from AT-SPI
+| Path | Result |
+|---|---|
+| Shell screenshot D-Bus | Access denied |
+| Screenshot portal | Cancelled without a foreground window |
+| RemoteDesktop and ScreenCast portals | New prompt per process |
+| Private Mutter D-Bus | 3840×2160 via PipeWire with input |
+| [AT-SPI](../crates/desktop/src/atspi.rs) | GTK, Qt and VTE focus. Missing canvas content and window-relative coordinates |
+| [libdrmtap](https://github.com/fxd0h/libdrmtap) and uinput | KMS capture through the lock screen and greeter |
 
-In the [OSWorld](https://arxiv.org/html/2404.07972v2) paper (2024) the accessibility
-tree more than doubled GPT-4V's success rate over screenshots (12.2% vs 5.3%). By 2026
-pixel-only agents score 60-70% on OSWorld-Verified and the leading entries do not read the
-tree. What pixels still miss is narrow: verbatim text (paths, numbers, what was just
-typed), caret position, and which app owns the active window. That is one read-only
-call, ~150-300 ms on this machine, so that is the tool. The tree as an action space is
-skipped: Claude is trained on pixels, Codex on the macOS AX grammar, and a Linux AT-SPI
-tree is a dialect neither has seen.
+Tegra needed an aarch64 build, an out-of-tree `uinput.ko` and the [EGL cursor fallback](../patches/libdrmtap-cursor-egl-fallback.patch) for nvmap buffers.
 
-## Image pipeline (measured)
+### 4K image processing
 
-The first version resized with `image::imageops::resize`, which was the whole screenshot
-budget. On a real 4K frame, one thread unless noted:
+Single thread unless indicated.
 
 | Step | Time |
 |---|---|
@@ -113,3 +66,7 @@ budget. On a real 4K frame, one thread unless noted:
 | [`jpeg-encoder`](https://github.com/vstroebel/jpeg-encoder) q85 from RGBA | 27 ms |
 
 [Current pixel pipeline](../crates/pixels/src/lib.rs) · [Vendor tool shapes](vendor-tool-shapes.md)
+
+## Design references
+
+[Absolute pointer](https://github.com/agent-sh/computer-use-linux) · [Split DRM capture](https://github.com/rustdesk/rustdesk/discussions/15417) · [GNOME](https://github.com/tristanmuzzu/deskwright) · [KWin](https://github.com/isac322/kwin-mcp) · [Linux computer use discussion](https://github.com/openai/codex/issues/42846)

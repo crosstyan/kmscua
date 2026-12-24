@@ -94,8 +94,7 @@ mean a surface outside the container tree has focus.
 - `cua mcp` pushes the layout at startup. After rearranging displays, run
   `cua layout`, compare `cua status` with the expected placement and take a
   fresh screenshot. `switch_display` selects a crop and does not confine a seat.
-- The Skydive activity monitor reacts to human
-  activity on the same physical seat.
+- The [activity monitor](../crates/cuad/src/server/activity.rs) reports human input on the same physical seat.
 
 ## Verification
 
