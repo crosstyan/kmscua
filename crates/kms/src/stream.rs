@@ -73,17 +73,18 @@ pub struct FrameHeader {
 }
 
 pub fn send_frame(mut socket: &UnixStream, header: &FrameHeader, fd: &OwnedFd) -> Result<()> {
-    let mut bytes = vec![0; 4];
-    serde_json::to_writer(&mut bytes, header)?;
-    let len = bytes.len() - 4;
-    ensure!(len <= MAX_HEADER, "stream frame header too long");
+    let mut bytes = [0; MAX_HEADER + 4];
+    let mut body = &mut bytes[4..];
+    serde_json::to_writer(&mut body, header).context("stream frame header too long")?;
+    let len = MAX_HEADER - body.len();
+    let bytes = &mut bytes[..4 + len];
     bytes[..4].copy_from_slice(&(len as u32).to_le_bytes());
 
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let rights = [fd.as_fd()];
     ensure!(control.push(SendAncillaryMessage::ScmRights(&rights)), "cannot attach scanout fd");
-    let sent = retry_on_intr(|| sendmsg(socket, &[IoSlice::new(&bytes)], &mut control, SendFlags::NOSIGNAL))
+    let sent = retry_on_intr(|| sendmsg(socket, &[IoSlice::new(bytes)], &mut control, SendFlags::NOSIGNAL))
         .context("send stream frame")?;
     ensure!(sent > 0, "stream socket closed while sending");
     socket.write_all(&bytes[sent..]).context("finish stream frame")

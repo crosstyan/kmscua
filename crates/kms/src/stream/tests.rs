@@ -81,6 +81,18 @@ fn bad_frames_close_all_fds() -> Result<()> {
 }
 
 #[test]
+fn oversized_metadata_sends_nothing() -> Result<()> {
+    let (server, client) = UnixStream::pair()?;
+    let fd = std::fs::File::open("/dev/null")?.into();
+    let mut huge = frame(1);
+    huge.render_node = Some("x".repeat(MAX_HEADER));
+    assert!(send_frame(&server, &huge, &fd).is_err());
+    send_frame(&server, &frame(2), &fd)?;
+    assert_eq!(recv_frame(&client)?.0, frame(2));
+    Ok(())
+}
+
+#[test]
 fn abandoned_frame_disconnects_without_ack() -> Result<()> {
     let (mut server, client) = UnixStream::pair()?;
     crate::write_frame(&mut server, br#"{"ok":true}"#, &[])?;
