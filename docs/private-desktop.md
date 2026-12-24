@@ -19,8 +19,11 @@ Requires a C compiler, pkg-config, Wayland server headers and wlroots-0.20 match
 
 ```sh
 private-desktop/build-tablet
+KMSCUA_TEST_CUA=target/release/cua private-desktop/smoke --tablet
 KMSCUA_TEST_CUA=target/release/cua private-desktop/smoke --tablet --xwayland
 ```
+
+With PyQt6 installed both runs also check pressure, tilt, release and eraser events from MCP in a [Qt canvas](../private-desktop/tablet_probe.py). GTK 4 on Xwayland reported clicks without stylus axes in the same setup.
 
 ### Rebelle on GNOME
 

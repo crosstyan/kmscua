@@ -3,6 +3,10 @@
 import argparse
 import base64
 import io
+import sys
+from contextlib import contextmanager
+from importlib.util import find_spec
+from itertools import count
 import json
 import os
 import select
@@ -93,10 +97,24 @@ def check_mcp(cua, directory, tablet, control):
         cli("screenshot", "-o", path, "--region", "305,281,287,139", "--jpeg")
         assert path.read_bytes().startswith(b"\xff\xd8")
 
+    with mcp(cua, directory, tablet) as call:
+        result = call("wait_for_stable", region=[60, 60, 24, 12], quiet_ms=30)
+        assert result["content"][0]["text"].startswith("settled"), result
+        call("computer_batch", actions=[
+            dict(action="click", x=240, y=177),
+            dict(action="press_key", key="ctrl+a"),
+            dict(action="type_text", text="MCP"),
+            dict(action="press_key", key="Return"),
+        ])
+
+@contextmanager
+def mcp(cua, directory, tablet):
     with subprocess.Popen(
         [cua, "--private", directory, "mcp"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as server:
+        ids = count(1)
+
         def rpc(method, params, ident=None):
             req = dict(jsonrpc="2.0", method=method, params=params)
             if ident is not None:
@@ -109,28 +127,23 @@ def check_mcp(cua, directory, tablet, control):
             assert response.get("id") == ident and "result" in response, response
             return response["result"]
 
+        def call(name, **arguments):
+            result = rpc("tools/call", dict(name=name, arguments=arguments), next(ids))
+            assert not result.get("isError"), result
+            return result
+
         try:
             rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                   clientInfo=dict(name="smoke", version="1")), 1)
+                                   clientInfo=dict(name="smoke", version="1")), next(ids))
             rpc("notifications/initialized", {})
-            names = {t["name"] for t in rpc("tools/list", {}, 2)["tools"]}
+            names = {t["name"] for t in rpc("tools/list", {}, next(ids))["tools"]}
             assert {"click", "press_key", "type_text", "computer_batch"} <= names
             assert names.isdisjoint({"left_mouse_down", "left_mouse_up", "hold_key"})
             assert {n for n in names if n.startswith("pen_")} == ({"pen_click", "pen_stroke"} if tablet else set())
-            result = rpc("tools/call", dict(name="screenshot", arguments={"max_side":480}), 3)
+            result = call("screenshot", max_side=480)
             frame = base64.b64decode(result["content"][0]["data"])
             assert struct.unpack(">II", frame[16:24]) == (480, 360)
-            wait = dict(name="wait_for_stable", arguments={"region":[60,60,24,12], "quiet_ms":30})
-            result = rpc("tools/call", wait, 5)
-            assert result["content"][0]["text"].startswith("settled"), result
-            actions = [
-                dict(action="click", x=240, y=177),
-                dict(action="press_key", key="ctrl+a"),
-                dict(action="type_text", text="MCP"),
-                dict(action="press_key", key="Return"),
-            ]
-            result = rpc("tools/call", dict(name="computer_batch", arguments=dict(actions=actions)), 4)
-            assert not result.get("isError"), result
+            yield call
             server.stdin.close()
             assert server.wait(timeout=5) == 0
         finally:
@@ -162,7 +175,7 @@ def test(directory, tablet, xwayland):
                 raise AssertionError(f"expected {want!r}, received {row}")
             time.sleep(0.02)
 
-    env = dict(
+    launch_env = dict(
         os.environ,
         WAYLAND_DISPLAY="/invalid/display",
         DISPLAY=":999",
@@ -176,8 +189,8 @@ def test(directory, tablet, xwayland):
         cmd.append("--xwayland")
     cmd.append("--")
     if xwayland:
-        cmd.extend(["env", "GDK_BACKEND=x11"])
-    p = subprocess.Popen([*cmd, HERE / "demo"], env=env)
+        cmd.extend(["env", "GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb"])
+    p = subprocess.Popen([*cmd, HERE / "demo"], env=launch_env)
     try:
         info = json.loads(control("wait"))
         expected = {"width": 960, "height": 720, "backend": "sway"}
@@ -208,7 +221,8 @@ def test(directory, tablet, xwayland):
         if xwayland:
             control(*guard, "click", "480", "355")
             time.sleep(0.2)
-        if cua := os.environ.get("KMSCUA_TEST_CUA"):
+        cua = os.environ.get("KMSCUA_TEST_CUA")
+        if cua:
             check_mcp(cua, directory, tablet, control)
             title("Saved: MCP")
             control(*guard, "key", "ctrl+a")
@@ -247,6 +261,25 @@ def test(directory, tablet, xwayland):
     assert not Path(f"/proc/{pid}").exists()
     control("info", fail=True)
     print("Passed: private sockets, focus guard, PNG, typing, pointer, bounds and teardown")
+
+    if tablet and cua and find_spec("PyQt6"):
+        probe = subprocess.Popen([*cmd, sys.executable, HERE / "tablet_probe.py"], env=launch_env)
+        try:
+            control("wait")
+            title("Tablet probe")
+            with mcp(cua, directory, True) as call:
+                call("pen_stroke", points=[
+                    dict(x=55, y=60, pressure=0.3, tilt_x=-30, tilt_y=20),
+                    [85, 64, 0.65],
+                    dict(x=110, y=80, pressure=0.9, tilt_x=15, tilt_y=-10),
+                ], smooth=True, duration=0.25)
+                title("Pen (110, 120, 0.3, -30, 20) 0.9 (220, 160, 0.0, 15, -10)")
+                call("computer_batch", actions=[dict(action="pen_click", x=90, y=100, pressure=0.8, eraser=True)])
+                title("Eraser (180, 200, 0.8, 0, 0) 0.8 (180, 200, 0.0, 0, 0)")
+        finally:
+            probe.terminate()
+            probe.wait(timeout=6)
+        print("Passed: scaled MCP pen pressure, tilt, release and eraser in Qt")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")
