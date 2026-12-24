@@ -94,7 +94,7 @@ Launch from the target session. Wayland, clipboard and accessibility use the cal
 | `wait_for_change`, `wait_for_stable` | Optional `[x,y,width,height]` |
 | `scroll` | Signed wheel ticks, positive right and down |
 | `pen_click`, `pen_stroke` | Tablet only. One stroke per pen lift. Pressure 0–1, tilt −64…63, duration in seconds |
-| `cua` CLI | Native desktop pixels, independent of MCP scaling |
+| `cua screenshot --region x,y,w,h` | Native desktop pixels, independent of MCP scaling |
 
 `computer_batch` stops at the first failure. Example for a focused editor after `screenshot`
 
@@ -119,6 +119,7 @@ Launch from the target session. Wayland, clipboard and accessibility use the cal
 |---|---|
 | `live`, `decide`, `providers`, Go worker | Harness + MCP |
 | `--tools` profiles | One Sky-style schema across backends |
+| Native input subcommands | MCP actions or [typed daemon requests](docs/clients.md) |
 | `xcua` and built-in Xvfb lifecycle | `cua --x11 env mcp` |
 | Recording, replay, timeline tools, Jetson encoder | External clients can import [DMA-BUFs](docs/clients.md#dma-buf) |
 | `cua skydive` and GNOME overlay | Separate local `kmscua-skydive` project |

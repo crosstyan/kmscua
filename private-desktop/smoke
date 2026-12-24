@@ -55,7 +55,22 @@ def check_tablet(directory, control, title, guard):
     assert time.monotonic() - before < 3
     print("Passed: tablet validation, pacing, disconnect cleanup and eraser tap")
 
-def check_mcp(cua, directory, tablet):
+def check_mcp(cua, directory, tablet, control):
+    def cli(*args, fail=False):
+        r = subprocess.run([cua, "--private", directory, *args], capture_output=True, timeout=6)
+        assert (r.returncode != 0) == fail, r
+        return r.stderr if fail else r.stdout
+
+    assert json.loads(cli("status"))["pointer_device"] == "private-sway-pointer"
+    assert json.loads(cli("displays"))[0]["name"] == "SWAY-1"
+    assert json.loads(control("focus"))["title"].encode() in cli("focused")
+    for action in ("layout", "wake"):
+        assert b"requires cuad" in cli(action, fail=True)
+    with tempfile.TemporaryDirectory() as out:
+        path = Path(out) / "shot.png"
+        cli("screenshot", "-o", path, "--max-side", "160")
+        assert struct.unpack(">II", path.read_bytes()[16:24]) == (160, 120)
+
     with subprocess.Popen(
         [cua, "--private", directory, "mcp"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
@@ -169,7 +184,7 @@ def test(directory, tablet, xwayland):
             control(*guard, "click", "480", "355")
             time.sleep(0.2)
         if cua := os.environ.get("KMSCUA_TEST_CUA"):
-            check_mcp(cua, directory, tablet)
+            check_mcp(cua, directory, tablet, control)
             title("Saved: MCP")
             control(*guard, "key", "ctrl+a")
         control(*guard, "type", "hello")

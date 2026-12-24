@@ -497,14 +497,14 @@ impl Backend for PrivateDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::thread;
 
     struct MockPrivate {
-        dir: PathBuf,
+        dir: tempfile::TempDir,
         stop: Arc<AtomicBool>,
         commands: Arc<Mutex<Vec<Vec<String>>>>,
         handle: Option<thread::JoinHandle<()>>,
@@ -516,16 +516,10 @@ mod tests {
         }
 
         fn with_tablet(width: u32, height: u32, tablet: bool) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "kmscua-priv-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            let sock = dir.join("control.sock");
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
 
@@ -609,14 +603,13 @@ mod tests {
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
     #[test]
     fn private_pen_sends_one_validated_timeline() -> Result<()> {
         let mock = MockPrivate::with_tablet(320, 200, true);
-        let desk = PrivateDesktop::open(&mock.dir)?;
+        let desk = PrivateDesktop::open(mock.dir.path())?;
         assert!(desk.supports_pen());
         assert!(!desk.status().pen_device.is_empty());
         let p = PenPoint { x: 2, y: 3, pressure: 0.25, tilt_x: 1, tilt_y: -3 };
@@ -641,7 +634,7 @@ mod tests {
     #[test]
     fn backend_status_displays_cursor_input_screenshot_and_focus() -> Result<()> {
         let mock = MockPrivate::start(320, 200);
-        let desk = PrivateDesktop::open(&mock.dir)?;
+        let desk = PrivateDesktop::open(mock.dir.path())?;
         assert!(desk.types_unicode());
         assert!(desk.handedness().is_some_and(|h| !h.swapped));
 

@@ -31,5 +31,8 @@ wayland-client = { version = "0.31.15", optional = true }
 rustix = { version = "1", features = ["event"], optional = true }
 xkbcommon-dl = { version = "0.4", optional = true }
 
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
 kmscua-buildinfo = { path = "../buildinfo" }

@@ -34,7 +34,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sy
 [dev-dependencies]
 x11rb = "0.13"
 xkeysym = "0.2"
-tempfile = "3"
 
 [build-dependencies]
 kmscua-buildinfo = { path = "../buildinfo" }
