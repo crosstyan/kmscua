@@ -124,7 +124,9 @@ impl Session {
             return Ok(());
         }
         let (kind, code) = match control {
-            Control::Key(code) => (if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT }, code),
+            Control::Key(code) => {
+                (if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT }, code)
+            }
             Control::Button(code) => {
                 (if down { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT }, code)
             }
@@ -166,7 +168,9 @@ impl Session {
         }
         let child = self.conn.query_pointer(self.root)?.reply()?.child;
         if child != x11rb::NONE && !self.conn.get_window_attributes(child)?.reply()?.override_redirect {
-            self.conn.set_input_focus(xproto::InputFocus::POINTER_ROOT, child, x11rb::CURRENT_TIME)?.check()?;
+            self.conn
+                .set_input_focus(xproto::InputFocus::POINTER_ROOT, child, x11rb::CURRENT_TIME)?
+                .check()?;
         }
         Ok(())
     }
@@ -191,7 +195,10 @@ impl Session {
     }
 
     fn type_text(&mut self, text: &str, delay: u32) -> Result<()> {
-        ensure!(!text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')), "invalid control character");
+        ensure!(
+            !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')),
+            "invalid control character"
+        );
         let mut symbols = text
             .chars()
             .map(|c| match c {
@@ -287,7 +294,8 @@ impl Session {
             Request::Scroll { x, y, dx, dy, modifiers } => {
                 self.chord(modifiers)?;
                 self.move_to(*x, *y)?;
-                for (ticks, code) in [(*dx, if *dx > 0 { 7 } else { 6 }), (*dy, if *dy > 0 { 5 } else { 4 })] {
+                for (ticks, code) in [(*dx, if *dx > 0 { 7 } else { 6 }), (*dy, if *dy > 0 { 5 } else { 4 })]
+                {
                     for _ in 0..ticks.unsigned_abs().min(100) {
                         self.set(Control::Button(code), true)?;
                         self.set(Control::Button(code), false)?;

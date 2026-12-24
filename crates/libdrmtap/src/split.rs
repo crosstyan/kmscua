@@ -13,10 +13,7 @@ pub struct ExportedFrame {
 }
 
 fn invalid(message: &str) -> Error {
-    Error {
-        code: -libc::EINVAL,
-        message: message.into(),
-    }
+    Error { code: -libc::EINVAL, message: message.into() }
 }
 
 fn with_fd(desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc {
@@ -38,19 +35,13 @@ fn with_fd(desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc {
 impl DrmTap {
     pub fn render_node(&self) -> Option<String> {
         let node = unsafe { ffi::drmtap_render_node(self.ctx) };
-        (!node.is_null()).then(|| {
-            unsafe { CStr::from_ptr(node) }
-                .to_string_lossy()
-                .into_owned()
-        })
+        (!node.is_null()).then(|| unsafe { CStr::from_ptr(node) }.to_string_lossy().into_owned())
     }
 
     pub fn export(&mut self) -> Result<ExportedFrame> {
         let mut desc = unsafe { std::mem::zeroed::<ffi::drmtap_dmabuf_desc>() };
         let mut raw = unsafe { std::mem::zeroed::<ffi::drmtap_frame_info>() };
-        check(self.ctx, unsafe {
-            ffi::drmtap_grab_desc(self.ctx, &mut desc, &mut raw)
-        })?;
+        check(self.ctx, unsafe { ffi::drmtap_grab_desc(self.ctx, &mut desc, &mut raw) })?;
         let frame = Frame { ctx: self.ctx, raw };
         if desc.dma_buf_fd < 0 || desc.dma_buf_fd != frame.dma_buf_fd() {
             return Err(invalid("no transferable DMA-BUF"));
@@ -68,12 +59,9 @@ impl DrmTap {
             hdr_max_nits: desc.hdr_max_nits,
         };
         desc.plane_bytes().map_err(invalid)?;
-        let fd = unsafe { BorrowedFd::borrow_raw(frame.dma_buf_fd()) }
-            .try_clone_to_owned()
-            .map_err(|e| Error {
-                code: -e.raw_os_error().unwrap_or(libc::EIO),
-                message: format!("duplicate DMA-BUF: {e}"),
-            })?;
+        let fd = unsafe { BorrowedFd::borrow_raw(frame.dma_buf_fd()) }.try_clone_to_owned().map_err(|e| {
+            Error { code: -e.raw_os_error().unwrap_or(libc::EIO), message: format!("duplicate DMA-BUF: {e}") }
+        })?;
         Ok(ExportedFrame { desc, fd })
     }
 }
@@ -94,15 +82,11 @@ impl RenderContext {
                 CString::new(path).map_err(|_| invalid("invalid render node"))
             })
             .transpose()?;
-        let ctx =
-            unsafe { ffi::drmtap_open_render(node.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
+        let ctx = unsafe { ffi::drmtap_open_render(node.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
         if ctx.is_null() {
             check(ctx, -1)?;
         }
-        Ok(Self {
-            ctx,
-            pixels: Vec::new(),
-        })
+        Ok(Self { ctx, pixels: Vec::new() })
     }
 
     pub fn convert(&mut self, desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> Result<Pixels<'_>> {
@@ -127,10 +111,7 @@ impl RenderContext {
             || out.height != desc.height
             || out.stride < desc.width * 4
             || out.stride > desc.pitches[0]
-            || !matches!(
-                &out.format.to_le_bytes(),
-                b"XR24" | b"AR24" | b"XB24" | b"AB24"
-            )
+            || !matches!(&out.format.to_le_bytes(), b"XR24" | b"AR24" | b"XB24" | b"AB24")
         {
             return Err(invalid("invalid converted frame"));
         }
@@ -153,8 +134,8 @@ impl Drop for RenderContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsFd;
     use std::fs::File;
+    use std::os::fd::AsFd;
 
     fn example() -> DmaBufDesc {
         DmaBufDesc {
@@ -194,42 +175,15 @@ mod tests {
     #[test]
     fn rejects_invalid_geometry_before_allocating() {
         for desc in [
-            DmaBufDesc {
-                num_planes: 0,
-                ..example()
-            },
-            DmaBufDesc {
-                num_planes: 5,
-                ..example()
-            },
-            DmaBufDesc {
-                width: u32::MAX,
-                ..example()
-            },
-            DmaBufDesc {
-                height: 0,
-                ..example()
-            },
-            DmaBufDesc {
-                pitches: [u32::MAX; 4],
-                ..example()
-            },
-            DmaBufDesc {
-                pitches: [100; 4],
-                ..example()
-            },
-            DmaBufDesc {
-                pitches: [8193; 4],
-                ..example()
-            },
-            DmaBufDesc {
-                format: u32::from_le_bytes(*b"XR4H"),
-                ..example()
-            },
-            DmaBufDesc {
-                format: 0,
-                ..example()
-            },
+            DmaBufDesc { num_planes: 0, ..example() },
+            DmaBufDesc { num_planes: 5, ..example() },
+            DmaBufDesc { width: u32::MAX, ..example() },
+            DmaBufDesc { height: 0, ..example() },
+            DmaBufDesc { pitches: [u32::MAX; 4], ..example() },
+            DmaBufDesc { pitches: [100; 4], ..example() },
+            DmaBufDesc { pitches: [8193; 4], ..example() },
+            DmaBufDesc { format: u32::from_le_bytes(*b"XR4H"), ..example() },
+            DmaBufDesc { format: 0, ..example() },
         ] {
             assert!(desc.plane_bytes().is_err());
         }
@@ -237,12 +191,7 @@ mod tests {
 
     #[test]
     fn disallows_arbitrary_paths() {
-        for node in [
-            "/dev/null",
-            "/dev/dri/renderD",
-            "/dev/dri/renderD123/../card0",
-            "/dev/dri/renderD0\0",
-        ] {
+        for node in ["/dev/null", "/dev/dri/renderD", "/dev/dri/renderD123/../card0", "/dev/dri/renderD0\0"] {
             assert!(RenderContext::open(Some(node)).is_err());
         }
     }
@@ -251,10 +200,7 @@ mod tests {
     fn conversion_rejects_non_dmabuf_and_keeps_fd_owned_by_caller() {
         let ctx = unsafe { ffi::drmtap_open_render(c"/dev/null".as_ptr()) };
         assert!(!ctx.is_null());
-        let mut renderer = RenderContext {
-            ctx,
-            pixels: Vec::new(),
-        };
+        let mut renderer = RenderContext { ctx, pixels: Vec::new() };
         let fd: OwnedFd = File::open("/dev/null").unwrap().into();
         let err = renderer.convert(&example(), fd.as_fd()).unwrap_err();
         assert_eq!(err.code, -libc::EINVAL);

@@ -65,26 +65,36 @@ fn encode(bytes: &[u8], w: u32, h: u32, format: ImageFormat, quality: Option<u8>
     Ok(buf)
 }
 
-pub fn downscale_to<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, max_side: u32) -> Result<RgbaImage> {
+pub fn downscale_to<B: Deref<Target = [u8]>>(
+    src: &ImageBuffer<Rgba<u8>, B>,
+    max_side: u32,
+) -> Result<RgbaImage> {
     let (w, h) = src.dimensions();
     let side = w.max(h);
     let max_side = max_side.min(side);
-    let scale = |v| ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32;
+    let scale =
+        |v| ((u64::from(v) * u64::from(max_side) + u64::from(side / 2)) / u64::from(side)).max(1) as u32;
     let (width, height) = (scale(w), scale(h));
     let mut out = RgbaImage::new(width, height);
     resize_into(src, &mut out, Rect { x: 0, y: 0, width, height })?;
     Ok(out)
 }
 
-pub fn resize_into<B: Deref<Target = [u8]>>(src: &ImageBuffer<Rgba<u8>, B>, out: &mut RgbaImage, dest: Rect) -> Result<()> {
+pub fn resize_into<B: Deref<Target = [u8]>>(
+    src: &ImageBuffer<Rgba<u8>, B>,
+    out: &mut RgbaImage,
+    dest: Rect,
+) -> Result<()> {
     use fast_image_resize as fr;
     let (sw, sh) = src.dimensions();
     let Rect { x, y, width, height } = dest;
     anyhow::ensure!(width > 0 && height > 0, "empty resize target");
     let input = fr::images::ImageRef::new(sw, sh, src.as_raw(), fr::PixelType::U8x4)?;
-    let mut image = fr::images::Image::from_slice_u8(out.width(), out.height(), out.as_mut(), fr::PixelType::U8x4)?;
+    let mut image =
+        fr::images::Image::from_slice_u8(out.width(), out.height(), out.as_mut(), fr::PixelType::U8x4)?;
     let mut dst = fr::images::CroppedImageMut::new(&mut image, x.try_into()?, y.try_into()?, width, height)?;
-    let filter = if sw % width == 0 && sh % height == 0 { fr::FilterType::Box } else { fr::FilterType::Bilinear };
+    let filter =
+        if sw % width == 0 && sh % height == 0 { fr::FilterType::Box } else { fr::FilterType::Bilinear };
     let opts = fr::ResizeOptions::new().use_alpha(false).resize_alg(fr::ResizeAlg::Convolution(filter));
     static WORKERS: LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> = LazyLock::new(|| {
         let mut builder = rayon::ThreadPoolBuilder::new();

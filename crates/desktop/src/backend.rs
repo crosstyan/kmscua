@@ -12,7 +12,11 @@ pub trait Backend: Send + Sync {
 
     fn sample(&self, region: Option<Rect>) -> Result<image::RgbaImage> {
         let reply = self.call(&Request::Screenshot {
-            max_side: Some(SAMPLE_SIZE), format: ImageFormat::Png, quality: None, cursor: Some(false), region,
+            max_side: Some(SAMPLE_SIZE),
+            format: ImageFormat::Png,
+            quality: None,
+            cursor: Some(false),
+            region,
         })?;
         Ok(image::load_from_memory(&reply.payload)?.into_rgba8())
     }
@@ -24,7 +28,9 @@ pub trait Backend: Send + Sync {
 
     fn shutdown(&self) {}
 
-    fn supports_holds(&self) -> bool { true }
+    fn supports_holds(&self) -> bool {
+        true
+    }
 
     fn supports_pen(&self) -> bool {
         false
@@ -45,7 +51,9 @@ pub trait Backend: Send + Sync {
     fn doctor(&self, buttons: Option<Handedness>) -> String {
         let v = match self.call(&Request::Status).and_then(|r| r.data::<Status>()) {
             Ok(s) => serde_json::json!({ "daemon": s, "buttons": buttons }),
-            Err(e) => serde_json::json!({ "daemon": null, "daemon_error": format!("{e:#}"), "buttons": buttons }),
+            Err(e) => {
+                serde_json::json!({ "daemon": null, "daemon_error": format!("{e:#}"), "buttons": buttons })
+            }
         };
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }

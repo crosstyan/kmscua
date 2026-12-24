@@ -8,8 +8,13 @@ fn main() -> anyhow::Result<()> {
         let fourcc = h.desc.format.to_le_bytes();
         println!(
             "#{} {}×{} {} fd={} layout={} t={}µs",
-            h.seq, h.desc.width, h.desc.height, String::from_utf8_lossy(&fourcc),
-            frame.as_fd().as_raw_fd(), h.layout_rev, h.captured_us,
+            h.seq,
+            h.desc.width,
+            h.desc.height,
+            String::from_utf8_lossy(&fourcc),
+            frame.as_fd().as_raw_fd(),
+            h.layout_rev,
+            h.captured_us,
         );
         frame.ack()?;
     }

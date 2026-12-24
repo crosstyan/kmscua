@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use image::{GenericImage, RgbaImage};
-use kmscua_pixels::{clamp_rect, composite_cursor, finish, resize_into, Shot};
 use kmscua::{CursorInfo, DisplayInfo, ImageFormat, LayoutMonitor, Rect, ScreenshotInfo};
+use kmscua_pixels::{clamp_rect, composite_cursor, finish, resize_into, Shot};
 use libdrmtap::{Config, DrmTap};
 
 use crate::input::MotionTracker;
@@ -157,12 +157,8 @@ impl Capturer {
     fn apply_default(&mut self) {
         for (i, h) in self.heads.iter_mut().enumerate() {
             h.info.scale = 1.0;
-            h.info.desktop = (i == 0).then_some(Rect {
-                x: 0,
-                y: 0,
-                width: h.info.width,
-                height: h.info.height,
-            });
+            h.info.desktop =
+                (i == 0).then_some(Rect { x: 0, y: 0, width: h.info.width, height: h.info.height });
         }
         self.primary = 0;
         self.monitors.clear();
@@ -209,7 +205,10 @@ impl Capturer {
             self.heads
                 .iter()
                 .map(|h| match h.info.desktop {
-                    Some(r) => format!("{} at ({},{}) {}x{} x{:.3}", h.info.name, r.x, r.y, r.width, r.height, h.info.scale),
+                    Some(r) => format!(
+                        "{} at ({},{}) {}x{} x{:.3}",
+                        h.info.name, r.x, r.y, r.width, r.height, h.info.scale
+                    ),
                     None => format!("{} unplaced", h.info.name),
                 })
                 .collect::<Vec<_>>()
@@ -302,7 +301,9 @@ impl Capturer {
         let mut hidden: Option<CursorInfo> = None;
         for h in &mut self.heads {
             let Some(d) = h.info.desktop else { continue };
-            let Some(inter) = intersect(region, d) else { continue };
+            let Some(inter) = intersect(region, d) else {
+                continue;
+            };
             let (w, hgt) = (h.info.width, h.info.height);
             let fx = w as f64 / d.width as f64;
             let fy = hgt as f64 / d.height as f64;
@@ -375,9 +376,7 @@ impl Capturer {
 fn grab_native(tap: &mut DrmTap, name: &str, rect: Rect, img: &mut RgbaImage, at: (u32, u32)) -> Result<()> {
     let frame = tap.grab_mapped().map_err(|e| anyhow!("grab_mapped({name}): {e}"))?;
     let (fw, fh, stride) = (frame.width(), frame.height(), frame.stride() as usize);
-    let data = frame
-        .data()
-        .ok_or_else(|| anyhow!("grab_mapped returned no mapped data"))?;
+    let data = frame.data().ok_or_else(|| anyhow!("grab_mapped returned no mapped data"))?;
     let swap_rb = match frame.format() {
         FOURCC_XR24 | FOURCC_AR24 => true,
         FOURCC_XB24 | FOURCC_AB24 => false,
@@ -401,7 +400,7 @@ fn blit(data: &[u8], stride: usize, rect: Rect, swap: bool, dest: &mut RgbaImage
         let src = data[i..i + row_bytes].chunks_exact(4);
         let dst = out[j..j + row_bytes].chunks_exact_mut(4);
         for (d, s) in dst.zip(src) {
-            d.copy_from_slice(&[s[red], s[1], s[2-red], 255]);
+            d.copy_from_slice(&[s[red], s[1], s[2 - red], 255]);
         }
     }
 }
@@ -510,7 +509,12 @@ pub fn plan_layout(heads: &[HeadMode], monitors: &[LayoutMonitor]) -> Result<Pla
                 let m = &monitors[mi];
                 let r = |v: i64| (v as f64 * k).round() as i64;
                 if hi == primary {
-                    Rect { x: r(m.x as i64) as i32, y: r(m.y as i64) as i32, width: heads[hi].width, height: heads[hi].height }
+                    Rect {
+                        x: r(m.x as i64) as i32,
+                        y: r(m.y as i64) as i32,
+                        width: heads[hi].width,
+                        height: heads[hi].height,
+                    }
                 } else {
                     Rect {
                         x: r(m.x as i64) as i32,
@@ -536,14 +540,19 @@ pub fn connector_key(name: &str) -> String {
 fn union(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
     let mut acc: Option<(i64, i64, i64, i64)> = None;
     for r in rects {
-        let (x0, y0, x1, y1) = (r.x as i64, r.y as i64, r.x as i64 + r.width as i64, r.y as i64 + r.height as i64);
+        let (x0, y0, x1, y1) =
+            (r.x as i64, r.y as i64, r.x as i64 + r.width as i64, r.y as i64 + r.height as i64);
         acc = Some(match acc {
             None => (x0, y0, x1, y1),
             Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
         });
     }
-    acc.filter(|(x0, y0, x1, y1)| x1 > x0 && y1 > y0)
-        .map(|(x0, y0, x1, y1)| Rect { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
+    acc.filter(|(x0, y0, x1, y1)| x1 > x0 && y1 > y0).map(|(x0, y0, x1, y1)| Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    })
 }
 
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
@@ -551,7 +560,12 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let y0 = a.y.max(b.y) as i64;
     let x1 = (a.x as i64 + a.width as i64).min(b.x as i64 + b.width as i64);
     let y1 = (a.y as i64 + a.height as i64).min(b.y as i64 + b.height as i64);
-    (x1 > x0 && y1 > y0).then(|| Rect { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 })
+    (x1 > x0 && y1 > y0).then(|| Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    })
 }
 
 #[cfg(test)]

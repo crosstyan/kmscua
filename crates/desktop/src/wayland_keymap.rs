@@ -47,16 +47,15 @@ fn query_seat(requested: Option<&str>) -> Result<Option<TypingMap>> {
             return Ok(None);
         }
     };
-    let Some(text) = probe.keymap else { return Ok(None) };
+    let Some(text) = probe.keymap else {
+        return Ok(None);
+    };
     let Some(lib) = xkb::xkbcommon_option() else {
         ensure!(requested.is_none(), "libxkbcommon required with KMSCUA_WAYLAND_SEAT");
         log::warn!("libxkbcommon unavailable, using US key positions");
         return Ok(None);
     };
-    ensure!(
-        !probe.busy,
-        "Wayland modifiers are pressed or latched, release them before typing"
-    );
+    ensure!(!probe.busy, "Wayland modifiers are pressed or latched, release them before typing");
     Ok(Some(map_keys(lib, &text, probe.group, probe.locked)?))
 }
 
@@ -78,14 +77,15 @@ struct Probe {
 
 impl Probe {
     fn keyboard(&self, requested: Option<&str>) -> Result<&Seat> {
-        let mut matches = self.seats.values().filter(|seat| {
-            seat.keyboard && requested.is_none_or(|name| seat.name.as_deref() == Some(name))
-        });
+        let mut matches = self
+            .seats
+            .values()
+            .filter(|seat| seat.keyboard && requested.is_none_or(|name| seat.name.as_deref() == Some(name)));
         match (matches.next(), matches.next(), requested) {
             (Some(seat), None, _) => Ok(seat),
-            (_, _, Some(name)) => Err(anyhow!(
-                "expected one Wayland keyboard seat named {name:?} (KMSCUA_WAYLAND_SEAT)"
-            )),
+            (_, _, Some(name)) => {
+                Err(anyhow!("expected one Wayland keyboard seat named {name:?} (KMSCUA_WAYLAND_SEAT)"))
+            }
             _ => Err(anyhow!("expected one Wayland keyboard seat")),
         }
     }
@@ -157,7 +157,9 @@ impl Dispatch<wl_seat::WlSeat, u32> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(seat) = s.seats.get_mut(id) else { return };
+        let Some(seat) = s.seats.get_mut(id) else {
+            return;
+        };
         match event {
             wl_seat::Event::Name { name } => seat.name = Some(name),
             wl_seat::Event::Capabilities { capabilities } => {
@@ -188,13 +190,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Probe {
                 let mut text = vec![0; size as usize];
                 s.keymap = File::from(fd).read_exact_at(&mut text, 0).ok().map(|()| text);
             }
-            wl_keyboard::Event::Modifiers {
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-                ..
-            } => {
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 s.group = Some(group);
                 s.locked = mods_locked;
                 s.busy = mods_depressed != 0 || mods_latched != 0;
@@ -277,10 +273,7 @@ impl<'a> Keyboard<'a> {
                         continue;
                     };
                     if !altgr && base != 0 {
-                        result
-                            .plain
-                            .entry(ch)
-                            .or_insert(if shift { upper } else { base } as char);
+                        result.plain.entry(ch).or_insert(if shift { upper } else { base } as char);
                         if !shift && matches!(ch, 'v' | 'V') {
                             result.paste_key = Some(format!("ctrl+{}", base as char));
                         }
@@ -292,10 +285,7 @@ impl<'a> Keyboard<'a> {
                         };
                         let shift = if shift { "shift+" } else { "" };
                         let altgr = if altgr { "altgr+" } else { "" };
-                        result
-                            .chords
-                            .entry(ch)
-                            .or_insert_with(|| format!("{shift}{altgr}{name}"));
+                        result.chords.entry(ch).or_insert_with(|| format!("{shift}{altgr}{name}"));
                     }
                 }
             }
@@ -354,7 +344,9 @@ mod tests {
 
     #[test]
     fn groups_locks_and_paste() {
-        let Some(common) = map("us+de:2", None, 0) else { return };
+        let Some(common) = map("us+de:2", None, 0) else {
+            return;
+        };
         assert_eq!(common.plain.get(&'a'), Some(&'a'));
         assert!(!common.plain.contains_key(&'y'));
         let german = map("us+de:2", Some(1), 0).unwrap();
@@ -379,12 +371,7 @@ mod tests {
                 _ => panic!("unexpected request"),
             });
             Ok(Reply {
-                header: Header {
-                    ok: true,
-                    error: None,
-                    data: serde_json::Value::Null,
-                    bytes: 0,
-                },
+                header: Header { ok: true, error: None, data: serde_json::Value::Null, bytes: 0 },
                 payload: Vec::new(),
             })
         }
@@ -392,17 +379,16 @@ mod tests {
 
     #[test]
     fn ordered_runs() {
-        let Some(fr) = map("fr", Some(0), 0) else { return };
+        let Some(fr) = map("fr", Some(0), 0) else {
+            return;
+        };
         let fake = Fake::default();
         type_mapped(&fake, "aé1汉字@Z", Some(&fr), |_, text, chord| {
             fake.0.lock().unwrap().push(format!("paste {text} {chord}"));
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            *fake.0.lock().unwrap(),
-            ["keys q2!", "paste 汉字 ctrl+v", "combo altgr+0", "keys W"]
-        );
+        assert_eq!(*fake.0.lock().unwrap(), ["keys q2!", "paste 汉字 ctrl+v", "combo altgr+0", "keys W"]);
     }
 
     #[test]
@@ -446,9 +432,8 @@ mod tests {
             let seat = s.seats[&id].proxy.clone();
             Probe::event(s, &seat, event, &id, &conn, &qh);
         };
-        let keyboard = || wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
-        };
+        let keyboard =
+            || wl_seat::Event::Capabilities { capabilities: WEnum::Value(wl_seat::Capability::Keyboard) };
         let named = || wl_seat::Event::Name { name: "kmscua".into() };
 
         global(&mut probe, 1);

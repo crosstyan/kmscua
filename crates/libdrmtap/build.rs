@@ -6,7 +6,10 @@ fn main() {
     let body: String = std::fs::read_to_string(&src)
         .unwrap_or_else(|_| panic!("{} missing: git submodule update --init", src.display()))
         .lines()
-        .filter(|l| { let t = l.trim_start(); !(t.starts_with("#![") || t.starts_with("//!")) })
+        .filter(|l| {
+            let t = l.trim_start();
+            !(t.starts_with("#![") || t.starts_with("//!"))
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("wrapper.rs");

@@ -3,12 +3,12 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use anyhow::{bail, ensure, Context, Result};
 use crate::{Header, Rect, Request};
+use anyhow::{bail, ensure, Context, Result};
 use rustix::io::retry_on_intr;
 use rustix::net::{
-    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-    SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,23 +82,11 @@ pub fn send_frame(mut socket: &UnixStream, header: &FrameHeader, fd: &OwnedFd) -
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let rights = [fd.as_fd()];
-    ensure!(
-        control.push(SendAncillaryMessage::ScmRights(&rights)),
-        "cannot attach scanout fd"
-    );
-    let sent = retry_on_intr(|| {
-        sendmsg(
-            socket,
-            &[IoSlice::new(&bytes)],
-            &mut control,
-            SendFlags::NOSIGNAL,
-        )
-    })
-    .context("send stream frame")?;
+    ensure!(control.push(SendAncillaryMessage::ScmRights(&rights)), "cannot attach scanout fd");
+    let sent = retry_on_intr(|| sendmsg(socket, &[IoSlice::new(&bytes)], &mut control, SendFlags::NOSIGNAL))
+        .context("send stream frame")?;
     ensure!(sent > 0, "stream socket closed while sending");
-    socket
-        .write_all(&bytes[sent..])
-        .context("finish stream frame")
+    socket.write_all(&bytes[sent..]).context("finish stream frame")
 }
 
 pub fn recv_frame(mut socket: &UnixStream) -> Result<(FrameHeader, OwnedFd)> {
@@ -109,10 +97,7 @@ pub fn recv_frame(mut socket: &UnixStream) -> Result<(FrameHeader, OwnedFd)> {
     let msg = retry_on_intr(|| recvmsg(socket, &mut data, &mut control, RecvFlags::CMSG_CLOEXEC))
         .context("receive stream frame")?;
     ensure!(msg.bytes > 0, "stream ended");
-    ensure!(
-        !msg.flags.contains(ReturnFlags::CTRUNC),
-        "truncated stream control data"
-    );
+    ensure!(!msg.flags.contains(ReturnFlags::CTRUNC), "truncated stream control data");
     let mut fd = None;
     for item in control.drain() {
         let RecvAncillaryMessage::ScmRights(rights) = item else {
@@ -124,41 +109,24 @@ pub fn recv_frame(mut socket: &UnixStream) -> Result<(FrameHeader, OwnedFd)> {
         }
     }
     let fd = fd.context("missing scanout fd")?;
-    socket.read_exact(&mut len[msg.bytes..])
-        .context("read stream frame length")?;
+    socket.read_exact(&mut len[msg.bytes..]).context("read stream frame length")?;
     let size = u32::from_le_bytes(len) as usize;
-    ensure!(
-        (1..=MAX_HEADER).contains(&size),
-        "invalid stream header size {size}"
-    );
+    ensure!((1..=MAX_HEADER).contains(&size), "invalid stream header size {size}");
     let mut body = [0; MAX_HEADER];
-    socket
-        .read_exact(&mut body[..size])
-        .context("read stream frame header")?;
+    socket.read_exact(&mut body[..size]).context("read stream frame header")?;
     let header = serde_json::from_slice(&body[..size]).context("decode stream frame header")?;
     Ok((header, fd))
 }
 
 pub fn send_ack(mut socket: &UnixStream, fps: u8) -> Result<()> {
-    ensure!(
-        (1..=MAX_FPS).contains(&fps),
-        "invalid requested frame rate {fps}"
-    );
-    socket
-        .write_all(&[fps])
-        .context("send stream acknowledgement")
+    ensure!((1..=MAX_FPS).contains(&fps), "invalid requested frame rate {fps}");
+    socket.write_all(&[fps]).context("send stream acknowledgement")
 }
 
 pub fn recv_ack(mut socket: &UnixStream) -> Result<u8> {
     let mut rate = [0];
-    socket
-        .read_exact(&mut rate)
-        .context("read stream acknowledgement")?;
-    ensure!(
-        (1..=MAX_FPS).contains(&rate[0]),
-        "invalid requested frame rate {}",
-        rate[0]
-    );
+    socket.read_exact(&mut rate).context("read stream acknowledgement")?;
+    ensure!((1..=MAX_FPS).contains(&rate[0]), "invalid requested frame rate {}", rate[0]);
     Ok(rate[0])
 }
 
@@ -169,18 +137,12 @@ pub struct Stream {
 
 impl Stream {
     pub(super) fn start(mut socket: UnixStream, fps: u8) -> Result<Self> {
-        ensure!(
-            (1..=MAX_FPS).contains(&fps),
-            "invalid requested frame rate {fps}"
-        );
+        ensure!((1..=MAX_FPS).contains(&fps), "invalid requested frame rate {fps}");
         let json = serde_json::to_vec(&Request::Stream { fps })?;
         crate::write_frame(&mut socket, &json, &[])?;
         let reply: Header = serde_json::from_slice(&crate::read_json_frame(&mut socket)?)?;
         if !reply.ok {
-            bail!(
-                "cuad stream: {}",
-                reply.error.as_deref().unwrap_or("request rejected")
-            );
+            bail!("cuad stream: {}", reply.error.as_deref().unwrap_or("request rejected"));
         }
         ensure!(reply.bytes == 0, "unexpected payload in stream handshake");
         Ok(Self { socket, fps })

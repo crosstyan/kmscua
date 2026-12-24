@@ -2,9 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use atspi::connection::AccessibilityConnection;
-use atspi::proxy::{
-    accessible::AccessibleProxy, cache::CacheProxy, text::TextProxy, value::ValueProxy,
-};
+use atspi::proxy::{accessible::AccessibleProxy, cache::CacheProxy, text::TextProxy, value::ValueProxy};
 use atspi::{Interface, Role, State, StateSet};
 use futures_util::future::join_all;
 use zbus::proxy::CacheProperties;
@@ -49,7 +47,8 @@ impl Ui {
 
     async fn node(&self, bus: &str, path: &str) -> Result<Node> {
         let a = self.acc(bus, path).await?;
-        let (name, role, states, children) = tokio::join!(a.name(), a.get_role(), a.get_state(), a.get_children());
+        let (name, role, states, children) =
+            tokio::join!(a.name(), a.get_role(), a.get_state(), a.get_children());
         Ok(Node {
             bus: bus.to_owned(),
             path: path.to_owned(),
@@ -63,7 +62,9 @@ impl Ui {
     async fn apps(&self) -> Result<Vec<(Node, Vec<Node>)>> {
         let root = self.acc(REGISTRY, ROOT).await?;
         let refs = root.get_children().await.context("list applications")?;
-        let apps = join_all(refs.iter().filter_map(|r| r.name_as_str().map(|n| self.node(n, r.path_as_str())))).await;
+        let apps =
+            join_all(refs.iter().filter_map(|r| r.name_as_str().map(|n| self.node(n, r.path_as_str()))))
+                .await;
         let mut out = Vec::new();
         for app in apps.into_iter().flatten() {
             if app.children.is_empty() {
@@ -159,7 +160,9 @@ impl Ui {
         let Some((app, win)) = active else {
             let list: Vec<String> = apps
                 .iter()
-                .map(|(a, w)| format!("{} ({} window{})", a.name, w.len(), if w.len() == 1 { "" } else { "s" }))
+                .map(|(a, w)| {
+                    format!("{} ({} window{})", a.name, w.len(), if w.len() == 1 { "" } else { "s" })
+                })
                 .collect();
             return Ok(format!(
                 "No active window reports itself through AT-SPI (the focused app may not support accessibility). Apps on the bus with windows: {}",
@@ -175,7 +178,20 @@ impl Ui {
                 let states: Vec<String> = n
                     .states
                     .iter()
-                    .filter(|s| matches!(s, State::Editable | State::Checked | State::Selected | State::Expanded | State::Pressed | State::ReadOnly | State::Required | State::Invalid | State::Busy))
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            State::Editable
+                                | State::Checked
+                                | State::Selected
+                                | State::Expanded
+                                | State::Pressed
+                                | State::ReadOnly
+                                | State::Required
+                                | State::Invalid
+                                | State::Busy
+                        )
+                    })
                     .map(|s| s.to_string().to_lowercase())
                     .collect();
                 let disabled = !n.states.contains(State::Enabled) && !n.states.is_empty();
@@ -201,7 +217,9 @@ impl Ui {
                         .build()
                         .await
                     {
-                        if let (Ok(cur), Ok(lo), Ok(hi)) = (v.current_value().await, v.minimum_value().await, v.maximum_value().await) {
+                        if let (Ok(cur), Ok(lo), Ok(hi)) =
+                            (v.current_value().await, v.minimum_value().await, v.maximum_value().await)
+                        {
                             out.push_str(&format!("Value: {cur} (range {lo}..{hi})\n"));
                         }
                     }
@@ -219,7 +237,11 @@ impl Ui {
                         let sel = t.get_selection(0).await.ok().filter(|(s, e)| s != e);
                         if let Ok(text) = t.get_text(0, count).await {
                             let shown: String = text.chars().take(TEXT_LIMIT).collect();
-                            let more = if text.chars().count() > TEXT_LIMIT { format!(" … ({count} chars total)") } else { String::new() };
+                            let more = if text.chars().count() > TEXT_LIMIT {
+                                format!(" … ({count} chars total)")
+                            } else {
+                                String::new()
+                            };
                             out.push_str(&format!("Caret: {caret} of {count}"));
                             if let Some((s, e)) = sel {
                                 out.push_str(&format!(", selection {s}..{e}"));

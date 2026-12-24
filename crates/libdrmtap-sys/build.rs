@@ -22,10 +22,7 @@ fn main() {
     let root = repo_root();
     let sub = root.join("third_party/libdrmtap");
     if !sub.join("src/drmtap.c").exists() {
-        panic!(
-            "third_party/libdrmtap is empty: run `git submodule update --init` in {}",
-            root.display()
-        );
+        panic!("third_party/libdrmtap is empty: run `git submodule update --init` in {}", root.display());
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let work = out.join("libdrmtap");
@@ -68,7 +65,10 @@ fn main() {
     let ffi: String = std::fs::read_to_string(&ffi_src)
         .unwrap()
         .lines()
-        .filter(|l| { let t = l.trim_start(); !(t.starts_with("#![") || t.starts_with("//!")) })
+        .filter(|l| {
+            let t = l.trim_start();
+            !(t.starts_with("#![") || t.starts_with("//!"))
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     std::fs::write(out.join("ffi.rs"), ffi).unwrap();

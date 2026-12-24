@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::{
-    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent,
-    KeyCode, PropType, RelativeAxisCode, UinputAbsSetup,
+    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, PropType,
+    RelativeAxisCode, UinputAbsSetup,
 };
 use kmscua::{Button, Rect};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -27,11 +27,7 @@ pub fn device_names(seat: Option<&str>) -> (String, String, String) {
             format!("kmscua@{s} keyboard"),
             format!("kmscua@{s} pen"),
         ),
-        None => (
-            POINTER_NAME.to_string(),
-            KEYBOARD_NAME.to_string(),
-            PEN_NAME.to_string(),
-        ),
+        None => (POINTER_NAME.to_string(), KEYBOARD_NAME.to_string(), PEN_NAME.to_string()),
     }
 }
 
@@ -218,10 +214,7 @@ impl<D: Device> Input<D> {
 
     fn clamp(&self, x: i32, y: i32) -> (i32, i32) {
         let d = self.desktop;
-        (
-            x.clamp(d.x, d.x + d.width as i32 - 1),
-            y.clamp(d.y, d.y + d.height as i32 - 1),
-        )
+        (x.clamp(d.x, d.x + d.width as i32 - 1), y.clamp(d.y, d.y + d.height as i32 - 1))
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
@@ -315,8 +308,7 @@ impl<D: Device> Input<D> {
         if names.is_empty() {
             return f(self);
         }
-        let codes = keymap::parse_combo(names)
-            .ok_or_else(|| anyhow!("unknown modifier in {names:?}"))?;
+        let codes = keymap::parse_combo(names).ok_or_else(|| anyhow!("unknown modifier in {names:?}"))?;
         self.with_pressed(codes.into_iter().map(Control::Key), Duration::from_millis(12), f)
     }
 
@@ -338,22 +330,14 @@ impl<D: Device> Input<D> {
         Ok(())
     }
 
-    pub fn drag(
-        &mut self,
-        from: (i32, i32),
-        to: (i32, i32),
-        button: Button,
-        steps: u32,
-    ) -> Result<()> {
+    pub fn drag(&mut self, from: (i32, i32), to: (i32, i32), button: Button, steps: u32) -> Result<()> {
         self.move_to(from.0, from.1)?;
         self.pause(Duration::from_millis(self.tap_ms))?;
         self.with_pressed([Control::Button(button)], Duration::ZERO, |input| {
             input.pause(Duration::from_millis(60))?;
             let steps = i64::from(steps.clamp(1, 200));
             for i in 1..=steps {
-                let lerp = |a: i32, b: i32| {
-                    (i64::from(a) + (i64::from(b) - i64::from(a)) * i / steps) as i32
-                };
+                let lerp = |a: i32, b: i32| (i64::from(a) + (i64::from(b) - i64::from(a)) * i / steps) as i32;
                 input.move_to(lerp(from.0, to.0), lerp(from.1, to.1))?;
                 input.pause(Duration::from_millis(8))?;
             }
@@ -367,21 +351,13 @@ impl<D: Device> Input<D> {
         let (sx, sy) = (dx.signum(), dy.signum());
         for _ in 0..dx.unsigned_abs().min(50) {
             self.pointer
-                .emit(&[InputEvent::new_now(
-                    EventType::RELATIVE.0,
-                    RelativeAxisCode::REL_HWHEEL.0,
-                    sx,
-                )])
+                .emit(&[InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_HWHEEL.0, sx)])
                 .context("emit hwheel")?;
             self.pause(Duration::from_millis(15))?;
         }
         for _ in 0..dy.unsigned_abs().min(50) {
             self.pointer
-                .emit(&[InputEvent::new_now(
-                    EventType::RELATIVE.0,
-                    RelativeAxisCode::REL_WHEEL.0,
-                    -sy,
-                )])
+                .emit(&[InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_WHEEL.0, -sy)])
                 .context("emit wheel")?;
             self.pause(Duration::from_millis(15))?;
         }
@@ -398,8 +374,9 @@ impl<D: Device> Input<D> {
     pub fn type_text(&mut self, text: &str, delay_ms: u32) -> Result<()> {
         let delay = Duration::from_millis(delay_ms.max(4) as u64);
         for (i, ch) in text.chars().enumerate() {
-            let (code, shift) = keymap::char_to_key(ch)
-                .ok_or_else(|| anyhow!("cannot type {ch:?} at index {i}: not on the US keymap; paste it via the clipboard"))?;
+            let (code, shift) = keymap::char_to_key(ch).ok_or_else(|| {
+                anyhow!("cannot type {ch:?} at index {i}: not on the US keymap; paste it via the clipboard")
+            })?;
             let modifiers = shift.then_some(Control::Key(KeyCode::KEY_LEFTSHIFT.0));
             let keys = modifiers.into_iter().chain([Control::Key(code)]);
             self.with_pressed(keys, Duration::ZERO, |input| input.pause(delay))?;
@@ -411,11 +388,7 @@ impl<D: Device> Input<D> {
     pub fn wake(&mut self) -> Result<()> {
         self.pause(Duration::ZERO)?;
         self.pointer
-            .emit(&[InputEvent::new_now(
-                EventType::RELATIVE.0,
-                RelativeAxisCode::REL_WHEEL.0,
-                0,
-            )])
+            .emit(&[InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_WHEEL.0, 0)])
             .ok();
         let d = self.desktop;
         let cx = d.x + d.width as i32 / 2;
@@ -435,14 +408,10 @@ impl<D: Device> Input<D> {
 fn build_pointer(name: &str, desktop: Rect) -> Result<VirtualDevice> {
     let w = desktop.width.max(1) as i32;
     let h = desktop.height.max(1) as i32;
-    let abs_x = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_X,
-        AbsInfo::new(0, desktop.x, desktop.x + w - 1, 0, 0, 0),
-    );
-    let abs_y = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_Y,
-        AbsInfo::new(0, desktop.y, desktop.y + h - 1, 0, 0, 0),
-    );
+    let abs_x =
+        UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, desktop.x, desktop.x + w - 1, 0, 0, 0));
+    let abs_y =
+        UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, desktop.y, desktop.y + h - 1, 0, 0, 0));
     let buttons = AttributeSet::from_iter([
         KeyCode::BTN_LEFT,
         KeyCode::BTN_RIGHT,
@@ -450,8 +419,7 @@ fn build_pointer(name: &str, desktop: Rect) -> Result<VirtualDevice> {
         KeyCode::BTN_SIDE,
         KeyCode::BTN_EXTRA,
     ]);
-    let wheels =
-        AttributeSet::from_iter([RelativeAxisCode::REL_WHEEL, RelativeAxisCode::REL_HWHEEL]);
+    let wheels = AttributeSet::from_iter([RelativeAxisCode::REL_WHEEL, RelativeAxisCode::REL_HWHEEL]);
     let props = AttributeSet::from_iter([PropType::DIRECT]);
     VirtualDevice::builder()
         .context("uinput builder (is /dev/uinput present and writable?)")?
@@ -494,8 +462,7 @@ mod tests {
             }
             for event in events.iter().filter(|e| e.event_type() == EventType::KEY) {
                 self.keys.push((event.code(), event.value()));
-                if event.value() == 1
-                    && self.disconnect.as_ref().is_some_and(|(key, _)| *key == event.code())
+                if event.value() == 1 && self.disconnect.as_ref().is_some_and(|(key, _)| *key == event.code())
                 {
                     self.disconnect = None;
                 }
@@ -565,9 +532,8 @@ mod tests {
         input.button(Button::Right, true).unwrap();
         input.watch(Some(server));
         input.pointer.disconnect = Some((left, client));
-        let result = input.with_modifiers(&["alt".into(), "ctrl".into()], |i| {
-            i.drag((1, 2), (20, 30), Button::Left, 10)
-        });
+        let result = input
+            .with_modifiers(&["alt".into(), "ctrl".into()], |i| i.drag((1, 2), (20, 30), Button::Left, 10));
         assert!(result.is_err());
         assert_eq!(input.pointer.keys, [(right, 1), (left, 1), (left, 0)]);
         assert_eq!(input.keyboard.keys, [(alt, 1), (ctrl, 1), (ctrl, 0)]);
@@ -637,7 +603,8 @@ mod tests {
             let down = (EventType::KEY.0, KeyCode::BTN_TOUCH.0, 1);
             let contact = events.iter().position(|e| *e == down).unwrap();
             let hover = |axis: AbsoluteAxisCode| {
-                events[..contact].iter()
+                events[..contact]
+                    .iter()
                     .filter(|(t, c, _)| *t == EventType::ABSOLUTE.0 && *c == axis.0)
                     .map(|(_, _, v)| *v)
                     .collect::<Vec<_>>()
@@ -709,7 +676,8 @@ mod tests {
         pen.fail_once = Some((touch, 0));
         input.watch(Some(server));
         let p = PenPoint { x: 10, y: 20, pressure: 1.0, tilt_x: 0, tilt_y: 0 };
-        let err = input.pen_gesture(&[p, PenPoint { x: 90, ..p }], true, true, None, &["shift".into()])
+        let err = input
+            .pen_gesture(&[p, PenPoint { x: 90, ..p }], true, true, None, &["shift".into()])
             .unwrap_err();
         assert!(err.to_string().contains("client disconnected"));
         let pen = input.pen.as_ref().unwrap();

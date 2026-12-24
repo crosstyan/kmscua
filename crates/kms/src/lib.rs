@@ -98,9 +98,14 @@ pub enum Request {
     Ping,
     Status,
     Displays,
-    Stream { fps: u8 },
+    Stream {
+        fps: u8,
+    },
     ActivityWatch,
-    Guarded { layout_rev: u64, action: Box<Request> },
+    Guarded {
+        layout_rev: u64,
+        action: Box<Request>,
+    },
     Screenshot {
         #[serde(default)]
         max_side: Option<u32>,
@@ -331,10 +336,7 @@ pub struct Reply {
 
 impl Reply {
     pub fn ok(data: serde_json::Value, payload: Vec<u8>) -> Self {
-        Self {
-            header: Header { ok: true, error: None, data, bytes: payload.len() as u64 },
-            payload,
-        }
+        Self { header: Header { ok: true, error: None, data, bytes: payload.len() as u64 }, payload }
     }
 
     pub fn into_result(self) -> Result<Reply> {
@@ -343,9 +345,7 @@ impl Reply {
         } else {
             bail!(
                 "{}",
-                self.header
-                    .error
-                    .unwrap_or_else(|| "daemon returned an error without a message".into())
+                self.header.error.unwrap_or_else(|| "daemon returned an error without a message".into())
             )
         }
     }
@@ -363,10 +363,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(socket: impl AsRef<Path>) -> Self {
-        Self {
-            socket: socket.as_ref().to_path_buf(),
-            timeout: Duration::from_secs(20),
-        }
+        Self { socket: socket.as_ref().to_path_buf(), timeout: Duration::from_secs(20) }
     }
 
     pub fn from_env() -> Self {
@@ -384,7 +381,9 @@ impl Client {
 
     pub fn call(&self, req: &Request) -> Result<Reply> {
         match req {
-            Request::ActivityWatch => bail!("use Client::activity_watch for a dedicated connection"),
+            Request::ActivityWatch => {
+                bail!("use Client::activity_watch for a dedicated connection")
+            }
             Request::Stream { .. } => bail!("use Client::stream for a dedicated connection"),
             _ => {}
         }

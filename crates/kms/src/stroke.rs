@@ -32,14 +32,10 @@ pub fn sample_stroke(
     frames.push((Duration::ZERO, points[0]));
     let length = |pair: &[PenPoint]| {
         let [a, b] = [pair[0], pair[1]];
-        f64::from(a.x.abs_diff(b.x))
-            .hypot(f64::from(a.y.abs_diff(b.y)))
-            .max(12.0)
+        f64::from(a.x.abs_diff(b.x)).hypot(f64::from(a.y.abs_diff(b.y))).max(12.0)
     };
     let total: f64 = points.windows(2).map(length).sum();
-    let seconds = duration
-        .map(f64::from)
-        .unwrap_or_else(|| (total / 1500.0).clamp(0.04, 10.0));
+    let seconds = duration.map(f64::from).unwrap_or_else(|| (total / 1500.0).clamp(0.04, 10.0));
     let mut traveled = 0.0;
     for (i, pair) in points.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);
@@ -72,26 +68,12 @@ pub fn sample_stroke(
 mod tests {
     use super::*;
 
-    const START: PenPoint = PenPoint {
-        x: 0,
-        y: 0,
-        pressure: 0.0,
-        tilt_x: -60,
-        tilt_y: 60,
-    };
+    const START: PenPoint = PenPoint { x: 0, y: 0, pressure: 0.0, tilt_x: -60, tilt_y: 60 };
 
     #[test]
     fn smooth_path_hits_anchors_without_overshoot_or_timing_drift() {
-        let peak = PenPoint {
-            x: 60,
-            y: 80,
-            ..START
-        };
-        let end = PenPoint {
-            x: 180,
-            y: -80,
-            ..START
-        };
+        let peak = PenPoint { x: 60, y: 80, ..START };
+        let end = PenPoint { x: 180, y: -80, ..START };
         let mut last = Duration::ZERO;
         let mut curved = false;
         let mut anchors = Vec::new();
@@ -115,33 +97,17 @@ mod tests {
 
     #[test]
     fn stationary_tip_interpolates_pressure_and_tilt() {
-        let end = PenPoint {
-            pressure: 1.0,
-            tilt_x: 60,
-            tilt_y: -60,
-            ..START
-        };
-        let frames: Vec<_> = sample_stroke(&[START, end], true, Some(0.125))
-            .unwrap()
-            .into_iter()
-            .map(|(_, p)| p)
-            .collect();
-        assert!(frames.contains(&PenPoint {
-            pressure: 0.5,
-            tilt_x: 0,
-            tilt_y: 0,
-            ..START
-        }));
+        let end = PenPoint { pressure: 1.0, tilt_x: 60, tilt_y: -60, ..START };
+        let frames: Vec<_> =
+            sample_stroke(&[START, end], true, Some(0.125)).unwrap().into_iter().map(|(_, p)| p).collect();
+        assert!(frames.contains(&PenPoint { pressure: 0.5, tilt_x: 0, tilt_y: 0, ..START }));
         assert_eq!(frames.last(), Some(&end));
     }
 
     #[test]
     fn automatic_duration_is_bounded_for_dense_strokes() {
         let points: Vec<_> = (0..crate::MAX_PEN_POINTS)
-            .map(|i| PenPoint {
-                x: if i % 2 == 0 { 0 } else { 3840 },
-                ..START
-            })
+            .map(|i| PenPoint { x: if i % 2 == 0 { 0 } else { 3840 }, ..START })
             .collect();
         let mut last = Duration::ZERO;
         let frames = sample_stroke(&points, false, None).unwrap();

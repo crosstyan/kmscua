@@ -19,12 +19,7 @@ fn frame(seq: u64) -> FrameHeader {
             hdr_eotf: 0,
             hdr_max_nits: 0,
         },
-        region: Rect {
-            x: -8,
-            y: 0,
-            width: 8,
-            height: 4,
-        },
+        region: Rect { x: -8, y: 0, width: 8, height: 4 },
     }
 }
 
@@ -52,14 +47,8 @@ fn missing_fd_or_unexpected_eof() -> Result<()> {
     let (mut sender, receiver) = UnixStream::pair()?;
     sender.write_all(&[0])?;
     drop(sender);
-    assert!(recv_frame(&receiver)
-        .unwrap_err()
-        .to_string()
-        .contains("missing"));
-    assert!(recv_frame(&receiver)
-        .unwrap_err()
-        .to_string()
-        .contains("ended"));
+    assert!(recv_frame(&receiver).unwrap_err().to_string().contains("missing"));
+    assert!(recv_frame(&receiver).unwrap_err().to_string().contains("ended"));
     Ok(())
 }
 
@@ -70,12 +59,7 @@ fn reject_and_check_close(bytes: &[u8], count: usize) -> Result<()> {
     let mut control = SendAncillaryBuffer::new(&mut space);
     let rights = vec![fd.as_fd(); count];
     assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
-    sendmsg(
-        &sender,
-        &[IoSlice::new(bytes)],
-        &mut control,
-        SendFlags::NOSIGNAL,
-    )?;
+    sendmsg(&sender, &[IoSlice::new(bytes)], &mut control, SendFlags::NOSIGNAL)?;
     drop(sender);
     drop(fd);
     assert!(recv_frame(&receiver).is_err());
@@ -195,7 +179,12 @@ fn linear_dma_buf_reads_the_shared_plane_at_its_offset() -> Result<()> {
     use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
     use std::os::fd::{AsRawFd, FromRawFd};
     #[repr(C)]
-    struct Create { memfd: u32, flags: u32, offset: u64, size: u64 }
+    struct Create {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
     let memory = memfd_create("pixels", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     ftruncate(&memory, size)?;

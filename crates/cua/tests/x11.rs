@@ -1,9 +1,9 @@
 use std::process::Child;
 use std::time::{Duration, Instant};
 
+use kmscua::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
 use kmscua_desktop::x11::X11;
 use kmscua_desktop::Backend;
-use kmscua::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 use x11rb::connection::Connection;
@@ -42,7 +42,8 @@ fn xvfb(shm: bool) -> Option<Xvfb> {
 
 fn keycode(conn: &RustConnection, sym: u32) -> u8 {
     let first = conn.setup().min_keycode;
-    let map = conn.get_keyboard_mapping(first, conn.setup().max_keycode - first + 1).unwrap().reply().unwrap();
+    let map =
+        conn.get_keyboard_mapping(first, conn.setup().max_keycode - first + 1).unwrap().reply().unwrap();
     first + map.keysyms.chunks(map.keysyms_per_keycode.into()).position(|syms| syms[0] == sym).unwrap() as u8
 }
 
@@ -65,8 +66,10 @@ fn red_window(display: &str) -> (RustConnection, u32) {
     let (conn, screen) = RustConnection::connect(Some(display)).unwrap();
     let root = conn.setup().roots[screen].root;
     let win = conn.generate_id().unwrap();
-    let mask =
-        EventMask::KEY_PRESS | EventMask::BUTTON_PRESS | EventMask::STRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE;
+    let mask = EventMask::KEY_PRESS
+        | EventMask::BUTTON_PRESS
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::FOCUS_CHANGE;
     conn.create_window(
         0,
         win,
@@ -88,7 +91,12 @@ fn red_window(display: &str) -> (RustConnection, u32) {
     (conn, win)
 }
 
-fn wait_events(conn: &RustConnection, n: usize, timeout: Duration, want: impl Fn(&Event) -> bool) -> Vec<Event> {
+fn wait_events(
+    conn: &RustConnection,
+    n: usize,
+    timeout: Duration,
+    want: impl Fn(&Event) -> bool,
+) -> Vec<Event> {
     let deadline = Instant::now() + timeout;
     let mut got = Vec::new();
     while Instant::now() < deadline {
@@ -197,7 +205,11 @@ fn click_focuses_and_typing_reaches_the_window() {
 
     let mapping = |c: &RustConnection| {
         let s = c.setup();
-        c.get_keyboard_mapping(s.min_keycode, s.max_keycode - s.min_keycode + 1).unwrap().reply().unwrap().keysyms
+        c.get_keyboard_mapping(s.min_keycode, s.max_keycode - s.min_keycode + 1)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .keysyms
     };
     let map_before = mapping(&conn);
     kmscua_desktop::type_text(&b, "é铃").unwrap();
@@ -207,10 +219,11 @@ fn click_focuses_and_typing_reaches_the_window() {
 
     b.call(&Request::KeyCombo { keys: vec!["ctrl+shift+t".into()] }).unwrap();
     b.call(&Request::Scroll { x: 200, y: 175, dx: 0, dy: 2, modifiers: vec!["shift".into()] }).unwrap();
-    let wheel: Vec<u8> = wait_events(&conn, 2, Duration::from_secs(5), |e| matches!(e, Event::ButtonPress(_)))
-        .into_iter()
-        .filter_map(|e| if let Event::ButtonPress(p) = e { Some(p.detail) } else { None })
-        .collect();
+    let wheel: Vec<u8> =
+        wait_events(&conn, 2, Duration::from_secs(5), |e| matches!(e, Event::ButtonPress(_)))
+            .into_iter()
+            .filter_map(|e| if let Event::ButtonPress(p) = e { Some(p.detail) } else { None })
+            .collect();
     assert_eq!(wheel, vec![5, 5]);
     let held = conn.query_keymap().unwrap().reply().unwrap().keys;
     assert!(held.iter().all(|&b| b == 0), "keys left down: {held:?}");

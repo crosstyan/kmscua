@@ -101,23 +101,24 @@ pub async fn query_mutter() -> Result<Vec<LayoutMonitor>> {
         )
         .await
         .context("org.gnome.Mutter.DisplayConfig.GetCurrentState (for Sway, set SWAYSOCK)")?;
-    let (_, monitors, logical, props): State = reply.body().deserialize().context("decode GetCurrentState")?;
+    let (_, monitors, logical, props): State =
+        reply.body().deserialize().context("decode GetCurrentState")?;
     let physical = props.get("layout-mode").and_then(|v| u32::try_from(v.clone()).ok()) == Some(2);
 
     let mut out = Vec::new();
     for LogicalMonitor(x, y, scale, transform, primary, specs, _) in logical {
         for (i, spec) in specs.iter().enumerate() {
             let connector = spec.0.clone();
-            let m = monitors
-                .iter()
-                .find(|m| m.0 .0 == connector)
-                .ok_or_else(|| anyhow!("logical monitor names {connector}, which is not in the monitor list"))?;
-            let mode = m
-                .1
-                .iter()
-                .find(|md| md.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false))
-                .or_else(|| m.1.first())
-                .ok_or_else(|| anyhow!("{connector} has no modes"))?;
+            let m = monitors.iter().find(|m| m.0 .0 == connector).ok_or_else(|| {
+                anyhow!("logical monitor names {connector}, which is not in the monitor list")
+            })?;
+            let mode =
+                m.1.iter()
+                    .find(|md| {
+                        md.6.get("is-current").and_then(|v| bool::try_from(v.clone()).ok()).unwrap_or(false)
+                    })
+                    .or_else(|| m.1.first())
+                    .ok_or_else(|| anyhow!("{connector} has no modes"))?;
             let (mut w, mut h) = (mode.1 as f64, mode.2 as f64);
             if transform % 2 == 1 {
                 std::mem::swap(&mut w, &mut h);
@@ -179,7 +180,8 @@ mod tests {
 
     #[test]
     fn sway_uses_logical_rectangles_and_prefers_origin_over_focus() {
-        let layout = sway_layout(br#"[
+        let layout = sway_layout(
+            br#"[
             {"name":"off","active":false},
             {"name":"VR","active":true,"non_desktop":true},
             {"name":"DP-1","active":true,"focused":true,"scale":1.5,
@@ -187,7 +189,9 @@ mod tests {
              "rect":{"x":-2560,"y":-200,"width":2560,"height":1440}},
             {"name":"HDMI-A-1","active":true,"primary":false,"transform":"normal",
              "rect":{"x":0,"y":0,"width":1920,"height":1080}}
-        ]"#).unwrap();
+        ]"#,
+        )
+        .unwrap();
         assert_eq!(layout.len(), 2);
         let left = &layout[0];
         assert_eq!((left.x, left.y, left.width, left.height), (-2560, -200, 2560, 1440));
@@ -198,10 +202,13 @@ mod tests {
 
     #[test]
     fn sway_chooses_a_stable_primary_without_an_output_at_the_origin() {
-        let layout = sway_layout(br#"[
+        let layout = sway_layout(
+            br#"[
             {"name":"DP-2","active":true,"rect":{"x":10,"y":20,"width":800,"height":600}},
             {"name":"DP-1","active":true,"rect":{"x":810,"y":20,"width":800,"height":600}}
-        ]"#).unwrap();
+        ]"#,
+        )
+        .unwrap();
         assert!(!layout[0].primary);
         assert!(layout[1].primary);
     }

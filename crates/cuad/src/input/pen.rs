@@ -29,35 +29,18 @@ impl<D: Device> Input<D> {
         let codes = if modifiers.is_empty() {
             Vec::new()
         } else {
-            keymap::parse_combo(modifiers)
-                .ok_or_else(|| anyhow!("unknown modifier in {modifiers:?}"))?
+            keymap::parse_combo(modifiers).ok_or_else(|| anyhow!("unknown modifier in {modifiers:?}"))?
         };
         self.pause(Duration::ZERO)?;
-        let mut pen = self
-            .pen
-            .take()
-            .context("no uinput tablet available, check cuad logs")?;
-        let tool = if eraser {
-            KeyCode::BTN_TOOL_RUBBER
-        } else {
-            KeyCode::BTN_TOOL_PEN
-        };
+        let mut pen = self.pen.take().context("no uinput tablet available, check cuad logs")?;
+        let tool = if eraser { KeyCode::BTN_TOOL_RUBBER } else { KeyCode::BTN_TOOL_PEN };
 
         self.motion.0.lock().unwrap().last = None;
 
         let mut lift = Ok(());
-        let result = approach(
-            &mut pen,
-            self.client.as_ref(),
-            points[0],
-            tool,
-            self.desktop,
-        )
-        .and_then(|hover| {
-            self.with_pressed(
-                codes.into_iter().map(Control::Key),
-                Duration::from_millis(12),
-                |input| {
+        let result =
+            approach(&mut pen, self.client.as_ref(), points[0], tool, self.desktop).and_then(|hover| {
+                self.with_pressed(codes.into_iter().map(Control::Key), Duration::from_millis(12), |input| {
                     let (contact, stroke) = hover.draw(input.client.as_ref(), &samples);
                     let hover = match contact.lift() {
                         Ok(hover) => hover,
@@ -67,14 +50,9 @@ impl<D: Device> Input<D> {
                         }
                     };
                     stroke?;
-                    hover.retreat(
-                        input.client.as_ref(),
-                        input.desktop,
-                        points.last().unwrap().x,
-                    )
-                },
-            )
-        });
+                    hover.retreat(input.client.as_ref(), input.desktop, points.last().unwrap().x)
+                })
+            });
 
         let out = release(&mut pen, &[key(tool, 0)]);
         lift.and(out).context("release pen, tablet disconnected")?;
@@ -96,18 +74,14 @@ fn abs(code: AbsoluteAxisCode, value: i32) -> InputEvent {
 }
 
 fn pressure(p: PenPoint) -> InputEvent {
-    abs(
-        AbsoluteAxisCode::ABS_PRESSURE,
-        (p.pressure * 4095.0).round() as i32,
-    )
+    abs(AbsoluteAxisCode::ABS_PRESSURE, (p.pressure * 4095.0).round() as i32)
 }
 
 fn hover_x(desktop: Rect, x: i32, offset: i32) -> InputEvent {
     let value = if x.abs_diff(desktop.x) >= 6 {
         x - offset
     } else {
-        x.saturating_add(offset)
-            .min(desktop.x + desktop.width as i32 - 1)
+        x.saturating_add(offset).min(desktop.x + desktop.width as i32 - 1)
     };
     abs(AbsoluteAxisCode::ABS_X, value)
 }
@@ -130,10 +104,7 @@ impl<'a, D: Device> Hover<'a, D> {
         for offset in [2, 4, 6] {
             wait(socket, Duration::from_millis(12))?;
             self.0
-                .emit(&[
-                    hover_x(desktop, x, offset),
-                    abs(AbsoluteAxisCode::ABS_DISTANCE, 10 + offset),
-                ])
+                .emit(&[hover_x(desktop, x, offset), abs(AbsoluteAxisCode::ABS_DISTANCE, 10 + offset)])
                 .context("pen retreat")?;
         }
         Ok(())
@@ -159,11 +130,8 @@ fn approach<'a, D: Device>(
     .context("pen hover")?;
     for offset in [4, 2, 0] {
         wait(socket, Duration::from_millis(12))?;
-        pen.emit(&[
-            hover_x(desktop, p.x, offset),
-            abs(AbsoluteAxisCode::ABS_DISTANCE, 3 + offset),
-        ])
-        .context("pen approach")?;
+        pen.emit(&[hover_x(desktop, p.x, offset), abs(AbsoluteAxisCode::ABS_DISTANCE, 3 + offset)])
+            .context("pen approach")?;
     }
     wait(socket, Duration::from_millis(20))?;
     Ok(Hover(pen))
@@ -188,12 +156,8 @@ fn emit_stroke(
     socket: Option<&UnixStream>,
     samples: &[(Duration, PenPoint)],
 ) -> Result<()> {
-    pen.emit(&[
-        key(KeyCode::BTN_TOUCH, 1),
-        abs(AbsoluteAxisCode::ABS_DISTANCE, 0),
-        pressure(samples[0].1),
-    ])
-    .context("pen down")?;
+    pen.emit(&[key(KeyCode::BTN_TOUCH, 1), abs(AbsoluteAxisCode::ABS_DISTANCE, 0), pressure(samples[0].1)])
+        .context("pen down")?;
     if samples.len() == 1 {
         return wait(socket, Duration::from_millis(40));
     }
@@ -217,30 +181,14 @@ fn emit_stroke(
 fn create_pen(name: &str, desktop: Rect) -> Result<VirtualDevice> {
     let w = desktop.width.max(1) as i32;
     let h = desktop.height.max(1) as i32;
-    let abs_x = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_X,
-        AbsInfo::new(0, desktop.x, desktop.x + w - 1, 0, 0, 10),
-    );
-    let abs_y = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_Y,
-        AbsInfo::new(0, desktop.y, desktop.y + h - 1, 0, 0, 10),
-    );
-    let pressure = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_PRESSURE,
-        AbsInfo::new(0, 0, 4095, 0, 0, 1),
-    );
-    let tilt_x = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_TILT_X,
-        AbsInfo::new(0, -64, 63, 0, 0, 57),
-    );
-    let tilt_y = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_TILT_Y,
-        AbsInfo::new(0, -64, 63, 0, 0, 57),
-    );
-    let distance = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_DISTANCE,
-        AbsInfo::new(0, 0, 63, 0, 0, 1),
-    );
+    let abs_x =
+        UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, desktop.x, desktop.x + w - 1, 0, 0, 10));
+    let abs_y =
+        UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, desktop.y, desktop.y + h - 1, 0, 0, 10));
+    let pressure = UinputAbsSetup::new(AbsoluteAxisCode::ABS_PRESSURE, AbsInfo::new(0, 0, 4095, 0, 0, 1));
+    let tilt_x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_TILT_X, AbsInfo::new(0, -64, 63, 0, 0, 57));
+    let tilt_y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_TILT_Y, AbsInfo::new(0, -64, 63, 0, 0, 57));
+    let distance = UinputAbsSetup::new(AbsoluteAxisCode::ABS_DISTANCE, AbsInfo::new(0, 0, 63, 0, 0, 1));
     let keys = AttributeSet::from_iter([
         KeyCode::BTN_TOOL_PEN,
         KeyCode::BTN_TOOL_RUBBER,

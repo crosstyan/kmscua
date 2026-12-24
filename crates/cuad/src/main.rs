@@ -13,23 +13,48 @@ use clap::Parser;
 struct Args {
     #[arg(long, default_value = kmscua::DEFAULT_SOCKET, help = "Unix socket to listen on")]
     socket: PathBuf,
-    #[arg(long, default_value = "kmscua", help = "Group that may connect (socket is chgrp'd to it, mode 0660)")]
+    #[arg(
+        long,
+        default_value = "kmscua",
+        help = "Group that may connect (socket is chgrp'd to it, mode 0660)"
+    )]
     group: String,
     #[arg(long, help = "Do not chgrp the socket (keep it root-only, for testing with sudo)")]
     no_group: bool,
-    #[arg(long, env = "KMSCUA_OWNER", help = "Also chown the socket to this user, so they can connect before their next login picks up the group (env KMSCUA_OWNER)")]
+    #[arg(
+        long,
+        env = "KMSCUA_OWNER",
+        help = "Also chown the socket to this user, so they can connect before their next login picks up the group (env KMSCUA_OWNER)"
+    )]
     owner: Option<String>,
-    #[arg(long, env = "KMSCUA_STREAM_USER", help = "Allow this trusted local user to receive raw primary scanout DMA-BUFs. Disabled by default. The user must also have access to the socket")]
+    #[arg(
+        long,
+        env = "KMSCUA_STREAM_USER",
+        help = "Allow this trusted local user to receive raw primary scanout DMA-BUFs. Disabled by default. The user must also have access to the socket"
+    )]
     stream_user: Option<String>,
     #[arg(long, help = "DRM device (default: auto-detect the card with an active CRTC)")]
     device: Option<String>,
-    #[arg(long, default_value_t = 0, help = "Capture only this CRTC (default: every active one, arranged by the layout `cua layout` pushes; until then only the first is captured)")]
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Capture only this CRTC (default: every active one, arranged by the layout `cua layout` pushes; until then only the first is captured)"
+    )]
     crtc: u32,
     #[arg(long, help = "libdrmtap privilege helper, for running without CAP_SYS_ADMIN")]
     helper: Option<String>,
-    #[arg(long, env = "KMSCUA_SEAT", help = "Name the uinput devices `kmscua@<seat> …` so a udev rule can give them to a compositor on another seat (the virtual desktop). Default: the plain names, which land on seat0 like a physical keyboard")]
+    #[arg(
+        long,
+        env = "KMSCUA_SEAT",
+        help = "Name the uinput devices `kmscua@<seat> …` so a udev rule can give them to a compositor on another seat (the virtual desktop). Default: the plain names, which land on seat0 like a physical keyboard"
+    )]
     seat: Option<String>,
-    #[arg(long, default_value = "/var/lib/kmscua/layout.json", env = "KMSCUA_LAYOUT_FILE", help = "Where the last pushed monitor layout is kept, so it survives a daemon restart. It is re-checked against the connected displays")]
+    #[arg(
+        long,
+        default_value = "/var/lib/kmscua/layout.json",
+        env = "KMSCUA_LAYOUT_FILE",
+        help = "Where the last pushed monitor layout is kept, so it survives a daemon restart. It is re-checked against the connected displays"
+    )]
     layout_file: PathBuf,
     #[arg(long, help = "Probe capture and input, print status JSON, exit")]
     check: bool,
@@ -65,13 +90,8 @@ fn main() -> Result<()> {
     );
     let input = input::Input::create(desktop, args.seat.as_deref()).context("create uinput devices")?;
     let stream_uid = args.stream_user.as_deref().map(server::lookup_uid).transpose()?;
-    let mut daemon = server::Daemon::new(
-        capture,
-        input,
-        args.layout_file.clone(),
-        stream_uid,
-        args.seat.as_deref(),
-    );
+    let mut daemon =
+        server::Daemon::new(capture, input, args.layout_file.clone(), stream_uid, args.seat.as_deref());
 
     if args.check {
         let (info, bytes) = daemon.screenshot(Some(1280))?;

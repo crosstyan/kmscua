@@ -5,14 +5,10 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use kmscua::{Client, ImageFormat, Rect, Request, ScreenshotInfo};
 #[cfg(feature = "dbus")]
 use kmscua_desktop::layout;
-use kmscua_desktop::{
-    handedness, private_desktop::PrivateDesktop, Backend,
-};
-use kmscua::{
-    Client, ImageFormat, Rect, Request, ScreenshotInfo,
-};
+use kmscua_desktop::{handedness, private_desktop::PrivateDesktop, Backend};
 
 #[derive(Parser, Debug)]
 #[command(name = "cua", version = env!("KMSCUA_BUILD"), about)]
@@ -36,7 +32,9 @@ enum Cmd {
     Status,
     #[command(about = "Connected displays")]
     Displays,
-    #[command(about = "Read the monitor arrangement from GNOME or Sway and push it to cuad, so screenshots and input cover every monitor. The MCP server does this at start; run it by hand after rearranging monitors")]
+    #[command(
+        about = "Read the monitor arrangement from GNOME or Sway and push it to cuad, so screenshots and input cover every monitor. The MCP server does this at start; run it by hand after rearranging monitors"
+    )]
     Layout {
         #[arg(long, help = "Forget the layout: back to capturing the first display only")]
         clear: bool,
@@ -72,12 +70,8 @@ enum Cmd {
 fn parse_rect(s: &str) -> Result<Rect> {
     let mut parts = s.split(',').map(str::trim);
     let mut next = || parts.next().context("expected x,y,width,height");
-    let rect = Rect {
-        x: next()?.parse()?,
-        y: next()?.parse()?,
-        width: next()?.parse()?,
-        height: next()?.parse()?,
-    };
+    let rect =
+        Rect { x: next()?.parse()?, y: next()?.parse()?, width: next()?.parse()?, height: next()?.parse()? };
     if parts.next().is_some() || rect.width == 0 || rect.height == 0 {
         bail!("expected x,y,width,height with positive dimensions");
     }
@@ -94,7 +88,9 @@ fn client(args: &Args) -> Client {
 impl Args {
     fn is_cuad(&self) -> bool {
         #[cfg(feature = "x11")]
-        if self.x11.is_some() { return false; }
+        if self.x11.is_some() {
+            return false;
+        }
         self.private.is_none()
     }
 }
@@ -151,27 +147,16 @@ fn main() -> Result<()> {
             println!("{}", layout::describe(&status));
             Ok(())
         }
-        Cmd::Screenshot {
-            out,
-            max_side,
-            jpeg,
-            no_cursor,
-            region,
-        } => {
+        Cmd::Screenshot { out, max_side, jpeg, no_cursor, region } => {
             let reply = backend.call(&Request::Screenshot {
                 max_side: *max_side,
-                format: if *jpeg {
-                    ImageFormat::Jpeg
-                } else {
-                    ImageFormat::Png
-                },
+                format: if *jpeg { ImageFormat::Jpeg } else { ImageFormat::Png },
                 quality: None,
                 cursor: Some(!*no_cursor),
                 region: *region,
             })?;
             let info: ScreenshotInfo = reply.data()?;
-            std::fs::write(out, &reply.payload)
-                .with_context(|| format!("write {}", out.display()))?;
+            std::fs::write(out, &reply.payload).with_context(|| format!("write {}", out.display()))?;
             eprintln!(
                 "{}x{} (source {}x{}, scale {:.2}) grab {:.1} ms encode {:.1} ms -> {}",
                 info.width,

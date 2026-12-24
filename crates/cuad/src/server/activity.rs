@@ -31,7 +31,9 @@ impl Watch {
     pub(super) fn start(&mut self, mut socket: UnixStream) -> Result<()> {
         match self {
             Self::Unsupported => return reply_err(&mut socket, "activity watch requires seat0".into()),
-            Self::Active(w) if !w.is_finished() => return reply_err(&mut socket, "activity watch already in use".into()),
+            Self::Active(w) if !w.is_finished() => {
+                return reply_err(&mut socket, "activity watch already in use".into())
+            }
             _ => {}
         }
         *self = Self::Active(Builder::new().name("activity".into()).spawn(move || {
@@ -79,9 +81,7 @@ fn role(properties: &str) -> Role {
             | "E:ID_INPUT_TOUCHSCREEN=1"
             | "E:ID_INPUT_POINTINGSTICK=1"
             | "E:ID_INPUT_TRACKBALL=1" => role = Role::Primary,
-            "E:ID_INPUT_KEY=1" | "E:ID_INPUT_TABLET_PAD=1" if role == Role::Ignore => {
-                role = Role::Auxiliary
-            }
+            "E:ID_INPUT_KEY=1" | "E:ID_INPUT_TABLET_PAD=1" if role == Role::Ignore => role = Role::Auxiliary,
             _ => {}
         }
     }
@@ -118,8 +118,8 @@ fn discover() -> Result<(OwnedFd, Vec<RawDevice>)> {
         let dev = metadata.rdev();
         let id = format!("{}:{}", libc::major(dev), libc::minor(dev));
         let device = RawDevice::from_fd(file.into()).context("inspect input device")?;
-        let virtual_input = fs::canonicalize(format!("/sys/dev/char/{id}"))?
-            .starts_with("/sys/devices/virtual/input");
+        let virtual_input =
+            fs::canonicalize(format!("/sys/dev/char/{id}"))?.starts_with("/sys/devices/virtual/input");
         if virtual_input && device.name().is_some_and(own_device) {
             continue;
         }
@@ -174,12 +174,7 @@ fn serve(socket: &mut UnixStream, changes: &impl AsFd, devices: &mut [impl Sourc
         Err(e) => return reply_err(socket, format!("cannot arm activity watch: {e:#}")),
         Ok(false) => {}
     }
-    let ready = Header {
-        ok: true,
-        error: None,
-        data: serde_json::Value::Null,
-        bytes: 1,
-    };
+    let ready = Header { ok: true, error: None, data: serde_json::Value::Null, bytes: 1 };
     write_frame(socket, &serde_json::to_vec(&ready)?, &[0])?;
     if wait(socket, changes, devices, false)? {
         socket.write_all(&[1]).context("signal activity")?;
@@ -187,21 +182,10 @@ fn serve(socket: &mut UnixStream, changes: &impl AsFd, devices: &mut [impl Sourc
     Ok(())
 }
 
-fn wait(
-    socket: &UnixStream,
-    changes: &impl AsFd,
-    devices: &mut [impl Source],
-    probe: bool,
-) -> Result<bool> {
-    let timeout = probe.then_some(Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    });
+fn wait(socket: &UnixStream, changes: &impl AsFd, devices: &mut [impl Source], probe: bool) -> Result<bool> {
+    let timeout = probe.then_some(Timespec { tv_sec: 0, tv_nsec: 0 });
     loop {
-        let mut fds = vec![
-            PollFd::new(socket, PollFlags::empty()),
-            PollFd::new(changes, PollFlags::IN),
-        ];
+        let mut fds = vec![PollFd::new(socket, PollFlags::empty()), PollFd::new(changes, PollFlags::IN)];
         fds.extend(devices.iter().map(|d| PollFd::new(d, PollFlags::IN)));
         match poll(&mut fds, timeout.as_ref()) {
             Err(rustix::io::Errno::INTR) => continue,
@@ -244,9 +228,7 @@ mod tests {
     }
 
     fn header(socket: &mut UnixStream) -> Header {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         serde_json::from_slice(&read_json_frame(socket).unwrap()).unwrap()
     }
 
@@ -277,15 +259,11 @@ mod tests {
             assert!(matches!(request, Request::ActivityWatch));
             serve(&mut socket, &changes, &mut [source])
         });
-        let watch = Client::new(&path)
-            .with_timeout(Duration::from_secs(2))
-            .activity_watch();
+        let watch = Client::new(&path).with_timeout(Duration::from_secs(2)).activity_watch();
         fs::remove_file(path).unwrap();
         let mut watch = watch.unwrap();
         assert_eq!(watch.read_timeout().unwrap(), None);
-        watch
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        watch.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         input.write_all(&[42]).unwrap();
         let mut flag = [0];
         watch.read_exact(&mut flag).unwrap();
@@ -349,16 +327,10 @@ mod tests {
         assert!(own_device("kmscua@seat-kmscua keyboard"));
         assert!(!own_device("kmscua testing keyboard"));
         assert!(!own_device("USB Keyboard"));
-        assert_eq!(
-            role("E:ID_INPUT_KEYBOARD=1\nE:ID_INPUT_KEY=1"),
-            Role::Primary
-        );
+        assert_eq!(role("E:ID_INPUT_KEYBOARD=1\nE:ID_INPUT_KEY=1"), Role::Primary);
         assert_eq!(role("E:ID_INPUT_KEY=1"), Role::Auxiliary);
         assert_eq!(role("E:ID_INPUT_MOUSE=1\nE:ID_SEAT=seat1"), Role::Ignore);
-        assert_eq!(
-            role("E:ID_SEAT=seat0\nE:ID_INPUT_TOUCHPAD=1"),
-            Role::Primary
-        );
+        assert_eq!(role("E:ID_SEAT=seat0\nE:ID_INPUT_TOUCHPAD=1"), Role::Primary);
         assert_eq!(role("E:ID_INPUT_ACCELEROMETER=1"), Role::Ignore);
     }
 
@@ -372,11 +344,7 @@ mod tests {
             SynchronizationCode::SYN_DROPPED.0,
             0
         )));
-        assert!(!activity(InputEvent::new(
-            EventType::SYNCHRONIZATION.0,
-            0,
-            0
-        )));
+        assert!(!activity(InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)));
         assert!(!activity(InputEvent::new(EventType::LED.0, 0, 1)));
     }
 }

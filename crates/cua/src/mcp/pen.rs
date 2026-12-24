@@ -6,13 +6,7 @@ use kmscua::{validate_stroke, PenPoint};
 pub enum PenPointParam {
     XY([i32; 2]),
     Pressure((i32, i32, f32)),
-    Named {
-        x: i32,
-        y: i32,
-        pressure: Option<f32>,
-        tilt_x: Option<i32>,
-        tilt_y: Option<i32>,
-    },
+    Named { x: i32, y: i32, pressure: Option<f32>, tilt_x: Option<i32>, tilt_y: Option<i32> },
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
@@ -33,7 +27,9 @@ pub struct PenStyle {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PenStrokeParams {
-    #[schemars(description = "[x,y], [x,y,pressure], or {x,y,pressure?,tilt_x?,tilt_y?}. Samples override stroke defaults")]
+    #[schemars(
+        description = "[x,y], [x,y,pressure], or {x,y,pressure?,tilt_x?,tilt_y?}. Samples override stroke defaults"
+    )]
     #[schemars(length(min = 1, max = 1024))]
     pub points: Vec<PenPointParam>,
     #[serde(flatten)]
@@ -53,13 +49,7 @@ impl PenStyle {
         let (x, y, pressure, tilt_x, tilt_y) = match *sample {
             PenPointParam::XY([x, y]) => (x, y, None, None, None),
             PenPointParam::Pressure((x, y, p)) => (x, y, Some(p), None, None),
-            PenPointParam::Named {
-                x,
-                y,
-                pressure,
-                tilt_x,
-                tilt_y,
-            } => (x, y, pressure, tilt_x, tilt_y),
+            PenPointParam::Named { x, y, pressure, tilt_x, tilt_y } => (x, y, pressure, tilt_x, tilt_y),
         };
         let (x, y) = view.point(x, y)?;
         Ok(PenPoint {
@@ -105,11 +95,7 @@ impl CuaServer {
         let points = samples
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                style
-                    .point(p, view)
-                    .map_err(|e| bad(format!("points[{i}]: {}", e.message)))
-            })
+            .map(|(i, p)| style.point(p, view).map_err(|e| bad(format!("points[{i}]: {}", e.message))))
             .collect::<Result<Vec<_>, _>>()?;
         validate_stroke(&points, duration).map_err(|e| bad(format!("{e:#}")))?;
         let req = Request::PenStroke {

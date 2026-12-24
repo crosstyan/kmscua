@@ -31,7 +31,9 @@ impl Handedness {
 pub async fn detect() -> Handedness {
     if let Ok(v) = std::env::var("KMSCUA_BUTTONS") {
         match v.to_ascii_lowercase().as_str() {
-            "swapped" | "left-handed" => return Handedness { swapped: true, source: "KMSCUA_BUTTONS".into() },
+            "swapped" | "left-handed" => {
+                return Handedness { swapped: true, source: "KMSCUA_BUTTONS".into() }
+            }
             "normal" | "right-handed" => return Handedness::normal("KMSCUA_BUTTONS"),
             _ => log::warn!("KMSCUA_BUTTONS={v} ignored: want swapped or normal"),
         }
@@ -42,7 +44,8 @@ pub async fn detect() -> Handedness {
             return h;
         }
         if has_owner(&conn, "org.gnome.Mutter.DisplayConfig").await {
-            return gnome().unwrap_or_else(|| Handedness::normal("GNOME, gsettings unreadable; assuming right-handed"));
+            return gnome()
+                .unwrap_or_else(|| Handedness::normal("GNOME, gsettings unreadable; assuming right-handed"));
         }
     }
     if std::env::var_os("SWAYSOCK").is_some() {
@@ -55,7 +58,9 @@ pub async fn detect() -> Handedness {
             return h;
         }
     }
-    Handedness::normal("no compositor setting found; assuming right-handed (set KMSCUA_BUTTONS=swapped to override)")
+    Handedness::normal(
+        "no compositor setting found; assuming right-handed (set KMSCUA_BUTTONS=swapped to override)",
+    )
 }
 
 #[cfg(feature = "dbus")]
@@ -86,26 +91,26 @@ async fn get_prop(conn: &zbus::Connection, path: &str, iface: &str, prop: &str) 
 
 #[cfg(feature = "dbus")]
 async fn kwin(conn: &zbus::Connection) -> Option<Handedness> {
-    let names: Vec<String> = get_prop(
-        conn,
-        "/org/kde/KWin/InputDevice",
-        "org.kde.KWin.InputDeviceManager",
-        "devicesSysNames",
-    )
-    .await?
-    .try_into()
-    .ok()?;
+    let names: Vec<String> =
+        get_prop(conn, "/org/kde/KWin/InputDevice", "org.kde.KWin.InputDeviceManager", "devicesSysNames")
+            .await?
+            .try_into()
+            .ok()?;
     for sys in names {
         let path = format!("/org/kde/KWin/InputDevice/{sys}");
         let iface = "org.kde.KWin.InputDevice";
-        let Some(name) = get_prop(conn, &path, iface, "name").await.and_then(|v| String::try_from(v).ok()) else {
+        let Some(name) = get_prop(conn, &path, iface, "name").await.and_then(|v| String::try_from(v).ok())
+        else {
             continue;
         };
         if !(name.starts_with("kmscua") && name.ends_with(POINTER_SUFFIX)) {
             continue;
         }
         let left = get_prop(conn, &path, iface, "leftHanded").await.and_then(|v| bool::try_from(v).ok())?;
-        return Some(Handedness { swapped: left, source: format!("KWin device {sys} ({name}) leftHanded={left}") });
+        return Some(Handedness {
+            swapped: left,
+            source: format!("KWin device {sys} ({name}) leftHanded={left}"),
+        });
     }
     Some(Handedness::normal("KWin lists no kmscua pointer; assuming right-handed"))
 }
@@ -133,7 +138,10 @@ fn sway() -> Option<Handedness> {
         i["name"].as_str().is_some_and(|n| n.starts_with("kmscua") && n.ends_with(POINTER_SUFFIX))
     })?;
     let v = dev["libinput"]["left_handed"].as_str()?;
-    Some(Handedness { swapped: v == "enabled", source: format!("sway input {} left_handed={v}", dev["identifier"]) })
+    Some(Handedness {
+        swapped: v == "enabled",
+        source: format!("sway input {} left_handed={v}", dev["identifier"]),
+    })
 }
 
 fn hyprland() -> Option<Handedness> {

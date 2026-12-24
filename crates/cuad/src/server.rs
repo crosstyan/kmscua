@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use kmscua::{
-    read_json_frame, write_frame, Header, PenPoint, ImageFormat, LayoutMonitor, Rect, Request,
-    Status,
+    read_json_frame, write_frame, Header, ImageFormat, LayoutMonitor, PenPoint, Rect, Request, Status,
 };
 use serde_json::json;
 
@@ -110,27 +109,23 @@ impl CaptureWorker {
                 }
                 let at = Instant::now();
                 let frame = self.capture.export().map(|(frame, render_node, region)| stream::Export {
-                    frame, render_node, region, at, layout_rev,
+                    frame,
+                    render_node,
+                    region,
+                    at,
+                    layout_rev,
                 });
                 let _ = reply.send(frame);
             }
-            CaptureCmd::Screenshot {
-                cursor,
-                region,
-                max_side,
-                format,
-                quality,
-                reply,
-            } => {
+            CaptureCmd::Screenshot { cursor, region, max_side, format, quality, reply } => {
                 let layout_rev = self.hotplug();
-                let r = self
-                    .capture
-                    .screenshot(cursor, region, max_side, format, quality)
-                    .and_then(|(info, bytes)| {
+                let r = self.capture.screenshot(cursor, region, max_side, format, quality).and_then(
+                    |(info, bytes)| {
                         let mut data = serde_json::to_value(info)?;
                         data["layout_rev"] = json!(layout_rev);
                         Ok((data, bytes))
-                    });
+                    },
+                );
                 let _ = reply.send(r);
             }
             CaptureCmd::Cursor(reply) => {
@@ -193,7 +188,8 @@ fn save_layout(path: &Path, monitors: &[LayoutMonitor]) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(monitors)?).with_context(|| format!("write {}", tmp.display()))?;
+    fs::write(&tmp, serde_json::to_vec_pretty(monitors)?)
+        .with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))
 }
 
@@ -209,8 +205,10 @@ impl Daemon {
         let (tx, rx) = mpsc::channel();
         let desktop_update: DesktopUpdate = Default::default();
         let worker = CaptureWorker {
-            layout_rev: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_nanos() as u64,
+            layout_rev: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
             capture,
             desktop_update: desktop_update.clone(),
         };
@@ -242,11 +240,8 @@ impl Daemon {
 
     fn ask<T>(&self, make: impl FnOnce(Sender<T>) -> CaptureCmd) -> Result<T> {
         let (tx, rx) = mpsc::channel();
-        self.capture_tx
-            .send(make(tx))
-            .map_err(|_| anyhow!("capture thread gone"))?;
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| anyhow!("capture thread did not answer in 30 s"))
+        self.capture_tx.send(make(tx)).map_err(|_| anyhow!("capture thread gone"))?;
+        rx.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("capture thread did not answer in 30 s"))
     }
 
     pub fn screenshot(&self, max_side: Option<u32>) -> Result<(serde_json::Value, Vec<u8>)> {
@@ -265,8 +260,7 @@ impl Daemon {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let _ = fs::remove_file(socket);
-        let listener = UnixListener::bind(socket)
-            .with_context(|| format!("bind {}", socket.display()))?;
+        let listener = UnixListener::bind(socket).with_context(|| format!("bind {}", socket.display()))?;
         fs::set_permissions(socket, fs::Permissions::from_mode(0o660))?;
         chown_socket(socket, owner, group)?;
         log::info!("listening on {}", socket.display());
@@ -318,10 +312,18 @@ impl Daemon {
         };
         let t0 = Instant::now();
         let name = op_name(&req);
-        let motion = matches!(req, Request::Click { .. } | Request::Drag { .. }
-            | Request::PenClick { .. } | Request::PenStroke { .. }
-            | Request::Scroll { .. } | Request::PointerMove { .. } | Request::Wake);
-        if motion || matches!(req, Request::Type { .. } | Request::KeyCombo { .. } | Request::KeyHold { .. }) {
+        let motion = matches!(
+            req,
+            Request::Click { .. }
+                | Request::Drag { .. }
+                | Request::PenClick { .. }
+                | Request::PenStroke { .. }
+                | Request::Scroll { .. }
+                | Request::PointerMove { .. }
+                | Request::Wake
+        );
+        if motion || matches!(req, Request::Type { .. } | Request::KeyCombo { .. } | Request::KeyHold { .. })
+        {
             self.input.watch(Some(stream.try_clone()?));
         }
         let result = self.dispatch(req);
@@ -333,12 +335,7 @@ impl Daemon {
         match result {
             Ok((data, payload)) => {
                 log::debug!("{name}: ok in {ms:.1} ms, {} payload bytes", payload.len());
-                let header = Header {
-                    ok: true,
-                    error: None,
-                    data,
-                    bytes: payload.len() as u64,
-                };
+                let header = Header { ok: true, error: None, data, bytes: payload.len() as u64 };
                 write_frame(&mut stream, &serde_json::to_vec(&header)?, &payload)
             }
             Err(e) => {
@@ -368,20 +365,16 @@ impl Daemon {
             }
             Status => (serde_json::to_value(self.status()?)?, empty),
             Displays => (self.ask(CaptureCmd::Displays)??.0, empty),
-            Screenshot {
-                max_side,
-                format,
-                quality,
-                cursor,
-                region,
-            } => self.ask(|reply| CaptureCmd::Screenshot {
-                cursor: cursor.unwrap_or(true),
-                region,
-                max_side,
-                format,
-                quality,
-                reply,
-            })??,
+            Screenshot { max_side, format, quality, cursor, region } => {
+                self.ask(|reply| CaptureCmd::Screenshot {
+                    cursor: cursor.unwrap_or(true),
+                    region,
+                    max_side,
+                    format,
+                    quality,
+                    reply,
+                })??
+            }
             Cursor => (self.ask(CaptureCmd::Cursor)??, empty),
             PointerMove { x, y } => {
                 self.input.move_to(x, y)?;
@@ -391,29 +384,13 @@ impl Daemon {
                 self.input.button(button, down)?;
                 (json!({}), empty)
             }
-            Click {
-                x,
-                y,
-                button,
-                count,
-                modifiers,
-            } => {
-                self.input
-                    .with_modifiers(&modifiers, |i| i.click(x, y, button, count))?;
+            Click { x, y, button, count, modifiers } => {
+                self.input.with_modifiers(&modifiers, |i| i.click(x, y, button, count))?;
                 (json!({}), empty)
             }
-            Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-                button,
-                steps,
-                modifiers,
-            } => {
-                self.input.with_modifiers(&modifiers, |i| {
-                    i.drag((from_x, from_y), (to_x, to_y), button, steps)
-                })?;
+            Drag { from_x, from_y, to_x, to_y, button, steps, modifiers } => {
+                self.input
+                    .with_modifiers(&modifiers, |i| i.drag((from_x, from_y), (to_x, to_y), button, steps))?;
                 (json!({}), empty)
             }
             PenClick { x, y, pressure, tilt_x, tilt_y, eraser, modifiers } => {
@@ -425,15 +402,8 @@ impl Daemon {
                 self.input.pen_gesture(&points, eraser, smooth, duration, &modifiers)?;
                 (json!({}), empty)
             }
-            Scroll {
-                x,
-                y,
-                dx,
-                dy,
-                modifiers,
-            } => {
-                self.input
-                    .with_modifiers(&modifiers, |i| i.scroll(x, y, dx, dy))?;
+            Scroll { x, y, dx, dy, modifiers } => {
+                self.input.with_modifiers(&modifiers, |i| i.scroll(x, y, dx, dy))?;
                 (json!({}), empty)
             }
             KeyHold { keys, seconds } => {
@@ -487,9 +457,17 @@ fn validate_gesture(expected: u64, current: u64, req: &Request) -> Result<()> {
     if current == 0 || expected != current {
         bail!("display layout changed since observation, take another screenshot");
     }
-    if !matches!(req, Request::PointerMove { .. } | Request::Click { .. } | Request::Drag { .. }
-        | Request::PenClick { .. } | Request::PenStroke { .. }
-        | Request::Scroll { .. } | Request::KeyCombo { .. } | Request::Type { .. }) {
+    if !matches!(
+        req,
+        Request::PointerMove { .. }
+            | Request::Click { .. }
+            | Request::Drag { .. }
+            | Request::PenClick { .. }
+            | Request::PenStroke { .. }
+            | Request::Scroll { .. }
+            | Request::KeyCombo { .. }
+            | Request::Type { .. }
+    ) {
         bail!("expected one complete input gesture");
     }
     Ok(())
@@ -506,12 +484,7 @@ fn stale_or_incomplete_gestures_never_reach_input() {
 }
 
 fn reply_err(stream: &mut UnixStream, message: String) -> Result<()> {
-    let header = Header {
-        ok: false,
-        error: Some(message),
-        data: serde_json::Value::Null,
-        bytes: 0,
-    };
+    let header = Header { ok: false, error: Some(message), data: serde_json::Value::Null, bytes: 0 };
     write_frame(stream, &serde_json::to_vec(&header)?, &[])?;
     stream.flush()?;
     Ok(())

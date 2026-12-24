@@ -133,9 +133,7 @@ impl CuaServer {
                 Action::Zoom(p) => self.zoom(Parameters(p)).await,
                 Action::Wait(p) => self.wait(Parameters(p)).await,
             },
-            Item::Pen(_) if !self.tool_router.map.contains_key("pen_stroke") => {
-                Err(bad("pen unavailable"))
-            }
+            Item::Pen(_) if !self.tool_router.map.contains_key("pen_stroke") => Err(bad("pen unavailable")),
             Item::Pen(PenAction::PenClick(p)) => self.sky_pen_click(Parameters(p)).await,
             Item::Pen(PenAction::PenStroke(p)) => self.pen_stroke(Parameters(p)).await,
         }
@@ -148,10 +146,7 @@ impl CuaServer {
         name = "click",
         description = "Click at screenshot pixels x,y. Defaults to one left (primary) click. Set click_count to 2 or 3 for a double or triple click."
     )]
-    async fn sky_click(
-        &self,
-        Parameters(p): Parameters<Click>,
-    ) -> Result<CallToolResult, ErrorData> {
+    async fn sky_click(&self, Parameters(p): Parameters<Click>) -> Result<CallToolResult, ErrorData> {
         let coord = self.view()?.point(p.x, p.y)?;
         let count = p.click_count.unwrap_or(1);
         if !(1..=3).contains(&count) {
@@ -178,10 +173,7 @@ impl CuaServer {
         self.done(p.settle.unwrap_or(false)).await
     }
 
-    #[tool(
-        name = "move",
-        description = "Move the mouse to x,y in screenshot pixels without clicking."
-    )]
+    #[tool(name = "move", description = "Move the mouse to x,y in screenshot pixels without clicking.")]
     async fn sky_move(&self, Parameters(p): Parameters<Move>) -> Result<CallToolResult, ErrorData> {
         let coord = self.view()?.point(p.x, p.y)?;
         self.do_move(coord).await?;
@@ -192,24 +184,13 @@ impl CuaServer {
         name = "scroll",
         description = "Scroll at screenshot pixels x,y. Use signed wheel ticks, positive scrollY down and positive scrollX right. Omitted axes are zero."
     )]
-    async fn sky_scroll(
-        &self,
-        Parameters(p): Parameters<Scroll>,
-    ) -> Result<CallToolResult, ErrorData> {
+    async fn sky_scroll(&self, Parameters(p): Parameters<Scroll>) -> Result<CallToolResult, ErrorData> {
         let view = self.view()?;
         let (x, y) = view.point(p.x, p.y)?;
         if (p.dx == 0 && p.dy == 0) || p.dx.unsigned_abs().max(p.dy.unsigned_abs()) > 100 {
-            return Err(bad(
-                "give scrollX or scrollY in wheel ticks, 1 to 100 in either direction",
-            ));
+            return Err(bad("give scrollX or scrollY in wheel ticks, 1 to 100 in either direction"));
         }
-        let req = Request::Scroll {
-            x,
-            y,
-            dx: p.dx,
-            dy: p.dy,
-            modifiers: modifiers(&p.text),
-        };
+        let req = Request::Scroll { x, y, dx: p.dx, dy: p.dy, modifiers: modifiers(&p.text) };
         self.blocking(move |c| c.call(&req)).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
@@ -218,10 +199,7 @@ impl CuaServer {
         name = "press_key",
         description = "Press and release a key or chord in the focused window, e.g. Return, ctrl+s or alt+Tab."
     )]
-    async fn sky_press_key(
-        &self,
-        Parameters(p): Parameters<PressKey>,
-    ) -> Result<CallToolResult, ErrorData> {
+    async fn sky_press_key(&self, Parameters(p): Parameters<PressKey>) -> Result<CallToolResult, ErrorData> {
         if !(1..=100).contains(&p.repeat.unwrap_or(1)) {
             return Err(bad("repeat must be between 1 and 100"));
         }
@@ -242,10 +220,7 @@ impl CuaServer {
         name = "pen_click",
         description = "Tap the stylus at screenshot pixels x,y for a dot or stamp. Pressure defaults to 0.5."
     )]
-    async fn sky_pen_click(
-        &self,
-        Parameters(p): Parameters<PenClick>,
-    ) -> Result<CallToolResult, ErrorData> {
+    async fn sky_pen_click(&self, Parameters(p): Parameters<PenClick>) -> Result<CallToolResult, ErrorData> {
         self.do_pen_click([p.x, p.y], &p.style, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
@@ -262,10 +237,7 @@ impl CuaServer {
         for (i, item) in p.actions.into_iter().enumerate() {
             match self.run_sky_item(item).await {
                 Ok(result) => content.extend(
-                    result
-                        .content
-                        .into_iter()
-                        .filter(|c| !matches!(c.as_text(), Some(t) if t.text == "OK")),
+                    result.content.into_iter().filter(|c| !matches!(c.as_text(), Some(t) if t.text == "OK")),
                 ),
                 Err(e) => {
                     content.push(Content::text(format!(

@@ -28,10 +28,7 @@ struct TypingMap {
 
 pub fn type_text(c: &dyn Backend, text: &str) -> Result<()> {
     if c.types_unicode() {
-        c.call(&Request::Type {
-            text: text.to_string(),
-            delay_ms: None,
-        })?;
+        c.call(&Request::Type { text: text.to_string(), delay_ms: None })?;
         return Ok(());
     }
     let map = typing_map()?;
@@ -206,7 +203,8 @@ pub fn doctor(c: &Client) -> Doctor {
     };
     let clipboard_tool = clipboard().map(|(bin, _)| bin.to_owned());
     if clipboard_tool.is_none() {
-        notes.push("Unicode paste requires WAYLAND_DISPLAY with wl-copy or DISPLAY with xclip or xsel".into());
+        notes
+            .push("Unicode paste requires WAYLAND_DISPLAY with wl-copy or DISPLAY with xclip or xsel".into());
     }
     if let Some(d) = &daemon {
         let mine = env!("KMSCUA_BUILD_ID");
@@ -236,7 +234,8 @@ pub fn doctor(c: &Client) -> Doctor {
         }
         let active = d.displays.iter().filter(|d| d.active).count();
         if active > 1 && d.layout.is_none() {
-            let shown = d.displays.iter().find(|d| d.desktop.is_some()).map(|d| d.name.as_str()).unwrap_or("?");
+            let shown =
+                d.displays.iter().find(|d| d.desktop.is_some()).map(|d| d.name.as_str()).unwrap_or("?");
             notes.push(format!(
                 "{active} active displays but no layout: only {shown} is captured and pointer coordinates are off on every monitor; run `cua layout` (GNOME) to fix both"
             ));
@@ -257,15 +256,11 @@ pub fn doctor(c: &Client) -> Doctor {
 }
 
 fn self_replaced() -> bool {
-    std::fs::read_link("/proc/self/exe")
-        .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
-        .unwrap_or(false)
+    std::fs::read_link("/proc/self/exe").map(|p| p.to_string_lossy().ends_with(" (deleted)")).unwrap_or(false)
 }
 
 fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p).any(|d| d.join(bin).is_file())
-        })
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
         .unwrap_or(false)
 }

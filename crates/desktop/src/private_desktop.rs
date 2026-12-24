@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -8,13 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
-use kmscua_pixels::{finish, Shot};
 use crate::screencopy::{self, Frame};
+use anyhow::{bail, ensure, Context, Result};
 use kmscua::{
-    sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply,
-    Request, Status,
+    sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply, Request, Status,
 };
+use kmscua_pixels::{finish, Shot};
 use serde_json::json;
 
 use crate::backend::Backend;
@@ -51,12 +50,7 @@ impl PrivateDesktop {
         let mut session = Self {
             dir: dir.to_owned(),
             inode,
-            region: Rect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            },
+            region: Rect { x: 0, y: 0, width: 0, height: 0 },
             tablet: false,
             pointer: Mutex::new((0, 0)),
             started: Instant::now(),
@@ -91,17 +85,9 @@ impl PrivateDesktop {
         self.request_with_timeout(args, limit, DEFAULT_TIMEOUT)
     }
 
-    fn request_with_timeout(
-        &self,
-        args: &[&str],
-        limit: u64,
-        timeout: Duration,
-    ) -> Result<Vec<u8>> {
+    fn request_with_timeout(&self, args: &[&str], limit: u64, timeout: Duration) -> Result<Vec<u8>> {
         let path = self.dir.join("control.sock");
-        ensure!(
-            path.symlink_metadata()?.ino() == self.inode,
-            "private session replaced"
-        );
+        ensure!(path.symlink_metadata()?.ino() == self.inode, "private session replaced");
         let mut conn = UnixStream::connect(&path)
             .with_context(|| format!("connect to private desktop at {}", path.display()))?;
         conn.set_read_timeout(Some(timeout))?;
@@ -128,8 +114,10 @@ impl PrivateDesktop {
 
     pub fn capture(&self, region: Option<Rect>, cursor: bool) -> Result<Frame> {
         let r = region.unwrap_or(self.region);
-        ensure!(kmscua_pixels::clamp_rect(r, self.region.width, self.region.height) == Some(r),
-            "screenshot region outside private desktop");
+        ensure!(
+            kmscua_pixels::clamp_rect(r, self.region.width, self.region.height) == Some(r),
+            "screenshot region outside private desktop"
+        );
         let path = self.request(&["screencopy"], 108)?;
         let path = Path::new(std::ffi::OsStr::from_bytes(&path));
         ensure!(path.is_absolute(), "expected a private Wayland socket");
@@ -153,18 +141,12 @@ impl PrivateDesktop {
         cmd.push("guard");
         cmd.push(id.as_str());
         cmd.extend_from_slice(args);
-        ensure!(
-            self.request(&cmd, 16)? == b"OK\n",
-            "unexpected private input acknowledgement"
-        );
+        ensure!(self.request(&cmd, 16)? == b"OK\n", "unexpected private input acknowledgement");
         Ok(())
     }
 
     fn send_ok(&self, args: &[&str]) -> Result<()> {
-        ensure!(
-            self.request(args, 16)? == b"OK\n",
-            "unexpected private input acknowledgement"
-        );
+        ensure!(self.request(args, 16)? == b"OK\n", "unexpected private input acknowledgement");
         Ok(())
     }
 
@@ -183,7 +165,9 @@ impl PrivateDesktop {
         for (time, p) in frames {
             ensure!(
                 (p.x as u32) < self.region.width && (p.y as u32) < self.region.height,
-                "pen point ({}, {}) outside private desktop", p.x, p.y
+                "pen point ({}, {}) outside private desktop",
+                p.x,
+                p.y
             );
             samples.push((time.as_micros() as u64, p.x, p.y, p.pressure, p.tilt_x, p.tilt_y));
         }
@@ -245,13 +229,15 @@ impl PrivateDesktop {
 
     fn grab(&self, region: Option<Rect>, cursor: bool) -> Result<Shot<memmap2::MmapMut>> {
         let start = Instant::now();
-        let Frame {mut pixels, bgra, region: r} = self.capture(region, cursor)?;
+        let Frame { mut pixels, bgra, region: r } = self.capture(region, cursor)?;
         for p in pixels.chunks_exact_mut(4) {
-            if bgra { p.swap(0,2); }
+            if bgra {
+                p.swap(0, 2);
+            }
             p[3] = 255;
         }
         let rgba = image::ImageBuffer::from_raw(r.width, r.height, pixels).context("invalid SHM geometry")?;
-        Ok(Shot { rgba, origin: (r.x, r.y), cursor: None, grab_ms: start.elapsed().as_secs_f32()*1000.0 })
+        Ok(Shot { rgba, origin: (r.x, r.y), cursor: None, grab_ms: start.elapsed().as_secs_f32() * 1000.0 })
     }
 
     fn screenshot(
@@ -303,48 +289,26 @@ impl Backend for PrivateDesktop {
         kmscua_pixels::downscale_to(&self.grab(region, false)?.rgba, crate::backend::SAMPLE_SIZE)
     }
 
-
     fn call(&self, req: &Request) -> Result<Reply> {
         self.requests_served.fetch_add(1, Ordering::Relaxed);
         match req {
             Request::Ping => Ok(Reply::ok(json!({}), Vec::new())),
             Request::Status => Ok(Reply::ok(serde_json::to_value(self.status())?, Vec::new())),
-            Request::Displays => Ok(Reply::ok(
-                serde_json::to_value(vec![self.display_info()])?,
-                Vec::new(),
-            )),
+            Request::Displays => Ok(Reply::ok(serde_json::to_value(vec![self.display_info()])?, Vec::new())),
             Request::Cursor => {
                 let (x, y) = *self.pointer.lock().unwrap();
-                let info = CursorInfo {
-                    visible: true,
-                    x,
-                    y,
-                    hot_x: 0,
-                    hot_y: 0,
-                    width: 0,
-                    height: 0,
-                };
+                let info = CursorInfo { visible: true, x, y, hot_x: 0, hot_y: 0, width: 0, height: 0 };
                 Ok(Reply::ok(serde_json::to_value(info)?, Vec::new()))
             }
-            Request::Screenshot {
-                max_side,
-                format,
-                quality,
-                region,
-                cursor,
-            } => self.screenshot(*max_side, *format, *quality, *region, cursor.unwrap_or(true)),
+            Request::Screenshot { max_side, format, quality, region, cursor } => {
+                self.screenshot(*max_side, *format, *quality, *region, cursor.unwrap_or(true))
+            }
             Request::PointerMove { x, y } => {
                 self.send_ok(&["move", &x.to_string(), &y.to_string()])?;
                 *self.pointer.lock().unwrap() = (*x, *y);
                 Ok(Reply::ok(json!({}), Vec::new()))
             }
-            Request::Click {
-                x,
-                y,
-                button,
-                count,
-                modifiers,
-            } => {
+            Request::Click { x, y, button, count, modifiers } => {
                 ensure!(
                     modifiers.is_empty(),
                     "private desktop does not support modifier keys on pointer click"
@@ -366,19 +330,8 @@ impl Backend for PrivateDesktop {
             Request::PenStroke { points, eraser, smooth, duration, modifiers } => {
                 self.pen(points, *smooth, *duration, *eraser, modifiers)
             }
-            Request::Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-                button,
-                modifiers,
-                ..
-            } => {
-                ensure!(
-                    modifiers.is_empty(),
-                    "private desktop does not support modifier keys on drag"
-                );
+            Request::Drag { from_x, from_y, to_x, to_y, button, modifiers, .. } => {
+                ensure!(modifiers.is_empty(), "private desktop does not support modifier keys on drag");
                 self.send_ok(&[
                     "drag",
                     &from_x.to_string(),
@@ -390,24 +343,9 @@ impl Backend for PrivateDesktop {
                 *self.pointer.lock().unwrap() = (*to_x, *to_y);
                 Ok(Reply::ok(json!({}), Vec::new()))
             }
-            Request::Scroll {
-                x,
-                y,
-                dx,
-                dy,
-                modifiers,
-            } => {
-                ensure!(
-                    modifiers.is_empty(),
-                    "private desktop does not support modifier keys on scroll"
-                );
-                self.send_ok(&[
-                    "scroll",
-                    &x.to_string(),
-                    &y.to_string(),
-                    &dx.to_string(),
-                    &dy.to_string(),
-                ])?;
+            Request::Scroll { x, y, dx, dy, modifiers } => {
+                ensure!(modifiers.is_empty(), "private desktop does not support modifier keys on scroll");
+                self.send_ok(&["scroll", &x.to_string(), &y.to_string(), &dx.to_string(), &dy.to_string()])?;
                 *self.pointer.lock().unwrap() = (*x, *y);
                 Ok(Reply::ok(json!({}), Vec::new()))
             }
@@ -432,7 +370,9 @@ impl Backend for PrivateDesktop {
         }
     }
 
-    fn supports_holds(&self) -> bool { false }
+    fn supports_holds(&self) -> bool {
+        false
+    }
 
     fn supports_pen(&self) -> bool {
         self.tablet
@@ -493,7 +433,8 @@ mod tests {
         fn with_tablet(width: u32, height: u32, tablet: bool) -> Self {
             let dir = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir().unwrap();
+                .tempdir()
+                .unwrap();
             let sock = dir.path().join("control.sock");
             let listener = UnixListener::bind(&sock).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -545,12 +486,7 @@ mod tests {
                 }
             });
 
-            Self {
-                dir,
-                stop,
-                commands,
-                handle: Some(handle),
-            }
+            Self { dir, stop, commands, handle: Some(handle) }
         }
     }
 
@@ -574,7 +510,11 @@ mod tests {
         assert!(desk.pen(&[p], false, None, false, &["shift".into()]).is_err());
         assert!(desk.pen(&[p, PenPoint { x: -1, ..end }], true, None, false, &[]).is_err());
         desk.call(&Request::PenStroke {
-            points: vec![p, end], smooth: true, duration: Some(0.125), eraser: true, modifiers: vec![],
+            points: vec![p, end],
+            smooth: true,
+            duration: Some(0.125),
+            eraser: true,
+            modifiers: vec![],
         })?;
         let commands = mock.commands.lock().unwrap();
         assert_eq!(commands.len(), 2);
@@ -598,19 +538,21 @@ mod tests {
         let status: Status = desk.call(&Request::Status)?.data()?;
         assert_eq!(status.layout_rev, 1);
         assert!(status.pen_device.is_empty());
-        let err = desk.call(&Request::PenStroke {
-            points: vec![kmscua::PenPoint { x: 5, y: 7, pressure: 0.5, tilt_x: 0, tilt_y: 0 }],
-            smooth: false, duration: None, eraser: true, modifiers: vec![],
-        }).unwrap_err();
+        let err = desk
+            .call(&Request::PenStroke {
+                points: vec![kmscua::PenPoint { x: 5, y: 7, pressure: 0.5, tilt_x: 0, tilt_y: 0 }],
+                smooth: false,
+                duration: None,
+                eraser: true,
+                modifiers: vec![],
+            })
+            .unwrap_err();
         assert!(err.to_string().contains("stylus input requires cuad"));
         assert_eq!(status.pointer_device, "private-sway-pointer");
         assert_eq!(status.keyboard_device, "private-sway-keyboard");
         assert_eq!(status.displays.len(), 1);
         assert_eq!(status.displays[0].name, "SWAY-1");
-        assert_eq!(
-            status.displays[0].desktop,
-            Some(Rect { x: 0, y: 0, width: 320, height: 200 })
-        );
+        assert_eq!(status.displays[0].desktop, Some(Rect { x: 0, y: 0, width: 320, height: 200 }));
 
         let displays: Vec<DisplayInfo> = desk.call(&Request::Displays)?.data()?;
         assert_eq!(displays.len(), 1);
@@ -623,33 +565,20 @@ mod tests {
         let cur: CursorInfo = desk.call(&Request::Cursor)?.data()?;
         assert_eq!((cur.x, cur.y), (50, 30));
 
-        desk.call(&Request::Click {
-            x: 60,
-            y: 40,
-            button: Button::Right,
-            count: 2,
-            modifiers: vec![],
-        })?;
+        desk.call(&Request::Click { x: 60, y: 40, button: Button::Right, count: 2, modifiers: vec![] })?;
         let cur: CursorInfo = desk.call(&Request::Cursor)?.data()?;
         assert_eq!((cur.x, cur.y), (60, 40));
 
         desk.call(&Request::Guarded {
             layout_rev: 1,
-            action: Box::new(Request::Type {
-                text: "héllo".into(),
-                delay_ms: None,
-            }),
+            action: Box::new(Request::Type { text: "héllo".into(), delay_ms: None }),
         })?;
 
-        desk.call(&Request::KeyCombo {
-            keys: vec!["ctrl".into(), "s".into()],
-        })?;
+        desk.call(&Request::KeyCombo { keys: vec!["ctrl".into(), "s".into()] })?;
 
         let count = mock.commands.lock().unwrap().len();
         assert!(desk.screenshot(Some(0), ImageFormat::Png, None, None, false).is_err());
-        assert!(desk.capture(Some(Rect {
-            x: 1, y: 0, width: u32::MAX, height: 1
-        }), false).is_err());
+        assert!(desk.capture(Some(Rect { x: 1, y: 0, width: u32::MAX, height: 1 }), false).is_err());
         assert_eq!(mock.commands.lock().unwrap().len(), count);
 
         let focus = desk.focused().unwrap()?;

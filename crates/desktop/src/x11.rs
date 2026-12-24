@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 use image::{ImageBuffer, Rgba};
-use kmscua_pixels::{clamp_rect, composite_cursor, finish, Shot};
 use kmscua::{CursorInfo, DisplayInfo, Rect, Reply, Request, Status};
+use kmscua_pixels::{clamp_rect, composite_cursor, finish, Shot};
 use memmap2::MmapMut;
 use serde_json::json;
 use x11rb::connection::{Connection, RequestConnection};
@@ -48,8 +48,8 @@ impl X11 {
             name.to_owned()
         };
         ensure!(!display.trim().is_empty(), "specify an X display");
-        let (conn, index) =
-            RustConnection::connect(Some(&display)).with_context(|| format!("connect to X display {display}"))?;
+        let (conn, index) = RustConnection::connect(Some(&display))
+            .with_context(|| format!("connect to X display {display}"))?;
         let setup = conn.setup();
         let screen = &setup.roots[index];
         let root = screen.root;
@@ -61,14 +61,17 @@ impl X11 {
             .context("missing X root visual")?;
         ensure!(
             setup.image_byte_order == ImageOrder::LSB_FIRST
-                && setup.pixmap_formats.iter().any(|f| f.depth == screen.root_depth && f.bits_per_pixel == 32)
+                && setup
+                    .pixmap_formats
+                    .iter()
+                    .any(|f| f.depth == screen.root_depth && f.bits_per_pixel == 32)
                 && (visual.red_mask, visual.green_mask, visual.blue_mask) == (0xff0000, 0xff00, 0xff),
             "expected a little-endian BGRX screen, use Xvfb at depth 24"
         );
         use x11rb::protocol::xtest::ConnectionExt as _;
         conn.xtest_get_version(2, 2)?.reply().context("XTEST is required")?;
-        let xfixes =
-            conn.extension_information("XFIXES")?.is_some() && conn.xfixes_query_version(5, 0)?.reply().is_ok();
+        let xfixes = conn.extension_information("XFIXES")?.is_some()
+            && conn.xfixes_query_version(5, 0)?.reply().is_ok();
         let size = u32::from(screen.width_in_pixels) * u32::from(screen.height_in_pixels);
         let capture = Capture::shared(&conn, size).context("X11 capture requires local MIT-SHM 1.2")?;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -98,7 +101,12 @@ impl Capture {
         Ok(Self { id, map })
     }
 
-    fn read(&mut self, conn: &RustConnection, root: Window, r: Rect) -> Result<ImageBuffer<Rgba<u8>, &mut [u8]>> {
+    fn read(
+        &mut self,
+        conn: &RustConnection,
+        root: Window,
+        r: Rect,
+    ) -> Result<ImageBuffer<Rgba<u8>, &mut [u8]>> {
         let x = i16::try_from(r.x)?;
         let y = i16::try_from(r.y)?;
         let (w, h) = (u16::try_from(r.width)?, u16::try_from(r.height)?);
@@ -189,8 +197,8 @@ impl Session {
     fn grab(&mut self, region: Option<Rect>, cursor: bool) -> Result<Shot<&mut [u8]>> {
         let start = Instant::now();
         let full = self.desktop()?;
-        let rect =
-            clamp_rect(region.unwrap_or(full), full.width, full.height).context("region outside the X screen")?;
+        let rect = clamp_rect(region.unwrap_or(full), full.width, full.height)
+            .context("region outside the X screen")?;
         let pointer = (cursor && self.xfixes).then(|| self.cursor()).transpose()?;
         let mut rgba = self.capture.read(&self.conn, self.root, rect)?;
         let cursor = pointer.map(|(info, pixels)| {

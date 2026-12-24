@@ -34,7 +34,9 @@ pub(crate) fn dispatch<D: 'static>(
             return Ok(());
         }
         queue.flush()?;
-        let Some(guard) = queue.prepare_read() else { continue };
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
         let fd = guard.connection_fd();
         let mut fds = [PollFd::new(&fd, PollFlags::IN)];
         let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;

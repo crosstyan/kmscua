@@ -61,7 +61,8 @@ impl View {
             return Err(bad("region outside screenshot or empty"));
         }
         Ok(Rect {
-            x: sx, y: sy,
+            x: sx,
+            y: sy,
             width: Self::edge(x as u32 + w as u32, iw, self.source.width) - sx.abs_diff(self.source.x),
             height: Self::edge(y as u32 + h as u32, ih, self.source.height) - sy.abs_diff(self.source.y),
         })
@@ -152,7 +153,9 @@ pub struct WaitParams {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SwitchDisplayParams {
-    #[schemars(description = "Connector name as `doctor` lists it (\"DP-2\", \"HDMI-A-1\"), \"primary\", or \"all\" for the whole desktop again")]
+    #[schemars(
+        description = "Connector name as `doctor` lists it (\"DP-2\", \"HDMI-A-1\"), \"primary\", or \"all\" for the whole desktop again"
+    )]
     pub display: String,
     #[schemars(description = "Longest side in pixels, up to 2576")]
     pub max_side: Option<u32>,
@@ -172,7 +175,10 @@ pub struct WaitStableParams {
     pub quiet_ms: Option<u32>,
     #[schemars(description = "Give up after this long, default 8000 ms")]
     pub timeout_ms: Option<u32>,
-    #[schemars(range(min = 0.0, max = 1.0), description = "Fraction of pixels allowed to differ between samples, default 0.002")]
+    #[schemars(
+        range(min = 0.0, max = 1.0),
+        description = "Fraction of pixels allowed to differ between samples, default 0.002"
+    )]
     pub threshold: Option<f32>,
 }
 
@@ -182,7 +188,10 @@ pub struct WaitChangeParams {
     pub region: Option<[i32; 4]>,
     #[schemars(description = "Give up after this long, default 8000 ms")]
     pub timeout_ms: Option<u32>,
-    #[schemars(range(min = 0.0, max = 1.0), description = "Fraction of pixels that must differ from the starting frame, default 0.01")]
+    #[schemars(
+        range(min = 0.0, max = 1.0),
+        description = "Fraction of pixels that must differ from the starting frame, default 0.01"
+    )]
     pub threshold: Option<f32>,
 }
 
@@ -244,15 +253,32 @@ impl CuaServer {
 
     async fn capture(&self, region: Option<Rect>, side: u32) -> Result<(Content, View), ErrorData> {
         let max_side = side.clamp(16, MAX_IMAGE_SIDE);
-        let reply = self.blocking(move |c| c.call(&Request::Screenshot {
-            max_side: Some(max_side), format: ImageFormat::Png, quality: None, cursor: Some(true), region,
-        })).await?;
+        let reply = self
+            .blocking(move |c| {
+                c.call(&Request::Screenshot {
+                    max_side: Some(max_side),
+                    format: ImageFormat::Png,
+                    quality: None,
+                    cursor: Some(true),
+                    region,
+                })
+            })
+            .await?;
         let info: ScreenshotInfo = reply.data().map_err(err)?;
-        if info.width == 0 || info.height == 0 || info.width > info.source_width || info.height > info.source_height {
+        if info.width == 0
+            || info.height == 0
+            || info.width > info.source_width
+            || info.height > info.source_height
+        {
             return Err(bad("invalid screenshot dimensions"));
         }
         let view = View {
-            source: Rect { x: info.origin_x, y: info.origin_y, width: info.source_width, height: info.source_height },
+            source: Rect {
+                x: info.origin_x,
+                y: info.origin_y,
+                width: info.source_width,
+                height: info.source_height,
+            },
             image_size: (info.width, info.height),
             max_side,
         };
@@ -261,15 +287,24 @@ impl CuaServer {
     }
 
     fn changed_ratio(a: &image::RgbaImage, b: &image::RgbaImage) -> f32 {
-        if a.dimensions() != b.dimensions() || a.is_empty() { return 1.0; }
-        let changed = a.pixels().zip(b.pixels()).filter(|(p,q)| {
-            (0..3).map(|i| u16::from(p[i].abs_diff(q[i]))).sum::<u16>() > 48
-        }).count();
-        changed as f32 / (a.len()/4) as f32
+        if a.dimensions() != b.dimensions() || a.is_empty() {
+            return 1.0;
+        }
+        let changed = a
+            .pixels()
+            .zip(b.pixels())
+            .filter(|(p, q)| (0..3).map(|i| u16::from(p[i].abs_diff(q[i]))).sum::<u16>() > 48)
+            .count();
+        changed as f32 / (a.len() / 4) as f32
     }
 
-    async fn wait_pixels(&self, region: Option<Rect>, until: Until, timeout: u32, threshold: f32)
-        -> Result<(bool, f32, f32), ErrorData> {
+    async fn wait_pixels(
+        &self,
+        region: Option<Rect>,
+        until: Until,
+        timeout: u32,
+        threshold: f32,
+    ) -> Result<(bool, f32, f32), ErrorData> {
         if !(0.0..=1.0).contains(&threshold) {
             return Err(bad("threshold must be a fraction from 0 to 1"));
         }
@@ -286,7 +321,9 @@ impl CuaServer {
                 let matched = match until {
                     Until::Changed => ratio >= threshold,
                     Until::Stable(ms) => {
-                        if ratio > threshold { quiet = Instant::now(); }
+                        if ratio > threshold {
+                            quiet = Instant::now();
+                        }
                         base = next;
                         quiet.elapsed() >= Duration::from_millis(ms.into())
                     }
@@ -296,7 +333,8 @@ impl CuaServer {
                     return Ok((matched, elapsed.as_secs_f32(), ratio));
                 }
             }
-        }).await
+        })
+        .await
     }
 
     async fn done(&self, settle: bool) -> Result<CallToolResult, ErrorData> {
@@ -333,7 +371,13 @@ impl CuaServer {
         hand.as_ref().map(|(_, h)| h.physical(logical)).unwrap_or(logical)
     }
 
-    async fn do_click(&self, (x, y): (i32, i32), button: Button, count: u32, text: &Option<String>) -> Result<(), ErrorData> {
+    async fn do_click(
+        &self,
+        (x, y): (i32, i32),
+        button: Button,
+        count: u32,
+        text: &Option<String>,
+    ) -> Result<(), ErrorData> {
         let button = self.physical(button).await;
         let m = modifiers(text);
         self.blocking(move |c| c.call(&Request::Click { x, y, button, count, modifiers: m }))
@@ -345,7 +389,12 @@ impl CuaServer {
         self.blocking(move |c| c.call(&Request::PointerMove { x, y })).await.map(|_| ())
     }
 
-    async fn do_drag(&self, (fx, fy): (i32, i32), (tx, ty): (i32, i32), text: &Option<String>) -> Result<(), ErrorData> {
+    async fn do_drag(
+        &self,
+        (fx, fy): (i32, i32),
+        (tx, ty): (i32, i32),
+        text: &Option<String>,
+    ) -> Result<(), ErrorData> {
         let m = modifiers(text);
         let button = self.physical(Button::Left).await;
         self.blocking(move |c| {
@@ -379,7 +428,10 @@ impl CuaServer {
         let combo = text.to_string();
         let secs = duration.clamp(0.0, 100.0);
         self.blocking(move |c| {
-            c.call_timeout(&Request::KeyHold { keys: vec![combo], seconds: secs }, Duration::from_secs_f32(secs + 20.0))
+            c.call_timeout(
+                &Request::KeyHold { keys: vec![combo], seconds: secs },
+                Duration::from_secs_f32(secs + 20.0),
+            )
         })
         .await
         .map(|_| ())
@@ -392,9 +444,7 @@ impl CuaServer {
 
     async fn do_button(&self, button: Button, down: bool) -> Result<(), ErrorData> {
         let button = self.physical(button).await;
-        self.blocking(move |c| c.call(&Request::PointerButton { button, down }))
-            .await
-            .map(|_| ())
+        self.blocking(move |c| c.call(&Request::PointerButton { button, down })).await.map(|_| ())
     }
 
     async fn do_cursor_position(&self) -> Result<String, ErrorData> {
@@ -466,7 +516,10 @@ impl CuaServer {
         name = "screenshot",
         description = "Capture the selected desktop. Coordinates refer to this image until the next full screenshot."
     )]
-    async fn screenshot(&self, Parameters(p): Parameters<ScreenshotParams>) -> Result<CallToolResult, ErrorData> {
+    async fn screenshot(
+        &self,
+        Parameters(p): Parameters<ScreenshotParams>,
+    ) -> Result<CallToolResult, ErrorData> {
         if p.settle.unwrap_or(false) {
             let _ = self.wait_pixels(None, Until::Stable(600), 8000, 0.002).await?;
         }
@@ -486,12 +539,18 @@ impl CuaServer {
         name = "pen_stroke",
         description = "Draw one continuous stylus stroke in screenshot pixels. Try points=[[100,200,0.3],[180,140,1],[260,200,0.3]], smooth=true for a tapered arc. Pressure and tilt interpolate. Use computer_batch for separate strokes or settle=true for a screenshot."
     )]
-    async fn pen_stroke(&self, Parameters(p): Parameters<PenStrokeParams>) -> Result<CallToolResult, ErrorData> {
+    async fn pen_stroke(
+        &self,
+        Parameters(p): Parameters<PenStrokeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
         self.do_pen_stroke(&p.points, &p.style, p.smooth, p.duration, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
-    #[tool(name = "left_mouse_down", description = "Press and hold the left mouse button at the current cursor position. Pair with left_mouse_up.")]
+    #[tool(
+        name = "left_mouse_down",
+        description = "Press and hold the left mouse button at the current cursor position. Pair with left_mouse_up."
+    )]
     async fn left_mouse_down(&self) -> Result<CallToolResult, ErrorData> {
         self.do_button(Button::Left, true).await?;
         self.done(false).await
@@ -503,13 +562,19 @@ impl CuaServer {
         self.done(false).await
     }
 
-    #[tool(name = "cursor_position", description = "Get the current cursor position in the last screenshot's pixels.")]
+    #[tool(
+        name = "cursor_position",
+        description = "Get the current cursor position in the last screenshot's pixels."
+    )]
     async fn cursor_position(&self) -> Result<CallToolResult, ErrorData> {
         let s = self.do_cursor_position().await?;
         Ok(CallToolResult::success(vec![Content::text(s)]))
     }
 
-    #[tool(name = "hold_key", description = "Hold a key or chord down for `duration` seconds, then release it.")]
+    #[tool(
+        name = "hold_key",
+        description = "Hold a key or chord down for `duration` seconds, then release it."
+    )]
     async fn hold_key(&self, Parameters(p): Parameters<HoldKeyParams>) -> Result<CallToolResult, ErrorData> {
         self.do_hold_key(&p.text, p.duration).await?;
         self.done(false).await
@@ -527,22 +592,33 @@ impl CuaServer {
         name = "switch_display",
         description = "Restrict screenshots to one monitor (by connector name as doctor lists them, or \"primary\"), or pass \"all\" to see the whole desktop again. Returns a screenshot of the selection at up to 2576 px (or `max_side`); coordinates you pass afterwards are pixels of that screenshot. Use it when a window lives on a side monitor that is small in the full-desktop view."
     )]
-    async fn switch_display(&self, Parameters(p): Parameters<SwitchDisplayParams>) -> Result<CallToolResult, ErrorData> {
+    async fn switch_display(
+        &self,
+        Parameters(p): Parameters<SwitchDisplayParams>,
+    ) -> Result<CallToolResult, ErrorData> {
         let want = p.display.trim();
         let status: Status = self.blocking(|c| c.call(&Request::Status)?.data()).await?;
         let placed: Vec<_> = status.displays.iter().filter(|d| d.desktop.is_some()).collect();
         let region = if want.eq_ignore_ascii_case("all") {
             None
         } else if want.eq_ignore_ascii_case("primary") {
-            placed.iter().find(|d| (d.scale - 1.0).abs() < 1e-3).or(placed.first())
-                .ok_or_else(|| bad("no display is placed"))?.desktop
+            placed
+                .iter()
+                .find(|d| (d.scale - 1.0).abs() < 1e-3)
+                .or(placed.first())
+                .ok_or_else(|| bad("no display is placed"))?
+                .desktop
         } else {
             let normalize = |name: &str| name.to_ascii_uppercase().replace("HDMI-A-", "HDMI-");
             let key = normalize(want);
-            placed.iter().find(|d| normalize(&d.name) == key).ok_or_else(|| {
-                let names = placed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
-                bad(format!("no placed display named {want}; available: {names}, primary, all"))
-            })?.desktop
+            placed
+                .iter()
+                .find(|d| normalize(&d.name) == key)
+                .ok_or_else(|| {
+                    let names = placed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+                    bad(format!("no placed display named {want}; available: {names}, primary, all"))
+                })?
+                .desktop
         };
         let frame = self.refresh(region, p.max_side.unwrap_or(self.max_side)).await?;
         Ok(CallToolResult::success(vec![frame]))
@@ -552,10 +628,18 @@ impl CuaServer {
         name = "wait_for_stable",
         description = "Block until the screen (or a region) has stopped changing for quiet_ms, then take a screenshot. Use after an action that triggers loading or animation instead of guessing a wait. Reports whether it settled or timed out."
     )]
-    async fn wait_for_stable(&self, Parameters(p): Parameters<WaitStableParams>) -> Result<CallToolResult, ErrorData> {
+    async fn wait_for_stable(
+        &self,
+        Parameters(p): Parameters<WaitStableParams>,
+    ) -> Result<CallToolResult, ErrorData> {
         let region = self.region_xywh(p.region)?;
         let (stable, secs, ratio) = self
-            .wait_pixels(region, Until::Stable(p.quiet_ms.unwrap_or(600)), p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.002))
+            .wait_pixels(
+                region,
+                Until::Stable(p.quiet_ms.unwrap_or(600)),
+                p.timeout_ms.unwrap_or(8000),
+                p.threshold.unwrap_or(0.002),
+            )
             .await?;
         Ok(CallToolResult::success(vec![
             Content::text(format!(
@@ -572,9 +656,14 @@ impl CuaServer {
         name = "wait_for_change",
         description = "Block until the screen (or a region) differs from how it looks now by at least threshold, then take a screenshot. Confirms an action had an effect without polling."
     )]
-    async fn wait_for_change(&self, Parameters(p): Parameters<WaitChangeParams>) -> Result<CallToolResult, ErrorData> {
+    async fn wait_for_change(
+        &self,
+        Parameters(p): Parameters<WaitChangeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
         let region = self.region_xywh(p.region)?;
-        let (changed, secs, ratio) = self.wait_pixels(region, Until::Changed, p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.01)).await?;
+        let (changed, secs, ratio) = self
+            .wait_pixels(region, Until::Changed, p.timeout_ms.unwrap_or(8000), p.threshold.unwrap_or(0.01))
+            .await?;
         Ok(CallToolResult::success(vec![
             Content::text(format!(
                 "{} after {:.1}s (change ratio {:.4})",
@@ -598,7 +687,10 @@ impl CuaServer {
         Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
-    #[tool(name = "doctor", description = "Report whether capture, input and clipboard paste are available and why not.")]
+    #[tool(
+        name = "doctor",
+        description = "Report whether capture, input and clipboard paste are available and why not."
+    )]
     async fn doctor(&self) -> Result<CallToolResult, ErrorData> {
         let h = self.detect_hand().await;
         *self.hand.lock().await = Some((Instant::now(), h.clone()));
@@ -705,7 +797,10 @@ mod preflight_tests {
         let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(input.as_bytes()));
         let mut writer = Vec::new();
         let init = preflight_initialize(&mut reader, &mut writer).await.unwrap();
-        assert_eq!(init.as_deref(), Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n"));
+        assert_eq!(
+            init.as_deref(),
+            Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n")
+        );
         let out = String::from_utf8(writer).unwrap();
         let resp: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         assert_eq!(resp["id"], 1);

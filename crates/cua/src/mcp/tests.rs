@@ -2,12 +2,7 @@ use super::*;
 use kmscua::{Header, Reply};
 use serde_json::{json, Value};
 
-pub(super) const SIDE: Rect = Rect {
-    x: 256,
-    y: 24,
-    width: 160,
-    height: 96,
-};
+pub(super) const SIDE: Rect = Rect { x: 256, y: 24, width: 160, height: 96 };
 
 pub(super) struct Desktop {
     pen: bool,
@@ -49,22 +44,16 @@ impl Backend for Desktop {
                     "desktop":SIDE, "scale":2.0
                 }]
             }),
-            Request::Screenshot {
-                region, max_side, ..
-            } => {
-                anyhow::ensure!(!self.fail_frame.swap(false, std::sync::atomic::Ordering::Relaxed), "capture failed");
-                let r = region.unwrap_or(Rect {
-                    x: 0,
-                    y: 0,
-                    width: 416,
-                    height: 160,
-                });
+            Request::Screenshot { region, max_side, .. } => {
+                anyhow::ensure!(
+                    !self.fail_frame.swap(false, std::sync::atomic::Ordering::Relaxed),
+                    "capture failed"
+                );
+                let r = region.unwrap_or(Rect { x: 0, y: 0, width: 416, height: 160 });
                 let scale = r.width.div_ceil(max_side.unwrap_or(r.width));
                 let (w, h) = (r.width / scale, r.height / scale);
-                image::RgbaImage::new(w, h).write_to(
-                    &mut std::io::Cursor::new(&mut payload),
-                    image::ImageFormat::Png,
-                )?;
+                image::RgbaImage::new(w, h)
+                    .write_to(&mut std::io::Cursor::new(&mut payload), image::ImageFormat::Png)?;
                 json!({
                     "origin_x":r.x, "origin_y":r.y, "width":w, "height":h,
                     "source_width":r.width, "source_height":r.height, "scale":scale,
@@ -73,15 +62,7 @@ impl Backend for Desktop {
             }
             _ => json!({}),
         };
-        Ok(Reply {
-            header: Header {
-                ok: true,
-                error: None,
-                data,
-                bytes: payload.len() as u64,
-            },
-            payload,
-        })
+        Ok(Reply { header: Header { ok: true, error: None, data, bytes: payload.len() as u64 }, payload })
     }
 }
 
@@ -90,16 +71,9 @@ pub(super) fn params<T: serde::de::DeserializeOwned>(args: Value) -> Parameters<
 }
 
 pub(super) async fn focused(pen: bool) -> (CuaServer, Arc<Desktop>) {
-    let desktop = Arc::new(Desktop {
-        pen,
-        fail_frame: Default::default(),
-        calls: Mutex::default(),
-    });
+    let desktop = Arc::new(Desktop { pen, fail_frame: Default::default(), calls: Mutex::default() });
     let server = CuaServer::new(desktop.clone(), 80);
-    server
-        .switch_display(params(json!({"display":"HDMI-A-1", "max_side":80})))
-        .await
-        .unwrap();
+    server.switch_display(params(json!({"display":"HDMI-A-1", "max_side":80}))).await.unwrap();
     desktop.take();
     (server, desktop)
 }
@@ -128,7 +102,7 @@ fn change_detection_compares_geometry_and_rgb_only() {
     let a = RgbaImage::new(4, 2);
     let mut b = RgbaImage::from_pixel(4, 2, Rgba([16, 16, 16, 255]));
     assert_eq!(CuaServer::changed_ratio(&a, &b), 0.0);
-    b.put_pixel(1,1,Rgba([17,16,16,0]));
+    b.put_pixel(1, 1, Rgba([17, 16, 16, 0]));
     assert_eq!(CuaServer::changed_ratio(&a, &b), 0.125);
-    assert_eq!(CuaServer::changed_ratio(&a, &RgbaImage::new(2,4)), 1.0);
+    assert_eq!(CuaServer::changed_ratio(&a, &RgbaImage::new(2, 4)), 1.0);
 }
