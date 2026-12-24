@@ -6,6 +6,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod listener;
+pub use listener::Listener;
 pub mod stream;
 mod stroke;
 pub use stroke::sample_stroke;

@@ -3,8 +3,7 @@ mod stream;
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -259,12 +258,11 @@ impl Daemon {
         if let Some(dir) = socket.parent() {
             fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
-        let _ = fs::remove_file(socket);
-        let listener = UnixListener::bind(socket).with_context(|| format!("bind {}", socket.display()))?;
-        fs::set_permissions(socket, fs::Permissions::from_mode(0o660))?;
+        let listener = kmscua::Listener::bind(socket, 0o660)
+            .with_context(|| format!("listen on {}", socket.display()))?;
         chown_socket(socket, owner, group)?;
         log::info!("listening on {}", socket.display());
-        for conn in listener.incoming() {
+        for conn in listener.socket.incoming() {
             match conn {
                 Ok(stream) => {
                     if let Err(e) = self.handle(stream) {

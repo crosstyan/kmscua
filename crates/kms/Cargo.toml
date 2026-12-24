@@ -17,3 +17,4 @@ serde_json.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
+tempfile = "3"
