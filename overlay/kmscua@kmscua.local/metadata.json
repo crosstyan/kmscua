@@ -1,8 +1,0 @@
-{
-  "uuid": "kmscua@kmscua.local",
-  "name": "kmscua Skydive",
-  "description": "Session controls and click-through annotations for kmscua on Wayland.",
-  "version": 1,
-  "shell-version": ["51"],
-  "session-modes": ["user"]
-}

@@ -1,0 +1,50 @@
+# Daemon clients
+
+| Component | Owns | Requires |
+|---|---|---|
+| [`cuad`](../crates/cuad/src/server.rs) | DRM devices, layout revision, cursor, uinput, seat activity | Device access |
+| [`kmscua`](../crates/kms/src/lib.rs) | Requests, replies, [frame leases](../crates/kms/src/stream.rs) | Unix socket |
+| [`kmscua-desktop`](../crates/desktop/src/backend.rs) | Session layout, keyboard, accessibility, private Sway, X11 | Selected backend |
+| [`cua`](../crates/cua/src/mcp.rs) | Desktop selection, tools, image coordinates | MCP over stdio |
+
+## External client
+
+```toml
+[dependencies]
+kmscua = { path = "../kmscua/crates/kms" }
+```
+
+| Operation | Client API |
+|---|---|
+| Connect | `Client::from_env()` reads `KMSCUA_SOCKET`, default `/run/kmscua/cuad.sock` |
+| Geometry | `client.status()?` |
+| Single image | `client.call(&Request::Screenshot { … })?` → PNG or JPEG |
+| Input | `client.call(&Request::…)?` |
+| Human activity | `client.activity_watch()?` → dedicated connection |
+| Recorder or video source | `client.stream(fps)?` → primary scanout only |
+
+## DMA-BUF
+
+```sh
+cargo run --locked -p kmscua --example frames
+```
+
+[Metadata-only consumer](../crates/kms/examples/frames.rs)
+
+| Step | Contract |
+|---|---|
+| Grant | Socket access and `cuad --stream-user USER` or `KMSCUA_STREAM_USER=USER`. Disabled by default. Trust this UID with the full primary buffer, including other windows |
+| Start | 1–60 fps. First successful export completes the handshake |
+| Receive | `let frame = stream.next_frame()?;` One fresh `SCM_RIGHTS` descriptor per frame, even for a reused framebuffer ID |
+| Inspect | `frame.header` carries sequence, capture time in µs since daemon start, layout revision, region, render node, fourcc, modifier, planes, offsets and pitches |
+| Import | `frame.as_fd()` from `std::os::fd::AsFd`. Check geometry, revision and format before import. The compositor can reuse scanout storage |
+| Finish | Complete reads or wait for hardware fences, then `frame.ack()?`. Dropping an unfinished frame closes the stream. ACK controls pacing, it cannot freeze a display buffer |
+| Wire | Little-endian u32 size, ≤4096 bytes JSON, one descriptor. One-byte ACK carries the next requested fps. No pixel payload |
+
+| Path | Pixel storage |
+|---|---|
+| Hardware consumer | Import the borrowed DMA-BUF directly when supported |
+| Software consumer | Optional [`libdrmtap::RenderContext::convert`](../crates/libdrmtap/src/split.rs) reads into reusable CPU storage |
+| MCP | PNG or JPEG response, then base64 for MCP |
+| Xvfb | MIT-SHM, in-place channel conversion and cursor |
+| Private Sway | PNG from grim |

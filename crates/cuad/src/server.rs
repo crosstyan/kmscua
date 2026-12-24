@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use kmscua_proto::{
+use kmscua::{
     read_json_frame, write_frame, Header, PenPoint, ImageFormat, LayoutMonitor, Rect, Request,
     Status,
 };

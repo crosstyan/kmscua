@@ -11,7 +11,7 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(name = "cuad", version = env!("KMSCUA_BUILD"), about)]
 struct Args {
-    #[arg(long, default_value = kmscua_proto::DEFAULT_SOCKET, help = "Unix socket to listen on")]
+    #[arg(long, default_value = kmscua::DEFAULT_SOCKET, help = "Unix socket to listen on")]
     socket: PathBuf,
     #[arg(long, default_value = "kmscua", help = "Group that may connect (socket is chgrp'd to it, mode 0660)")]
     group: String,

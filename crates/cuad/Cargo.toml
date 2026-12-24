@@ -11,8 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustix = { version = "1", features = ["net", "event", "fs"] }
-kmscua-stream = { path = "../stream" }
-kmscua-proto = { path = "../proto" }
+kmscua = { path = "../kms" }
 libdrmtap = { path = "../libdrmtap" }
 anyhow.workspace = true
 serde.workspace = true

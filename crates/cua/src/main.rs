@@ -1,5 +1,4 @@
-#[cfg(feature = "skydive")]
-mod skydive;
+mod mcp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,11 +6,11 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 #[cfg(feature = "dbus")]
-use kmscua_mcp::layout;
-use kmscua_mcp::{
+use kmscua_desktop::layout;
+use kmscua_desktop::{
     handedness, private_desktop::PrivateDesktop, type_text, Backend,
 };
-use kmscua_proto::{
+use kmscua::{
     validate_stroke, Button, Client, ImageFormat, PenPoint, Rect, Request, ScreenshotInfo,
 };
 
@@ -37,9 +36,6 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    #[cfg(feature = "skydive")]
-    #[command(about = "WebRTC video and controls. Local loopback unless --connect")]
-    Skydive(skydive::Options),
     #[command(about = "Check the daemon (or private desktop), the session, and helper tools")]
     Doctor,
     #[command(about = "Daemon or private desktop status JSON")]
@@ -270,7 +266,7 @@ impl Args {
 fn open_backend(args: &Args) -> Result<Arc<dyn Backend>> {
     #[cfg(feature = "x11")]
     if let Some(name) = &args.x11 {
-        return Ok(Arc::new(kmscua_mcp::x11::X11::open(name)?));
+        return Ok(Arc::new(kmscua_desktop::x11::X11::open(name)?));
     }
     if let Some(dir) = &args.private {
         return Ok(Arc::new(PrivateDesktop::open(dir)?));
@@ -284,12 +280,6 @@ fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     match &args.cmd {
-        #[cfg(feature = "skydive")]
-        Cmd::Skydive(options) => {
-            #[cfg(feature = "x11")]
-            if args.x11.is_some() { bail!("Skydive has no X11 source"); }
-            skydive::run(&client(&args), args.private.as_deref(), options)
-        }
         Cmd::Doctor => {
             let backend = open_backend(&args)?;
             let hand = match backend.handedness() {
@@ -458,7 +448,7 @@ fn main() -> Result<()> {
             {
                 let rt = tokio::runtime::Runtime::new()?;
                 let text =
-                    rt.block_on(async { kmscua_mcp::atspi::Ui::connect().await?.get_focused().await })?;
+                    rt.block_on(async { kmscua_desktop::atspi::Ui::connect().await?.get_focused().await })?;
                 print!("{text}");
                 Ok(())
             }
@@ -482,7 +472,7 @@ fn main() -> Result<()> {
                     #[cfg(not(feature = "dbus"))]
                     log::warn!("layout not pushed (built without the dbus feature); capturing the first display only");
                 }
-                kmscua_mcp::serve_stdio(backend, *max_side).await
+                mcp::serve_stdio(backend, *max_side).await
             });
             rt.shutdown_timeout(std::time::Duration::from_secs(2));
             result

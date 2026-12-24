@@ -3,11 +3,9 @@
 
 import argparse
 import base64
-import io
 import json
 import os
 import select
-import shutil
 import socket
 import struct
 import subprocess
@@ -16,61 +14,6 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-
-def check_calibration(control, title, audit):
-    """Check the rendered candidates independently of the app's decoder."""
-    import cairo
-
-    def event(name):
-        assert select.select([audit], [], [], 6)[0], f"no {name} event"
-        row = json.loads(audit.readline())
-        assert row["event"] == name, row
-        return row
-
-    def tile(image, x, top):
-        data, stride = image.get_data(), image.get_stride()
-        return b"".join(
-            data[i * stride + 4 * x : i * stride + 4 * (x + 320)] for i in range(top, top + 180)
-        )
-
-    def match(y, reference=None):
-        until = time.monotonic() + 3
-        while True:
-            image = cairo.ImageSurface.create_from_png(io.BytesIO(control("frame")))
-            assert (image.get_width(), image.get_height()) == (1280, 720)
-            target = reference or tile(image, 80, 132)
-            hits = [i for i, x in enumerate((80, 480, 880)) if tile(image, x, y) == target]
-            if len(hits) == 1:
-                return hits[0], target
-            if time.monotonic() > until:
-                raise AssertionError(f"expected one matching tile at y={y}, found {hits}")
-            time.sleep(0.05)
-
-    ready = event("ready")
-    guard = ["guard", str(title("Scanout Lab / output")["id"])]
-    output, reference = match(386)
-    assert ready["exact"] == "ABC"[output]
-    for i in ((output + 1) % 3, output):
-        control(*guard, "click", str(240 + i * 400), "620")
-        choice = event("select")
-        assert choice["output"] == "ABC"[i] and choice["correct"] == (i == output)
-    title("Scanout Lab / scanning")
-    sweep = event("sweep")
-    assert sweep["seconds"] - choice["seconds"] >= 2.98
-    title("Scanout Lab / stride")
-    intact, _ = match(268, reference)
-    pitches = sweep["candidates"]
-    assert pitches[intact] == sweep["exact"]
-    for i in ((intact + 1) % 3, intact):
-        control(*guard, "type", str(pitches[i]))
-        control(*guard, "key", "Return")
-        answer = event("verify")
-        assert answer["entered"] == pitches[i] and answer["correct"] == (i == intact)
-    done = event("verified")
-    title("Scanout Lab / verified")
-    assert done["pixels"] == 320 * 180 and done["row_padding"] == pitches[intact] - 1280
-    assert done["receipt"]
-    print("Passed: unique pixel matches, delayed stride, wrong answers rejected and run ID")
 
 def check_tablet(directory, control, title, guard):
     start = [0, 110, 120, 0.3, -30, 20]
@@ -154,7 +97,7 @@ def check_mcp(cua, directory, tablet):
             if server.poll() is None:
                 server.kill()
 
-def test(directory, calibrate, tablet, xwayland):
+def test(directory, tablet, xwayland):
     def control(*args, data=None, fail=False):
         r = subprocess.run(
             [HERE / "control", directory, *args],
@@ -186,8 +129,7 @@ def test(directory, calibrate, tablet, xwayland):
         WAYLAND_SOCKET="123",
         DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus",
     )
-    width, app = (1280, "calibrate") if calibrate else (960, "demo")
-    cmd = [HERE / "start", directory, "--size", f"{width}x720"]
+    cmd = [HERE / "start", directory, "--size", "960x720"]
     if tablet:
         cmd.append("--tablet")
     if xwayland:
@@ -195,20 +137,13 @@ def test(directory, calibrate, tablet, xwayland):
     cmd.append("--")
     if xwayland:
         cmd.extend(["env", "GDK_BACKEND=x11"])
-    p = subprocess.Popen(
-        [*cmd, HERE / app],
-        env=env,
-        stdout=subprocess.PIPE if calibrate else None,
-        bufsize=0,
-    )
+    p = subprocess.Popen([*cmd, HERE / "demo"], env=env)
     try:
         info = json.loads(control("wait"))
-        expected = {"width": width, "height": 720, "backend": "sway"}
+        expected = {"width": 960, "height": 720, "backend": "sway"}
         if tablet:
             expected["tablet"] = True
         assert info == expected
-        if calibrate:
-            return check_calibration(control, title, p.stdout)
         focus = title("Private notes")
         pid = focus["pid"]
         guest = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
@@ -230,44 +165,6 @@ def test(directory, calibrate, tablet, xwayland):
         assert struct.unpack(">II", before[16:24]) == (960, 720)
         guard = ["guard", str(focus["id"])]
         assert b"focus changed" in control("guard", "0", "type", "wrong", fail=True)
-        if cua := os.environ.get("KMSCUA_TEST_SKYDIVE"):
-            exe = shutil.copyfile(cua, directory / "cua")
-            exe.chmod(0o700)
-            shutil.copy2(HERE / "test-peer", directory / "cua-skydive")
-            with (
-                tempfile.TemporaryFile() as log,
-                subprocess.Popen(
-                    [
-                        exe,
-                        "skydive",
-                        "--private",
-                        directory,
-                        "--connect",
-                        "--interactive",
-                        "--execute",
-                        "--max-actions",
-                        "4",
-                        "offline test",
-                    ],
-                    stdin=subprocess.PIPE,
-                    stderr=log,
-                    env={"HOME": str(directory), "PATH": "/usr/bin:/bin"},
-                ) as controller,
-            ):
-                try:
-                    status = controller.wait(timeout=12)
-                    log.seek(0)
-                    output = log.read()
-                    assert status == 0, output
-                    assert output.count(b'Skydive  "Test label"') == 2, output
-                    assert b'Skydive  "stale"' not in output, output
-                finally:
-                    if controller.poll() is None:
-                        controller.kill()
-            title("Saved: Desktop")
-            control(*guard, "click", "480", "355")
-            control(*guard, "key", "ctrl+a")
-            print("Passed: labels, stale generation, fresh frame, move + click and action budget")
         if xwayland:
             control(*guard, "click", "480", "355")
             time.sleep(0.2)
@@ -313,9 +210,8 @@ def test(directory, calibrate, tablet, xwayland):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--calibrate", action="store_true", help="test the Scanout Lab GTK app")
     parser.add_argument("--tablet", action="store_true", help="test the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="run the GTK fixture on private X11")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        test(Path(directory), args.calibrate, args.tablet, args.xwayland)
+        test(Path(directory), args.tablet, args.xwayland)

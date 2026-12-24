@@ -1,9 +1,9 @@
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use kmscua_mcp::x11::X11;
-use kmscua_mcp::Backend;
-use kmscua_proto::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
+use kmscua_desktop::x11::X11;
+use kmscua_desktop::Backend;
+use kmscua::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
 use std::io::BufRead;
 use std::process::{Command, Stdio};
 use x11rb::connection::Connection;
@@ -197,7 +197,7 @@ fn click_focuses_and_typing_reaches_the_window() {
         c.get_keyboard_mapping(s.min_keycode, s.max_keycode - s.min_keycode + 1).unwrap().reply().unwrap().keysyms
     };
     let map_before = mapping(&conn);
-    kmscua_mcp::type_text(&b, "é铃").unwrap();
+    kmscua_desktop::type_text(&b, "é铃").unwrap();
     let uni = wait_events(&conn, 2, Duration::from_secs(5), |e| matches!(e, Event::KeyPress(_)));
     assert_eq!(uni.len(), 2, "two key presses for two characters");
     assert_eq!(mapping(&conn), map_before, "spare keycodes were not unbound");

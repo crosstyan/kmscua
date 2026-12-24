@@ -5,31 +5,9 @@ user="${1:-${SUDO_USER:-$(id -un)}}"
 
 git -C "$here" submodule update --init
 
-set --
-skydive="${KMSCUA_SKYDIVE:-0}"
-if [ "$skydive" = 1 ]; then
-    set -- "$@" --features cua/live-stream
-fi
-cargo build --release --locked -p cua -p cuad --manifest-path "$here/Cargo.toml" "$@"
-if [ "$skydive" = 1 ]; then
-    cargo build --release --locked --manifest-path "$here/skydive/Cargo.toml"
-fi
-
-libexec=/usr/local/libexec/kmscua
+cargo build --release --locked -p cua -p cuad --manifest-path "$here/Cargo.toml"
 sudo install -m755 "$here/target/release/cuad" /usr/local/bin/cuad
 sudo install -m755 "$here/target/release/cua" /usr/local/bin/cua
-if [ "$skydive" = 1 ]; then
-    sudo install -d "$libexec"
-    sudo install -m755 "$here/overlay/kmscua-overlay" "$libexec/kmscua-overlay"
-    sudo install -m755 "$here/skydive/target/release/cua-skydive" "$libexec/cua-skydive"
-    sudo rm -f /usr/local/bin/cua-skydive /usr/local/bin/kmscua-overlay
-    sudo rm -f "$libexec"/cua-pion "$libexec"/cua-pion-ssh "$libexec"/cua-pion-exit-v1 \
-        /usr/local/bin/cua-pion /usr/local/bin/cua-pion-ssh /usr/local/bin/cua-pion-exit-v1
-    sudo install -d /usr/local/share/doc/kmscua
-    sudo install -m644 "$here/LICENSE" "$here/skydive/LICENSE.opendyv" \
-        "$here/skydive/NOTICE.opendyv" "$here/skydive/LICENSE.openh264" \
-        /usr/local/share/doc/kmscua/
-fi
 getent group kmscua >/dev/null || sudo groupadd --system kmscua
 sudo usermod -aG kmscua "$user"
 sudo install -m644 "$here/packaging/cuad.service" /etc/systemd/system/cuad.service

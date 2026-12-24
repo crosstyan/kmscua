@@ -2,24 +2,9 @@ use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr;
 
-use serde::{Deserialize, Serialize};
+pub use kmscua::stream::DmaBufDesc;
 
 use super::{check, ffi, DrmTap, Error, Frame, Result};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DmaBufDesc {
-    pub width: u32,
-    pub height: u32,
-    pub format: u32,
-    pub modifier: u64,
-    pub fb_id: u32,
-    pub num_planes: u32,
-    pub offsets: [u32; 4],
-    pub pitches: [u32; 4],
-    pub hdr_eotf: u32,
-    pub hdr_max_nits: u32,
-}
 
 #[derive(Debug)]
 pub struct ExportedFrame {
@@ -34,7 +19,12 @@ fn invalid(message: &str) -> Error {
     }
 }
 
-impl DmaBufDesc {
+trait NativeDescriptor {
+    fn buffer_size(&self) -> Result<usize>;
+    fn with_fd(self, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc;
+}
+
+impl NativeDescriptor for DmaBufDesc {
     fn buffer_size(&self) -> Result<usize> {
         const MAX_DIM: u32 = 32768;
         const MAX_BYTES: u64 = 7680 * 4320 * 4;
@@ -56,7 +46,7 @@ impl DmaBufDesc {
         Ok(bytes as usize)
     }
 
-    fn with_fd(self, fd: &OwnedFd) -> ffi::drmtap_dmabuf_desc {
+    fn with_fd(self, fd: BorrowedFd<'_>) -> ffi::drmtap_dmabuf_desc {
         ffi::drmtap_dmabuf_desc {
             dma_buf_fd: fd.as_raw_fd(),
             width: self.width,
@@ -152,7 +142,7 @@ impl RenderContext {
         })
     }
 
-    pub fn convert(&mut self, desc: &DmaBufDesc, fd: &OwnedFd) -> Result<ConvertedFrame<'_>> {
+    pub fn convert(&mut self, desc: &DmaBufDesc, fd: BorrowedFd<'_>) -> Result<ConvertedFrame<'_>> {
         let size = desc.buffer_size()?;
         if self.pixels.len() < size {
             self.pixels.resize(size, 0);
@@ -200,6 +190,7 @@ impl Drop for RenderContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd;
     use std::fs::File;
 
     fn example() -> DmaBufDesc {
@@ -226,7 +217,7 @@ mod tests {
         let received: DmaBufDesc = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(received, desc);
         let fd: OwnedFd = File::open("/dev/null").unwrap().into();
-        let raw = received.with_fd(&fd);
+        let raw = received.with_fd(fd.as_fd());
         assert_eq!(raw.dma_buf_fd, fd.as_raw_fd());
         assert_eq!(raw.modifier, desc.modifier);
         assert_eq!(raw.offsets, desc.offsets);
@@ -298,7 +289,7 @@ mod tests {
             pixels: Vec::new(),
         };
         let fd: OwnedFd = File::open("/dev/null").unwrap().into();
-        let err = renderer.convert(&example(), &fd).unwrap_err();
+        let err = renderer.convert(&example(), fd.as_fd()).unwrap_err();
         assert_eq!(err.code, -libc::EINVAL);
         drop(renderer);
         assert!(fd.try_clone().is_ok());

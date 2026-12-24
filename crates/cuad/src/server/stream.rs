@@ -3,8 +3,8 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kmscua_proto::{write_frame, Header, Rect};
-use kmscua_stream::{recv_ack, send_frame, FrameHeader, MAX_FPS};
+use kmscua::{write_frame, Header, Rect};
+use kmscua::stream::{recv_ack, send_frame, FrameHeader, MAX_FPS};
 use libdrmtap::ExportedFrame;
 
 use super::{reply_err, CaptureCmd, Daemon};
@@ -103,8 +103,8 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kmscua_proto::read_json_frame;
-    use kmscua_stream::{recv_frame, send_ack};
+    use kmscua::read_json_frame;
+    use kmscua::stream::{recv_frame, send_ack};
 
     fn export(rev: u64) -> Export {
         let desc = libdrmtap::DmaBufDesc {

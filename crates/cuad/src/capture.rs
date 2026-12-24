@@ -3,7 +3,7 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Result};
 use image::RgbaImage;
 use kmscua_pixels::{clamp_rect, composite_cursor, finish, resample, Shot};
-use kmscua_proto::{CursorInfo, DisplayInfo, ImageFormat, LayoutMonitor, Rect, ScreenshotInfo};
+use kmscua::{CursorInfo, DisplayInfo, ImageFormat, LayoutMonitor, Rect, ScreenshotInfo};
 use libdrmtap::{Config, DrmTap};
 
 use crate::input::MotionTracker;

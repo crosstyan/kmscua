@@ -599,29 +599,22 @@ name = "cua"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "atspi",
  "base64",
  "clap",
  "env_logger",
- "futures-util",
  "image",
+ "kmscua",
  "kmscua-buildinfo",
- "kmscua-pixels",
- "kmscua-proto",
- "kmscua-stream",
+ "kmscua-desktop",
  "log",
- "memmap2",
  "rmcp",
- "rustix",
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
- "wayland-client",
  "x11rb",
- "xkbcommon-dl",
  "xkeysym",
- "zbus",
 ]
 
 [[package]]
@@ -633,10 +626,9 @@ dependencies = [
  "env_logger",
  "evdev",
  "image",
+ "kmscua",
  "kmscua-buildinfo",
  "kmscua-pixels",
- "kmscua-proto",
- "kmscua-stream",
  "libc",
  "libdrmtap",
  "log",
@@ -1258,8 +1250,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmscua"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kmscua-buildinfo"
 version = "0.1.0"
+
+[[package]]
+name = "kmscua-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "atspi",
+ "futures-util",
+ "image",
+ "kmscua",
+ "kmscua-buildinfo",
+ "kmscua-pixels",
+ "log",
+ "memmap2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wayland-client",
+ "x11rb",
+ "xkbcommon-dl",
+ "xkeysym",
+ "zbus",
+]
 
 [[package]]
 name = "kmscua-pixels"
@@ -1268,29 +1294,7 @@ dependencies = [
  "anyhow",
  "fast_image_resize",
  "image",
- "kmscua-proto",
-]
-
-[[package]]
-name = "kmscua-proto"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kmscua-stream"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "image",
- "kmscua-proto",
- "libdrmtap",
- "rustix",
- "serde",
- "serde_json",
+ "kmscua",
 ]
 
 [[package]]
@@ -1309,9 +1313,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 name = "libdrmtap"
 version = "0.5.4"
 dependencies = [
+ "kmscua",
  "libc",
  "libdrmtap-sys",
- "serde",
  "serde_json",
 ]
 

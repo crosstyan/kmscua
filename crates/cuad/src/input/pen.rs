@@ -1,5 +1,5 @@
 use super::*;
-use kmscua_proto::{sample_stroke, PenPoint};
+use kmscua::{sample_stroke, PenPoint};
 
 pub(super) fn build_pen(name: &str, desktop: Rect) -> Option<VirtualDevice> {
     match create_pen(name, desktop) {

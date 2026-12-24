@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use image::{codecs::jpeg::JpegEncoder, ImageBuffer, ImageEncoder, Rgba, RgbaImage};
-use kmscua_proto::{CursorInfo, ImageFormat, Rect, ScreenshotInfo};
+use kmscua::{CursorInfo, ImageFormat, Rect, ScreenshotInfo};
 
 pub struct Shot<B = Vec<u8>> {
     pub rgba: ImageBuffer<Rgba<u8>, B>,

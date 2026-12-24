@@ -2,6 +2,8 @@
 
 Linux computer use over stdio MCP. The host agent supplies the model.
 
+[Daemon client API and DMA-BUF example](docs/clients.md) · [Desktop lifetimes](docs/states.md)
+
 ## Choose a desktop
 
 | Use case | MCP server | Input and focus | Cost and limits |
@@ -116,9 +118,10 @@ codex mcp add kmscua -- /usr/local/bin/cua mcp
 | Removed | Current path |
 |---|---|
 | `live`, `decide`, `providers`, Go worker | Harness + MCP |
-| `--tools` profiles | One Sky-style schema on both servers |
+| `--tools` profiles | One Sky-style schema across backends |
 | `xcua` and built-in Xvfb lifecycle | `cua --x11 env mcp` |
-| Recording, replay, timeline tools, Jetson encoder | Screenshots and private preview only |
+| Recording, replay, timeline tools, Jetson encoder | External clients can import [DMA-BUFs](docs/clients.md#dma-buf) |
+| `cua skydive` and GNOME overlay | Separate local `kmscua-skydive` project |
 
 ## Verification
 
@@ -129,4 +132,4 @@ cargo build --locked -p cua
 KMSCUA_TEST_CUA=target/debug/cua private-desktop/smoke
 ```
 
-[Optional Skydive](docs/skydive-linux.md) · [State transitions](docs/states.md) · [Tool comparisons](docs/vendor-tool-shapes.md) · [Capture measurements](docs/prior-art.md) · [MIT](LICENSE) · [libdrmtap](LICENSE.libdrmtap)
+[State transitions](docs/states.md) · [Tool comparisons](docs/vendor-tool-shapes.md) · [Capture measurements](docs/prior-art.md) · [MIT](LICENSE) · [libdrmtap](LICENSE.libdrmtap)

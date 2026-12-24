@@ -1,0 +1,35 @@
+[package]
+name = "kmscua-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop backends, focus, layout and typing for unprivileged clients"
+
+[features]
+default = ["atspi", "wayland-keymap"]
+x11 = ["dep:x11rb", "dep:memmap2", "dep:xkbcommon-dl", "dep:xkeysym"]
+wayland-keymap = ["dep:wayland-client", "dep:rustix", "dep:xkbcommon-dl"]
+dbus = ["dep:zbus", "dep:tokio"]
+atspi = ["dbus", "dep:atspi", "dep:futures-util"]
+
+[dependencies]
+kmscua = { path = "../kms" }
+tokio = { version = "1", features = ["rt", "macros"], optional = true }
+x11rb = { version = "0.13", features = ["xtest", "xfixes", "shm"], optional = true }
+memmap2 = { version = "0.9", optional = true }
+xkeysym = { version = "0.2", optional = true }
+kmscua-pixels = { path = "../pixels" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+atspi = { version = "0.29", default-features = false, features = ["proxies", "connection", "tokio"], optional = true }
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+wayland-client = { version = "0.31.15", optional = true }
+rustix = { version = "1", features = ["event"], optional = true }
+xkbcommon-dl = { version = "0.4", optional = true }
+
+[build-dependencies]
+kmscua-buildinfo = { path = "../buildinfo" }

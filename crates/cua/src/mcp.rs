@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use kmscua_proto::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
+use kmscua::{Button, CursorInfo, ImageFormat, Rect, Request, ScreenshotInfo, Status};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Content, Implementation, ServerCapabilities, ServerInfo},
@@ -12,15 +12,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 #[cfg(feature = "atspi")]
-use crate::atspi;
-use crate::{
+use kmscua_desktop::atspi;
+use kmscua_desktop::{
     handedness::{self, Handedness},
     Backend,
 };
 
 mod pen;
 mod sky;
-pub use pen::{PenPointParam, PenStrokeParams, PenStyle};
+use pen::{PenStrokeParams, PenStyle};
 
 const MAX_IMAGE_SIDE: u32 = 2576;
 const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
@@ -403,7 +403,7 @@ impl CuaServer {
 
     async fn do_type(&self, text: &str) -> Result<(), ErrorData> {
         let t = text.to_string();
-        self.blocking(move |c| crate::type_text(c, &t)).await
+        self.blocking(move |c| kmscua_desktop::type_text(c, &t)).await
     }
 
     async fn do_button(&self, button: Button, down: bool) -> Result<(), ErrorData> {

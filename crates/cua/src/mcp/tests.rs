@@ -1,5 +1,5 @@
 use super::*;
-use kmscua_proto::{Header, Reply};
+use kmscua::{Header, Reply};
 use serde_json::{json, Value};
 
 pub(super) const SIDE: Rect = Rect {

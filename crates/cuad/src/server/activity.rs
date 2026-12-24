@@ -7,7 +7,7 @@ use std::thread::{Builder, JoinHandle};
 
 use anyhow::{bail, ensure, Context, Result};
 use evdev::{raw_stream::RawDevice, EventType, InputEvent, SynchronizationCode};
-use kmscua_proto::{write_frame, Header};
+use kmscua::{write_frame, Header};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 
@@ -230,7 +230,7 @@ fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kmscua_proto::{read_json_frame, Client, Request};
+    use kmscua::{read_json_frame, Client, Request};
     use std::io::Read;
     use std::os::unix::net::UnixListener;
     use std::time::Duration;

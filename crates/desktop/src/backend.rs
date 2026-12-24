@@ -1,0 +1,63 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use kmscua::{Client, Reply, Request, Status};
+
+use crate::handedness::Handedness;
+
+pub trait Backend: Send + Sync {
+    fn call(&self, req: &Request) -> Result<Reply>;
+
+    fn call_timeout(&self, req: &Request, timeout: Duration) -> Result<Reply> {
+        let _ = timeout;
+        self.call(req)
+    }
+
+    fn shutdown(&self) {}
+
+    fn supports_holds(&self) -> bool { true }
+
+    fn supports_pen(&self) -> bool {
+        false
+    }
+
+    fn types_unicode(&self) -> bool {
+        false
+    }
+
+    fn focused(&self) -> Option<Result<String>> {
+        None
+    }
+
+    fn handedness(&self) -> Option<Handedness> {
+        None
+    }
+
+    fn doctor(&self, buttons: Option<Handedness>) -> String {
+        let v = match self.call(&Request::Status).and_then(|r| r.data::<Status>()) {
+            Ok(s) => serde_json::json!({ "daemon": s, "buttons": buttons }),
+            Err(e) => serde_json::json!({ "daemon": null, "daemon_error": format!("{e:#}"), "buttons": buttons }),
+        };
+        serde_json::to_string_pretty(&v).unwrap_or_default()
+    }
+}
+
+impl Backend for Client {
+    fn supports_pen(&self) -> bool {
+        true
+    }
+
+    fn call(&self, req: &Request) -> Result<Reply> {
+        Client::call(self, req)
+    }
+
+    fn call_timeout(&self, req: &Request, timeout: Duration) -> Result<Reply> {
+        self.with_timeout(timeout).call(req)
+    }
+
+    fn doctor(&self, buttons: Option<Handedness>) -> String {
+        let mut d = crate::doctor(self);
+        d.buttons = buttons;
+        serde_json::to_string_pretty(&d).unwrap_or_default()
+    }
+}

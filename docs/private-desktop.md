@@ -1,6 +1,6 @@
 # Private Wayland desktop
 
-[Start and register](../README.md#private-sway) · [Launcher](../private-desktop/start) · [Client](../crates/cua/src/private_desktop.rs)
+[Start and register](../README.md#private-sway) · [Launcher](../private-desktop/start) · [Client](../crates/desktop/src/private_desktop.rs)
 
 | Resource | Scope |
 |---|---|
@@ -43,14 +43,6 @@ codex mcp add studio -- "$PWD/target/release/cua" --private "$session" mcp
 | [`pen_stroke`](../README.md#actions) | Pressure and tilt. Private input rejects modifier keys on pen strokes |
 | Viewer | GTK 4.6+, PyGObject. Omit `--monitor` for a window. 1–15 fps. Closing the viewer leaves Sway running |
 | App exit or `kill -TERM "$studio"` | Launcher removes both sockets and temporary profile. [Remove MCP registration](../README.md#private-sway) |
-
-## Scanout Lab
-
-```sh
-private-desktop/smoke --calibrate
-```
-
-[Randomized GTK fixture](../private-desktop/calibrate) · [Skydive observations](field-notes-skydive.md#hosted-scanout-lab-2026-12-20)
 
 ## Socket protocol
 

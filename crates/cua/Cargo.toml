@@ -3,40 +3,22 @@ name = "cua"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "kmscua client: CLI and MCP server for agents; talks to cuad and to AT-SPI"
-
-[lib]
-name = "kmscua_mcp"
-path = "src/lib.rs"
-
-[[bin]]
-name = "cua"
-path = "src/main.rs"
-
-[[test]]
-name = "skydive_daemon"
-required-features = ["skydive"]
+description = "Agent desktop control over stdio MCP"
 
 [features]
-skydive = []
-live-stream = ["skydive", "dep:kmscua-stream"]
 default = ["atspi", "wayland-keymap", "x11"]
-x11 = ["dep:x11rb", "dep:memmap2", "dep:xkbcommon-dl", "dep:xkeysym"]
-wayland-keymap = ["dep:wayland-client", "dep:rustix", "dep:xkbcommon-dl"]
-dbus = ["dep:zbus", "dep:futures-util"]
-atspi = ["dbus", "dep:atspi"]
+wayland-keymap = ["kmscua-desktop/wayland-keymap"]
+dbus = ["kmscua-desktop/dbus"]
+atspi = ["dbus", "kmscua-desktop/atspi"]
+x11 = ["kmscua-desktop/x11"]
 
 [[test]]
 name = "x11"
 required-features = ["x11"]
 
 [dependencies]
-x11rb = { version = "0.13", features = ["xtest", "xfixes", "shm"], optional = true }
-memmap2 = { version = "0.9", optional = true }
-xkeysym = { version = "0.2", optional = true }
-kmscua-pixels = { path = "../pixels" }
-kmscua-stream = { path = "../stream", optional = true }
-kmscua-proto = { path = "../proto" }
+kmscua = { path = "../kms" }
+kmscua-desktop = { path = "../desktop", default-features = false }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -48,12 +30,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 schemars = "1.0"
 rmcp = { version = "1.5.0", features = ["transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "signal"] }
-atspi = { version = "0.29", default-features = false, features = ["proxies", "connection", "tokio"], optional = true }
-zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
-futures-util = { version = "0.3", default-features = false, optional = true }
-wayland-client = { version = "0.31.15", optional = true }
-rustix = { version = "1", features = ["event"], optional = true }
-xkbcommon-dl = { version = "0.4", optional = true }
+
+[dev-dependencies]
+x11rb = "0.13"
+xkeysym = "0.2"
+tempfile = "3"
 
 [build-dependencies]
 kmscua-buildinfo = { path = "../buildinfo" }

@@ -1,0 +1,15 @@
+[package]
+name = "kmscua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol and client for the kmscua daemon (cuad)"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rustix = { version = "1", features = ["net", "time"] }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

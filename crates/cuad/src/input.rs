@@ -8,7 +8,7 @@ use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent,
     KeyCode, PropType, RelativeAxisCode, UinputAbsSetup,
 };
-use kmscua_proto::{Button, Rect};
+use kmscua::{Button, Rect};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
 use crate::keymap;
@@ -476,7 +476,7 @@ fn button_code(b: Button) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kmscua_proto::PenPoint;
+    use kmscua::PenPoint;
 
     #[derive(Default)]
     struct Recorder {
@@ -605,7 +605,7 @@ mod tests {
             assert!(input.pen.as_ref().unwrap().all.is_empty());
         };
         reject(&[], None);
-        reject(&vec![p; kmscua_proto::MAX_PEN_POINTS + 1], None);
+        reject(&vec![p; kmscua::MAX_PEN_POINTS + 1], None);
         reject(&[p], Some(0.1));
         for duration in [0.0, 10.01, f32::NAN] {
             reject(&[p, p], Some(duration));
@@ -740,8 +740,8 @@ mod tests {
     fn pen_stroke_emits_pressure_tilt_and_releases() {
         let mut input = recording_input();
         let points = [
-            kmscua_proto::PenPoint { x: 10, y: 20, pressure: 0.0, tilt_x: -64, tilt_y: 63 },
-            kmscua_proto::PenPoint { x: 50, y: 20, pressure: 1.0, tilt_x: 63, tilt_y: -64 },
+            kmscua::PenPoint { x: 10, y: 20, pressure: 0.0, tilt_x: -64, tilt_y: 63 },
+            kmscua::PenPoint { x: 50, y: 20, pressure: 1.0, tilt_x: 63, tilt_y: -64 },
         ];
         input.pen_gesture(&points, false, false, Some(0.08), &[]).unwrap();
         let pen = input.pen.as_ref().unwrap();

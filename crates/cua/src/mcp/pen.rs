@@ -1,5 +1,5 @@
 use super::*;
-use kmscua_proto::{validate_stroke, PenPoint};
+use kmscua::{validate_stroke, PenPoint};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]

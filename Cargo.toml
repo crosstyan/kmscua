@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pixels", "crates/stream", "crates/buildinfo", "crates/proto", "crates/libdrmtap-sys", "crates/libdrmtap", "crates/cuad", "crates/cua"]
+members = ["crates/pixels", "crates/desktop", "crates/buildinfo", "crates/kms", "crates/libdrmtap-sys", "crates/libdrmtap", "crates/cuad", "crates/cua"]
 resolver = "2"
 
 [workspace.package]

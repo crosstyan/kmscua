@@ -2,7 +2,7 @@ use std::collections::{hash_map::DefaultHasher, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use kmscua_proto::{CursorInfo, Rect};
+use kmscua::{CursorInfo, Rect};
 
 use crate::input::{Motion, MotionTracker};
 

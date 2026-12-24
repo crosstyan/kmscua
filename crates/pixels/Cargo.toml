@@ -8,4 +8,4 @@ license.workspace = true
 anyhow.workspace = true
 fast_image_resize = { version = "5", features = ["rayon"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-kmscua-proto = { path = "../proto" }
+kmscua = { path = "../kms" }
