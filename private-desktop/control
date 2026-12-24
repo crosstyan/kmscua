@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Send a single request to a private-desktop/start process. No display discovery."""
 
 import json
 import socket

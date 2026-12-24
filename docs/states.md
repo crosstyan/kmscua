@@ -27,6 +27,11 @@
 
 ## Checks
 
+| Optional test | Command |
+|---|---|
+| Read and write access to `/dev/udmabuf` | `cargo test --locked -p kmscua --features linear -- --ignored` |
+| Wayland keyboard | `cargo test --locked -p kmscua-desktop --features wayland-keymap -- --ignored` |
+
 ```sh
 cargo test --locked --workspace --all-features
 cargo build --locked -p cua

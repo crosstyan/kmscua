@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Watch a private Wayland desktop in a read-only GTK window."""
 
 import argparse
 import os
@@ -33,7 +32,7 @@ def capture(path, inode):
     return Gdk.Texture.new_from_bytes(GLib.Bytes.new(png))
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Watch a private Wayland desktop in a read-only GTK window.")
     parser.add_argument("directory", type=Path, metavar="SESSION-DIR")
     parser.add_argument("--fps", type=int, default=5, choices=range(1, 16), metavar="1-15")
     parser.add_argument("--monitor", metavar="CONNECTOR", help="open full screen on this monitor")

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Own one private Wayland compositor, bus, application and control socket."""
 
 import argparse
 import json

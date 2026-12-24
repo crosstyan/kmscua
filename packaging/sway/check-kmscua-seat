@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check live Sway routing before using cuad. Read-only, no input events."""
 
 import json
 import subprocess

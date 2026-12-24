@@ -1,11 +1,3 @@
-"""One persistent virtual pointer on Sway's headless seat.
-
-Small wire client for wlr-virtual-pointer-unstable-v1 (version 1). The
-manager and pointer emit no events, and this client receives no file
-descriptors. Keeping it alive matters: a headless seat without pointer
-capabilities makes GTK ignore Sway IPC's simulated mouse events.
-"""
-
 import socket
 import struct
 import time

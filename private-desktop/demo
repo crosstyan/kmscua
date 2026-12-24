@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline GTK fixture. The title reports observable input for smoke tests."""
 
 import gi
 

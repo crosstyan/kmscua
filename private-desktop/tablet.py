@@ -1,5 +1,3 @@
-"""Validate and play a complete stroke on the private compositor's tablet."""
-
 import json
 import select
 import time

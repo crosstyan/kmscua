@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline integration test. Only sends input to a freshly launched private desktop."""
 
 import argparse
 import base64
@@ -250,7 +249,7 @@ def test(directory, tablet, xwayland):
     print("Passed: private sockets, focus guard, PNG, typing, pointer, bounds and teardown")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")
     parser.add_argument("--tablet", action="store_true", help="test the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="run the GTK fixture on private X11")
     args = parser.parse_args()
