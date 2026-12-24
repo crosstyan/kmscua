@@ -115,12 +115,13 @@ fn main() -> Result<()> {
         .target(env_logger::Target::Stderr)
         .init();
     let args = Args::parse();
+    let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build();
     let backend = open_backend(&args)?;
     match &args.cmd {
         Cmd::Doctor => {
             let hand = match backend.handedness() {
                 Some(h) => h,
-                None => tokio::runtime::Runtime::new()?.block_on(handedness::detect()),
+                None => runtime()?.block_on(handedness::detect()),
             };
             println!("{}", backend.doctor(Some(hand)));
             Ok(())
@@ -137,7 +138,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "dbus")]
         Cmd::Layout { clear, dry_run } => {
             let c = client(&args);
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = runtime()?;
             if *dry_run {
                 let monitors = rt.block_on(layout::query())?;
                 return print_json(&serde_json::to_value(monitors)?);
@@ -198,7 +199,7 @@ fn main() -> Result<()> {
             }
             #[cfg(feature = "atspi")]
             {
-                let rt = tokio::runtime::Runtime::new()?;
+                let rt = runtime()?;
                 let text =
                     rt.block_on(async { kmscua_desktop::atspi::Ui::connect().await?.get_focused().await })?;
                 print!("{text}");
@@ -208,7 +209,7 @@ fn main() -> Result<()> {
             bail!("focused is unavailable: cua was built without the atspi feature")
         }
         Cmd::Mcp { max_side } => {
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = runtime()?;
             let result = rt.block_on(async {
                 if args.is_cuad() {
                     #[cfg(feature = "dbus")]

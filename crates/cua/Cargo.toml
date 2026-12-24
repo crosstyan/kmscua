@@ -29,7 +29,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 schemars = "1.0"
 rmcp = { version = "1.5.0", features = ["transport-io"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "sync", "time", "signal"] }
 
 [dev-dependencies]
 x11rb = "0.13"
