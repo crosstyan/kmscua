@@ -2,13 +2,14 @@ mod mcp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use kmscua::{Client, ImageFormat, Rect, Request, ScreenshotInfo};
 #[cfg(feature = "dbus")]
 use kmscua_desktop::layout;
-use kmscua_desktop::{handedness, private_desktop::PrivateDesktop, Backend};
+use kmscua_desktop::{private_desktop::PrivateDesktop, session::SessionPolicy, Backend};
 
 #[derive(Parser, Debug)]
 #[command(name = "cua", version = env!("KMSCUA_BUILD"), about)]
@@ -115,10 +116,8 @@ fn main() -> Result<()> {
     let backend = open_backend(&args)?;
     match &args.cmd {
         Cmd::Doctor => {
-            let hand = match backend.handedness() {
-                Some(h) => h,
-                None => runtime()?.block_on(handedness::detect()),
-            };
+            let policy = SessionPolicy::resolve(&*backend);
+            let hand = runtime()?.block_on(policy.detect_handedness(&*backend));
             println!("{}", backend.doctor(Some(hand)));
             Ok(())
         }
@@ -134,15 +133,16 @@ fn main() -> Result<()> {
         #[cfg(feature = "dbus")]
         Cmd::Layout { clear, dry_run } => {
             let c = client(&args);
+            let policy = SessionPolicy::resolve(&*backend);
             let rt = runtime()?;
             if *dry_run {
-                let monitors = rt.block_on(layout::query())?;
+                let monitors = rt.block_on(policy.query_layout())?;
                 return print_json(&serde_json::to_value(monitors)?);
             }
             let status = if *clear {
                 rt.block_on(layout::set(&c, Vec::new()))?
             } else {
-                rt.block_on(layout::push(&c))?
+                rt.block_on(policy.push_layout(&c))?
             };
             println!("{}", layout::describe(&status));
             Ok(())
@@ -178,7 +178,8 @@ fn main() -> Result<()> {
             client(&args).call(&Request::Wake).map(|_| ())
         }
         Cmd::Focused => {
-            if let Some(res) = backend.focused() {
+            let policy = SessionPolicy::resolve(&*backend);
+            if let Some(res) = policy.focused_without_atspi(&*backend) {
                 print!("{}", res?);
                 return Ok(());
             }
@@ -194,13 +195,14 @@ fn main() -> Result<()> {
             bail!("focused is unavailable: cua was built without the atspi feature")
         }
         Cmd::Mcp { max_side } => {
+            let policy = SessionPolicy::resolve(&*backend);
             let rt = runtime()?;
             let result = rt.block_on(async {
-                if args.is_cuad() {
+                if args.is_cuad() && policy.can_auto_layout() {
                     #[cfg(feature = "dbus")]
                     let c = client(&args);
                     #[cfg(feature = "dbus")]
-                    match layout::push(&c).await {
+                    match policy.push_layout(&c).await {
                         Ok(s) => log::info!("layout pushed:\n{}", layout::describe(&s)),
                         Err(e) => log::warn!(
                             "layout not pushed ({e:#}); capturing the first display only"
@@ -208,10 +210,15 @@ fn main() -> Result<()> {
                     }
                     #[cfg(not(feature = "dbus"))]
                     log::warn!("layout not pushed (built without the dbus feature); capturing the first display only");
+                } else if args.is_cuad() && policy.is_isolated() {
+                    log::info!(
+                        "skipping ambient layout push for non-seat0 daemon ({})",
+                        policy.seat().unwrap_or("unknown")
+                    );
                 }
-                mcp::serve_stdio(backend, *max_side).await
+                mcp::serve_stdio(backend, policy, *max_side).await
             });
-            rt.shutdown_timeout(std::time::Duration::from_secs(2));
+            rt.shutdown_timeout(Duration::from_secs(2));
             result
         }
     }

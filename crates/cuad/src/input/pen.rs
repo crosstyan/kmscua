@@ -55,7 +55,10 @@ impl<D: Device> Input<D> {
             });
 
         let out = release(&mut pen, &[key(tool, 0)]);
-        lift.and(out).context("release pen, tablet disconnected")?;
+        if let Err(e) = lift.and(out) {
+            self.pen_faulted = true;
+            return Err(e).context("release pen, tablet disconnected");
+        }
         self.pen = Some(pen);
         result
     }

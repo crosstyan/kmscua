@@ -250,20 +250,30 @@ fn unknown_key_is_an_error_not_ok() {
 }
 
 fn mcp(display: &str) -> Mcp {
+    mcp_inner(display, false).0
+}
+
+fn mcp_with_stderr(display: &str) -> (Mcp, std::process::ChildStderr) {
+    let (m, err) = mcp_inner(display, true);
+    (m, err.unwrap())
+}
+
+fn mcp_inner(display: &str, capture_stderr: bool) -> (Mcp, Option<std::process::ChildStderr>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_cua"))
         .env_remove("KMSCUA_PRIVATE")
         .args(["--x11", display, "mcp"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(if capture_stderr { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .spawn()
         .expect("start cua mcp");
     let stdin = child.stdin.take().unwrap();
     let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let stderr = child.stderr.take();
     let mut m = Mcp { child, stdin: Some(stdin), stdout, id: 0 };
     m.rpc("initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
     m.notify("notifications/initialized");
-    m
+    (m, stderr)
 }
 struct Mcp {
     child: std::process::Child,
@@ -466,4 +476,305 @@ fn display_loss_is_terminal() {
     x.child.wait().unwrap();
     assert!(session.call(&Request::Status).is_err());
     assert!(session.call(&Request::PointerMove { x: 0, y: 0 }).is_err());
+}
+
+#[test]
+fn input_idle_and_guarded_requests_validate_state() {
+    let Some(x) = xvfb(true) else { return };
+    let b = X11::open(&x.display).unwrap();
+    b.call(&Request::InputIdle).unwrap();
+    b.call(&Request::Guarded { layout_rev: 0, action: Box::new(Request::PointerMove { x: 10, y: 20 }) })
+        .unwrap();
+    assert!(b
+        .call(&Request::Guarded { layout_rev: 1, action: Box::new(Request::PointerMove { x: 10, y: 20 }) })
+        .is_err());
+    b.call(&Request::PointerButton { button: Button::Left, down: true }).unwrap();
+    assert!(b.call(&Request::InputIdle).is_err());
+    // Manual drag: Guarded(PointerMove) is allowed while button is held (preserving layout_rev check).
+    b.call(&Request::Guarded { layout_rev: 0, action: Box::new(Request::PointerMove { x: 20, y: 30 }) })
+        .unwrap();
+    assert!(b
+        .call(&Request::Guarded { layout_rev: 1, action: Box::new(Request::PointerMove { x: 20, y: 30 }) })
+        .is_err());
+    // Guarded(Click) must still fail while a button is held.
+    assert!(b
+        .call(&Request::Guarded {
+            layout_rev: 0,
+            action: Box::new(Request::Click {
+                x: 20,
+                y: 30,
+                button: Button::Left,
+                count: 1,
+                modifiers: vec![],
+            }),
+        })
+        .is_err());
+    // ReleaseAll releases held controls and restores InputIdle.
+    b.call(&Request::ReleaseAll).unwrap();
+    b.call(&Request::InputIdle).unwrap();
+}
+
+#[test]
+fn paused_xvfb_left_mouse_down_shutdown_is_bounded_and_reports_unconfirmed_release() {
+    use std::io::{Read, Write};
+    let Some(x) = xvfb(true) else { return };
+    let xvfb_pid = x.child.id();
+    let send_sig = |sig: &str, pid: u32| {
+        let status = Command::new("kill").args([sig, &pid.to_string()]).status().expect("invoke kill");
+        assert!(status.success(), "kill {sig} {pid} failed");
+    };
+    struct ResumeGuard(u32);
+    impl Drop for ResumeGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("kill").args(["-CONT", &self.0.to_string()]).status();
+        }
+    }
+
+    let (mut m, mut stderr_pipe) = mcp_with_stderr(&x.display);
+    let mcp_pid = m.child.id();
+    let _resume = ResumeGuard(xvfb_pid);
+    send_sig("-STOP", xvfb_pid);
+
+    // Dispatch left_mouse_down while Xvfb is paused so the X11 round-trip stalls.
+    // Note: if a press was already confirmed BEFORE Xvfb paused and the client exits while
+    // Xvfb stays paused, Xorg may close the dead client socket before draining queued release
+    // bytes; MCP therefore reports exit code 1 + a release diagnostic rather than claiming clean release.
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {"name": "left_mouse_down", "arguments": {}}
+    });
+    writeln!(m.stdin.as_mut().unwrap(), "{req}").unwrap();
+    m.stdin.as_mut().unwrap().flush().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Send SIGTERM and close stdin BEFORE resuming Xvfb: MCP must exit promptly with code 1 + diagnostic.
+    let t0 = Instant::now();
+    send_sig("-TERM", mcp_pid);
+    drop(m.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut exit_status = None;
+    while Instant::now() < deadline {
+        if let Some(st) = m.child.try_wait().unwrap() {
+            exit_status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let st = exit_status.expect("cua mcp hung on SIGTERM with paused Xvfb");
+    let mut stderr = String::new();
+    let _ = stderr_pipe.read_to_string(&mut stderr);
+    assert_eq!(st.code(), Some(1), "expected exit code 1 for unconfirmed release, got {st}; stderr={stderr}");
+    assert!(
+        stderr.contains("failed to release held Left button") && stderr.contains("timed out"),
+        "expected unconfirmed-release diagnostic on stderr, got: {stderr}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(4), "shutdown took {:?}", t0.elapsed());
+
+    // Resume Xvfb and verify button 1 is clear and Xvfb is responsive.
+    drop(_resume);
+    let (conn, screen) = RustConnection::connect(Some(&x.display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let wait_released = |label: &str| {
+        let end = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mask = u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask);
+            if mask & 0x100 == 0 {
+                return;
+            }
+            assert!(Instant::now() < end, "button 1 remained stuck down ({label}): mask={mask:#x}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_released("after mcp exit + resume");
+
+    // Verify `X11::call_timeout` bounds a release while paused and delivers it in order while the socket stays open.
+    let raw = X11::open(&x.display).unwrap();
+    raw.call(&Request::PointerButton { button: Button::Left, down: true }).unwrap();
+    assert_ne!(u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask) & 0x100, 0);
+    let _resume2 = ResumeGuard(xvfb_pid);
+    send_sig("-STOP", xvfb_pid);
+    let t_up = Instant::now();
+    let up_err = raw
+        .call_timeout(
+            &Request::PointerButton { button: Button::Left, down: false },
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+    assert!(format!("{up_err:#}").contains("timed out"), "{up_err:#}");
+    assert!(t_up.elapsed() < Duration::from_secs(1), "call_timeout took {:?}", t_up.elapsed());
+    drop(_resume2);
+    wait_released("after bounded X11 release + resume");
+    raw.call(&Request::Status).unwrap();
+    drop(raw);
+
+    // Verify overlapping `call_timeout` calls on paused Xvfb do NOT clobber each other's deadlines.
+    let shared = std::sync::Arc::new(X11::open(&x.display).unwrap());
+    let _resume3 = ResumeGuard(xvfb_pid);
+    send_sig("-STOP", xvfb_pid);
+    let s1 = shared.clone();
+    let s2 = shared.clone();
+    let t_ov = Instant::now();
+    let h1 = std::thread::spawn(move || {
+        s1.call_timeout(
+            &Request::PointerButton { button: Button::Left, down: true },
+            Duration::from_millis(200),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    let h2 = std::thread::spawn(move || {
+        s2.call_timeout(
+            &Request::PointerButton { button: Button::Left, down: false },
+            Duration::from_millis(300),
+        )
+    });
+    assert!(h1.join().unwrap().is_err());
+    assert!(h2.join().unwrap().is_err());
+    assert!(
+        t_ov.elapsed() < Duration::from_millis(900),
+        "overlapping timeouts waited too long before SIGCONT: {:?}",
+        t_ov.elapsed()
+    );
+    drop(_resume3);
+    wait_released("after overlapping paused timeouts + resume");
+    shared.call(&Request::Status).unwrap();
+    drop(shared);
+
+    // Also verify raw X11 Drop with a held button is bounded when Xvfb is paused.
+    let raw2 = X11::open(&x.display).unwrap();
+    raw2.call(&Request::PointerButton { button: Button::Left, down: true }).unwrap();
+    let _resume4 = ResumeGuard(xvfb_pid);
+    send_sig("-STOP", xvfb_pid);
+    let t_drop = Instant::now();
+    drop(raw2);
+    assert!(
+        t_drop.elapsed() < Duration::from_secs(2),
+        "X11 Drop hung on paused Xvfb: {:?}",
+        t_drop.elapsed()
+    );
+    drop(_resume4);
+}
+
+#[test]
+fn left_mouse_down_plus_hold_key_sigterm_releases_both_button_and_ctrl() {
+    use std::io::Write;
+    let Some(x) = xvfb(true) else { return };
+    let mut m = mcp(&x.display);
+    let mcp_pid = m.child.id();
+
+    // Press left button, confirm it is down, then start a 5s Ctrl hold.
+    assert_eq!(m.tool("left_mouse_down", serde_json::json!({})), "OK");
+    let (conn, screen) = RustConnection::connect(Some(&x.display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    assert_ne!(u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask) & 0x100, 0);
+
+    let hold_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {"name": "hold_key", "arguments": {"text": "ctrl", "duration": 5.0}}
+    });
+    writeln!(m.stdin.as_mut().unwrap(), "{hold_req}").unwrap();
+    m.stdin.as_mut().unwrap().flush().unwrap();
+
+    // Wait until Ctrl is actually down on the X server before sending SIGTERM + EOF.
+    let ctrl_down_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ctrl_down_deadline {
+        if conn.query_keymap().unwrap().reply().unwrap().keys.iter().any(|&k| k != 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        conn.query_keymap().unwrap().reply().unwrap().keys.iter().any(|&k| k != 0),
+        "ctrl never went down before SIGTERM"
+    );
+
+    let t0 = Instant::now();
+    let status = Command::new("kill").args(["-TERM", &mcp_pid.to_string()]).status().unwrap();
+    assert!(status.success());
+    drop(m.stdin.take());
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    let mut exit_status = None;
+    while Instant::now() < exit_deadline {
+        if let Some(st) = m.child.try_wait().unwrap() {
+            exit_status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = exit_status.expect("cua mcp hung during left_mouse_down + hold_key SIGTERM");
+    assert!(st.success(), "expected clean exit 0 on responsive Xvfb, got {st}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "shutdown took {:?}", t0.elapsed());
+
+    let mask = u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask);
+    let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+    assert_eq!(mask & 0x100, 0, "button 1 left stuck down: mask={mask:#x}");
+    assert!(keys.iter().all(|&k| k == 0), "ctrl key left stuck down: {keys:?}");
+}
+
+#[test]
+fn timed_out_hold_releases_key_and_allows_followup_status() {
+    let Some(x) = xvfb(true) else { return };
+    let b = X11::open(&x.display).unwrap();
+    let t0 = Instant::now();
+    let err = b
+        .call_timeout(
+            &Request::KeyHold { keys: vec!["ctrl".into()], seconds: 2.0 },
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    assert!(t0.elapsed() < Duration::from_secs(1), "timed-out hold took {:?}", t0.elapsed());
+
+    // Ctrl must have been released cleanly using a fresh cleanup budget, and untimed Status must work immediately.
+    let (conn, _) = RustConnection::connect(Some(&x.display)).unwrap();
+    let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+    assert!(keys.iter().all(|&k| k == 0), "ctrl left down after expired call_timeout: {keys:?}");
+    let t_status = Instant::now();
+    b.call(&Request::Status).unwrap();
+    assert!(
+        t_status.elapsed() < Duration::from_millis(500),
+        "follow-up Status stalled: {:?}",
+        t_status.elapsed()
+    );
+}
+
+#[test]
+fn short_timeout_remapped_key_restores_keymap_preserves_button_and_keeps_connection_alive() {
+    let Some(x) = xvfb(true) else { return };
+    let b = X11::open(&x.display).unwrap();
+    let (conn, screen) = RustConnection::connect(Some(&x.display)).unwrap();
+    let root = conn.setup().roots[screen].root;
+    let min_kc = conn.setup().min_keycode;
+    let count = conn.setup().max_keycode - min_kc + 1;
+    let orig_map = conn.get_keyboard_mapping(min_kc, count).unwrap().reply().unwrap().keysyms;
+
+    // Hold Button 1 down, then run a short remapped KeyHold("Ω") under a tight 65ms call_timeout
+    // whose 40ms unbind() sleep crosses the original action deadline.
+    b.call(&Request::PointerButton { button: Button::Left, down: true }).unwrap();
+    assert_ne!(u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask) & 0x100, 0);
+    b.call_timeout(&Request::KeyHold { keys: vec!["Ω".into()], seconds: 0.01 }, Duration::from_millis(65))
+        .unwrap();
+
+    // Also exercise tight call_timeout on Request::Type("Ω", 5ms) where unbind() completes inside
+    // dispatch before input()'s final focus-sync release_from().
+    b.call_timeout(&Request::Type { text: "Ω".into(), delay_ms: Some(5) }, Duration::from_millis(85))
+        .unwrap();
+
+    // Original keymap must be restored, no keys stuck down, Button 1 still held until explicit
+    // release, and follow-up untimed Status must succeed (connection NOT retired during cleanup).
+    let after_map = conn.get_keyboard_mapping(min_kc, count).unwrap().reply().unwrap().keysyms;
+    assert_eq!(after_map, orig_map, "temporary remapped keysym was left installed");
+    let keys = conn.query_keymap().unwrap().reply().unwrap().keys;
+    assert!(keys.iter().all(|&k| k == 0), "remapped key remained pressed: {keys:?}");
+    assert_ne!(
+        u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask) & 0x100,
+        0,
+        "button 1 should still be held before explicit release"
+    );
+    b.call(&Request::PointerButton { button: Button::Left, down: false }).unwrap();
+    assert_eq!(u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask) & 0x100, 0);
+    b.call(&Request::Status).unwrap();
 }

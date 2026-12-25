@@ -6,6 +6,7 @@ pub mod handedness;
 pub mod layout;
 pub mod private_desktop;
 pub mod screencopy;
+pub mod session;
 #[cfg(feature = "wayland-keymap")]
 mod wayland_keymap;
 #[cfg(feature = "x11")]
@@ -33,6 +34,68 @@ pub fn type_text(c: &dyn Backend, text: &str) -> Result<()> {
     }
     let map = typing_map()?;
     type_mapped(c, text, map.as_ref(), paste)
+}
+
+pub fn type_text_guarded(c: &dyn Backend, text: &str, layout_rev: u64) -> Result<()> {
+    let map = if c.types_unicode() { None } else { typing_map()? };
+    type_text_guarded_impl(c, text, layout_rev, map.as_ref(), paste)
+}
+
+fn type_text_guarded_impl(
+    c: &dyn Backend,
+    text: &str,
+    layout_rev: u64,
+    map: Option<&TypingMap>,
+    paste_fn: impl Fn(&dyn Backend, &str, &str) -> Result<()>,
+) -> Result<()> {
+    if layout_rev == 0 {
+        if c.requires_layout_guard() {
+            bail!("guarded typing requires a verified nonzero layout_rev");
+        }
+        if c.types_unicode() {
+            c.call(&Request::Type { text: text.to_string(), delay_ms: None })?;
+            return Ok(());
+        }
+        return type_mapped(c, text, map, paste_fn);
+    }
+    struct Guarded<'a> {
+        inner: &'a dyn Backend,
+        layout_rev: u64,
+    }
+    impl Backend for Guarded<'_> {
+        fn call(&self, req: &Request) -> Result<kmscua::Reply> {
+            match req {
+                Request::Type { .. } | Request::KeyCombo { .. } => self
+                    .inner
+                    .call(&Request::Guarded { layout_rev: self.layout_rev, action: Box::new(req.clone()) }),
+                _ => self.inner.call(req),
+            }
+        }
+        fn types_unicode(&self) -> bool {
+            self.inner.types_unicode()
+        }
+        fn requires_layout_guard(&self) -> bool {
+            self.inner.requires_layout_guard()
+        }
+    }
+    let guarded = Guarded { inner: c, layout_rev };
+    if guarded.types_unicode() {
+        guarded.call(&Request::Type { text: text.to_string(), delay_ms: None })?;
+        return Ok(());
+    }
+    // Preflight direct key typing so ASCII/XKB runs never touch the clipboard,
+    // and when clipboard paste is required, verify guard/lease state with a
+    // zero-character guarded Type BEFORE writing anything to the clipboard.
+    if let Ok(requests) = direct_requests(text, map) {
+        for req in requests {
+            guarded.call(&req)?;
+        }
+        return Ok(());
+    }
+    type_mapped(&guarded, text, map, |backend, clip, chord| {
+        backend.call(&Request::Type { text: String::new(), delay_ms: None })?;
+        paste_fn(backend, clip, chord)
+    })
 }
 
 fn typing_map() -> Result<Option<TypingMap>> {
@@ -87,11 +150,17 @@ fn plan_text(
             bail!("cannot determine paste shortcut across Wayland keyboard groups");
         }
     }
+    const MAX_TYPE_CHUNK: usize = 512;
     let mut keys = String::new();
+    let mut keys_chars = 0usize;
     let mut clipboard = String::new();
-    let flush_keys = |keys: &mut String, emit: &mut dyn FnMut(Request) -> Result<()>| -> Result<()> {
+    let flush_keys = |keys: &mut String,
+                      keys_chars: &mut usize,
+                      emit: &mut dyn FnMut(Request) -> Result<()>|
+     -> Result<()> {
         if !keys.is_empty() {
             emit(Request::Type { text: std::mem::take(keys), delay_ms: None })?;
+            *keys_chars = 0;
         }
         Ok(())
     };
@@ -112,16 +181,20 @@ fn plan_text(
         if let Some(key) = physical {
             flush_clipboard(&mut clipboard)?;
             keys.push(key);
+            keys_chars += 1;
+            if keys_chars >= MAX_TYPE_CHUNK {
+                flush_keys(&mut keys, &mut keys_chars, &mut emit)?;
+            }
         } else if let Some(chord) = map.and_then(|m| m.chords.get(&ch)) {
-            flush_keys(&mut keys, &mut emit)?;
+            flush_keys(&mut keys, &mut keys_chars, &mut emit)?;
             flush_clipboard(&mut clipboard)?;
             emit(Request::KeyCombo { keys: vec![chord.clone()] })?;
         } else {
-            flush_keys(&mut keys, &mut emit)?;
+            flush_keys(&mut keys, &mut keys_chars, &mut emit)?;
             clipboard.push(ch);
         }
     }
-    flush_keys(&mut keys, &mut emit)?;
+    flush_keys(&mut keys, &mut keys_chars, &mut emit)?;
     flush_clipboard(&mut clipboard)
 }
 
@@ -138,6 +211,78 @@ fn direct_typing_prepares_every_key_or_rejects_the_whole_string() {
     assert!(direct_requests("a@b", Some(&map)).is_err());
     assert!(direct_requests("a👍", None).is_err());
     assert!(direct_requests("a\0", None).is_err());
+}
+
+#[test]
+fn guarded_paste_preflights_before_writing_clipboard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct GuardedMock {
+        current_rev: u64,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for GuardedMock {
+        fn requires_layout_guard(&self) -> bool {
+            true
+        }
+        fn call(&self, req: &Request) -> Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            match req {
+                Request::Guarded { layout_rev, .. } if *layout_rev == self.current_rev => {
+                    Ok(kmscua::Reply::ok(serde_json::json!({}), vec![]))
+                }
+                Request::Guarded { .. } => bail!("stale layout_rev"),
+                _ => bail!("expected guarded request"),
+            }
+        }
+    }
+
+    let stale = GuardedMock { current_rev: 9, calls: Mutex::default() };
+    let pasted = AtomicUsize::new(0);
+    let err = type_text_guarded_impl(&stale, "水彩", 8, None, |_, _, _| {
+        pasted.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("stale"));
+    assert_eq!(pasted.load(Ordering::Acquire), 0, "stale guarded call must not clobber clipboard");
+
+    let fresh = GuardedMock { current_rev: 9, calls: Mutex::default() };
+    type_text_guarded_impl(&fresh, "hi水彩", 9, None, |b, text, chord| {
+        assert_eq!(text, "水彩");
+        pasted.fetch_add(1, Ordering::AcqRel);
+        b.call(&Request::KeyCombo { keys: vec![chord.into()] })?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pasted.load(Ordering::Acquire), 1);
+    let calls = fresh.calls.lock().unwrap();
+    assert!(calls.iter().all(|r| matches!(r, Request::Guarded { layout_rev: 9, .. })));
+
+    // Guarded typing with layout_rev=0 fails locally on requires_layout_guard backends.
+    let zero_mock = GuardedMock { current_rev: 9, calls: Mutex::default() };
+    let err = type_text_guarded_impl(&zero_mock, "hi", 0, None, |_, _, _| Ok(())).unwrap_err();
+    assert!(err.to_string().contains("nonzero layout_rev"), "{err}");
+    assert!(zero_mock.calls.lock().unwrap().is_empty());
+
+    // Plain public `type_text()` stays unguarded even when requires_layout_guard() is true.
+    struct PlainKmsMock(Mutex<Vec<Request>>);
+    impl Backend for PlainKmsMock {
+        fn requires_layout_guard(&self) -> bool {
+            true
+        }
+        fn types_unicode(&self) -> bool {
+            true
+        }
+        fn call(&self, req: &Request) -> Result<kmscua::Reply> {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(kmscua::Reply::ok(serde_json::json!({}), vec![]))
+        }
+    }
+    let plain = PlainKmsMock(Mutex::default());
+    type_text(&plain, "hello").unwrap();
+    assert!(matches!(plain.0.lock().unwrap().as_slice(), [Request::Type { text, .. }] if text == "hello"));
 }
 
 fn clipboard() -> Option<(&'static str, &'static [&'static str])> {

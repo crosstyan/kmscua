@@ -119,9 +119,9 @@ impl CaptureWorker {
             CaptureCmd::Screenshot { cursor, region, max_side, format, quality, reply } => {
                 let layout_rev = self.hotplug();
                 let r = self.capture.screenshot(cursor, region, max_side, format, quality).and_then(
-                    |(info, bytes)| {
-                        let mut data = serde_json::to_value(info)?;
-                        data["layout_rev"] = json!(layout_rev);
+                    |(mut info, bytes)| {
+                        info.layout_rev = layout_rev;
+                        let data = serde_json::to_value(info)?;
                         Ok((data, bytes))
                     },
                 );
@@ -156,9 +156,72 @@ impl CaptureWorker {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerPolicy {
+    pub control_uid: Option<u32>,
+    pub stream_uid: Option<u32>,
+    pub stream_only_uid: Option<u32>,
+}
+
+impl PeerPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if let (Some(full), Some(only)) = (self.stream_uid, self.stream_only_uid) {
+            if full == only {
+                bail!("--stream-user and --stream-only-user cannot resolve to the same UID ({only})");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn allows_stream(&self, peer_uid: u32) -> bool {
+        self.stream_uid == Some(peer_uid) || self.stream_only_uid == Some(peer_uid)
+    }
+
+    pub fn is_stream_only(&self, peer_uid: u32) -> bool {
+        self.stream_only_uid == Some(peer_uid) && self.control_uid != Some(peer_uid)
+    }
+
+    pub fn check(&self, peer_uid: u32, req: &Request) -> Result<()> {
+        if self.is_stream_only(peer_uid) {
+            match req {
+                Request::Ping
+                | Request::Status
+                | Request::Displays
+                | Request::Cursor
+                | Request::Stream { .. } => {}
+                _ => bail!("peer uid {peer_uid} is restricted to read/stream operations"),
+            }
+        }
+        if matches!(req, Request::Stream { .. }) && !self.allows_stream(peer_uid) {
+            bail!("raw scanout export requires cuad --stream-user or --stream-only-user USER");
+        }
+        Ok(())
+    }
+
+    fn admit(&self, stream: &mut UnixStream) -> Result<Option<Request>> {
+        let raw = read_json_frame(stream)?;
+        let req: Request = match serde_json::from_slice(&raw) {
+            Ok(r) => r,
+            Err(e) => {
+                reply_err(stream, format!("bad request: {e}"))?;
+                return Ok(None);
+            }
+        };
+        let peer_uid =
+            rustix::net::sockopt::socket_peercred(&*stream).context("read peer credentials")?.uid.as_raw();
+        if let Err(e) = self.check(peer_uid, &req) {
+            reply_err(stream, format!("{e:#}"))?;
+            return Ok(None);
+        }
+        Ok(Some(req))
+    }
+}
+
 pub struct Daemon {
     activity: activity::Watch,
     streams: stream::Streams,
+    peer_policy: PeerPolicy,
+    seat: String,
     capture_tx: Sender<CaptureCmd>,
     pub input: Input,
     desktop_update: DesktopUpdate,
@@ -197,7 +260,7 @@ impl Daemon {
         mut capture: Capturer,
         input: Input,
         layout_file: PathBuf,
-        stream_uid: Option<u32>,
+        peer_policy: PeerPolicy,
         seat: Option<&str>,
     ) -> Self {
         capture.track_motion(input.motion());
@@ -217,7 +280,9 @@ impl Daemon {
             .expect("spawn capture thread");
         Self {
             activity: activity::Watch::new(seat),
-            streams: stream::Streams::new(stream_uid),
+            streams: stream::Streams::new(peer_policy),
+            peer_policy,
+            seat: seat.unwrap_or("seat0").to_string(),
             capture_tx: tx,
             input,
             desktop_update,
@@ -275,16 +340,12 @@ impl Daemon {
         Ok(())
     }
 
-    fn handle(&mut self, mut stream: UnixStream) -> Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        let raw = read_json_frame(&mut stream)?;
-        let req: Request = match serde_json::from_slice(&raw) {
-            Ok(r) => r,
-            Err(e) => {
-                return reply_err(&mut stream, format!("bad request: {e}"));
-            }
-        };
+    fn handle(&mut self, stream: UnixStream) -> Result<()> {
+        let policy = self.peer_policy;
+        handle_connection_gated(&policy, stream, |s, req| self.handle_admitted(s, req))
+    }
+
+    fn handle_admitted(&mut self, mut stream: UnixStream, req: Request) -> Result<()> {
         self.served += 1;
         if let Request::Stream { fps } = req {
             return self.streams.start(stream, fps, &self.capture_tx, self.started);
@@ -297,8 +358,13 @@ impl Daemon {
         }
         let req = match req {
             Request::Guarded { layout_rev, action } => {
-                if self.input.has_held_controls() {
-                    return reply_err(&mut stream, "virtual keys or buttons already held".into());
+                let idle_check = if matches!(action.as_ref(), Request::PointerMove { .. }) {
+                    self.input.is_move_idle()
+                } else {
+                    self.input.is_idle()
+                };
+                if let Err(e) = idle_check {
+                    return reply_err(&mut stream, e.to_string());
                 }
                 let current = self.ask(CaptureCmd::LayoutRev)?;
                 if let Err(e) = validate_gesture(layout_rev, current, &action) {
@@ -350,6 +416,15 @@ impl Daemon {
             Guarded { .. } => bail!("nested guarded request"),
             Stream { .. } => bail!("stream requires a dedicated connection"),
             ActivityWatch => bail!("activity watch requires a dedicated connection"),
+            InputIdle => {
+                self.input.is_idle()?;
+                (json!({"idle": true}), empty)
+            }
+            ReleaseAll => {
+                self.input.release_all();
+                self.input.is_idle()?;
+                (json!({"idle": true}), empty)
+            }
             Ping => (json!({"pong": true}), empty),
             SetLayout { monitors } => {
                 let saved = monitors.clone();
@@ -434,6 +509,7 @@ impl Daemon {
         let (pointer_device, keyboard_device, pen_device) = self.input.names();
         Ok(Status {
             layout_rev,
+            seat: Some(self.seat.clone()),
             version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: env!("KMSCUA_BUILD_ID").to_string(),
             build: env!("KMSCUA_BUILD").to_string(),
@@ -464,6 +540,7 @@ fn validate_gesture(expected: u64, current: u64, req: &Request) -> Result<()> {
             | Request::PenStroke { .. }
             | Request::Scroll { .. }
             | Request::KeyCombo { .. }
+            | Request::KeyHold { .. }
             | Request::Type { .. }
     ) {
         bail!("expected one complete input gesture");
@@ -475,10 +552,120 @@ fn validate_gesture(expected: u64, current: u64, req: &Request) -> Result<()> {
 fn stale_or_incomplete_gestures_never_reach_input() {
     let click = Request::PointerMove { x: 10, y: 20 };
     assert!(validate_gesture(4, 4, &click).is_ok());
+    assert!(validate_gesture(4, 4, &Request::KeyHold { keys: vec!["a".into()], seconds: 1.0 }).is_ok());
     assert!(validate_gesture(0, 0, &click).is_err());
     assert!(validate_gesture(4, 5, &click).is_err());
     assert!(validate_gesture(4, 4, &Request::Key { code: 2, down: true }).is_err());
+    assert!(
+        validate_gesture(4, 4, &Request::PointerButton { button: kmscua::Button::Left, down: true }).is_err()
+    );
+    assert!(validate_gesture(4, 4, &Request::InputIdle).is_err());
+    assert!(validate_gesture(4, 4, &Request::ReleaseAll).is_err());
     assert!(validate_gesture(4, 4, &Request::Guarded { layout_rev: 4, action: Box::new(click) }).is_err());
+}
+
+#[test]
+fn stream_only_peer_acl_allows_read_and_stream_but_rejects_control() {
+    let policy = PeerPolicy { control_uid: Some(1000), stream_uid: None, stream_only_uid: Some(2000) };
+    assert!(policy.validate().is_ok());
+    // Stream-only peer (2000) can read and stream.
+    for req in
+        [Request::Ping, Request::Status, Request::Displays, Request::Cursor, Request::Stream { fps: 30 }]
+    {
+        assert!(policy.check(2000, &req).is_ok(), "stream-only should allow {req:?}");
+    }
+    // Stream-only peer (2000) cannot send input, layout, screenshot, activity watch, or barriers.
+    for req in [
+        Request::PointerMove { x: 1, y: 2 },
+        Request::Click { x: 1, y: 2, button: kmscua::Button::Left, count: 1, modifiers: vec![] },
+        Request::KeyCombo { keys: vec!["a".into()] },
+        Request::Type { text: "hi".into(), delay_ms: None },
+        Request::SetLayout { monitors: vec![] },
+        Request::Wake,
+        Request::ActivityWatch,
+        Request::InputIdle,
+        Request::ReleaseAll,
+        Request::Screenshot {
+            max_side: None,
+            format: ImageFormat::Png,
+            quality: None,
+            cursor: None,
+            region: None,
+        },
+        Request::Guarded { layout_rev: 1, action: Box::new(Request::PointerMove { x: 1, y: 2 }) },
+    ] {
+        assert!(policy.check(2000, &req).is_err(), "stream-only must reject {req:?}");
+    }
+    // Control user (1000) can send control ops but not Stream without --stream-user.
+    assert!(policy.check(1000, &Request::PointerMove { x: 1, y: 2 }).is_ok());
+    assert!(policy.check(1000, &Request::InputIdle).is_ok());
+    assert!(policy.check(1000, &Request::Stream { fps: 30 }).is_err());
+
+    // Existing --stream-user still grants both stream and control.
+    let legacy = PeerPolicy { control_uid: Some(1000), stream_uid: Some(1000), stream_only_uid: None };
+    assert!(legacy.validate().is_ok());
+    assert!(legacy.check(1000, &Request::Stream { fps: 30 }).is_ok());
+    assert!(legacy.check(1000, &Request::PointerMove { x: 1, y: 2 }).is_ok());
+
+    // Overlapping --stream-user and --stream-only-user on the same UID is rejected by validate(),
+    // and restricted role takes precedence for non-owners (including UID 0).
+    for uid in [0u32, 2000u32] {
+        let overlap =
+            PeerPolicy { control_uid: Some(1000), stream_uid: Some(uid), stream_only_uid: Some(uid) };
+        assert!(overlap.validate().is_err());
+        assert!(overlap.check(uid, &Request::Stream { fps: 30 }).is_ok());
+        assert!(overlap.check(uid, &Request::PointerMove { x: 1, y: 2 }).is_err());
+    }
+
+    // When stream_only_uid equals explicit control_uid, control user is not locked out.
+    let same = PeerPolicy { control_uid: Some(1000), stream_uid: None, stream_only_uid: Some(1000) };
+    assert!(same.validate().is_ok());
+    assert!(same.check(1000, &Request::Stream { fps: 30 }).is_ok());
+    assert!(same.check(1000, &Request::PointerMove { x: 1, y: 2 }).is_ok());
+
+    // Drive denied and allowed requests through the real SO_PEERCRED socket admission
+    // boundary with a dispatch counter verifying zero dispatch on denial.
+    fn run_boundary(policy: PeerPolicy, req: &Request, dispatched: &mut usize) -> Header {
+        let (mut client, server_sock) = UnixStream::pair().unwrap();
+        let body = serde_json::to_vec(req).unwrap();
+        write_frame(&mut client, &body, &[]).unwrap();
+        handle_connection_gated(&policy, server_sock, |mut s, _admitted| {
+            *dispatched += 1;
+            let ok = Header { ok: true, error: None, data: json!({"pong": true}), bytes: 0 };
+            write_frame(&mut s, &serde_json::to_vec(&ok).unwrap(), &[])
+        })
+        .unwrap();
+        serde_json::from_slice(&read_json_frame(&mut client).unwrap()).unwrap()
+    }
+
+    let (probe, _) = UnixStream::pair().unwrap();
+    let uid = rustix::net::sockopt::socket_peercred(&probe).unwrap().uid.as_raw();
+    let live = PeerPolicy { control_uid: None, stream_uid: None, stream_only_uid: Some(uid) };
+    let mut dispatched = 0usize;
+    let denied = run_boundary(
+        live,
+        &Request::Click { x: 0, y: 0, button: kmscua::Button::Left, count: 1, modifiers: vec![] },
+        &mut dispatched,
+    );
+    assert!(!denied.ok && denied.error.unwrap().contains("restricted"));
+    assert_eq!(dispatched, 0, "denied click must not reach dispatch");
+
+    let allowed = run_boundary(live, &Request::Ping, &mut dispatched);
+    assert!(allowed.ok);
+    assert_eq!(dispatched, 1);
+}
+
+fn handle_connection_gated(
+    policy: &PeerPolicy,
+    mut stream: UnixStream,
+    on_admitted: impl FnOnce(UnixStream, Request) -> Result<()>,
+) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let Some(req) = policy.admit(&mut stream)? else {
+        return Ok(());
+    };
+    on_admitted(stream, req)
 }
 
 fn reply_err(stream: &mut UnixStream, message: String) -> Result<()> {
@@ -494,6 +681,8 @@ fn op_name(req: &Request) -> &'static str {
         Guarded { .. } => "guarded",
         Stream { .. } => "stream",
         ActivityWatch => "activity_watch",
+        InputIdle => "input_idle",
+        ReleaseAll => "release_all",
         Ping => "ping",
         Status => "status",
         Displays => "displays",

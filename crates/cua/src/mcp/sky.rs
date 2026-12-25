@@ -147,7 +147,8 @@ impl CuaServer {
         description = "Click at screenshot pixels x,y. Defaults to one left (primary) click. Set click_count to 2 or 3 for a double or triple click."
     )]
     async fn sky_click(&self, Parameters(p): Parameters<Click>) -> Result<CallToolResult, ErrorData> {
-        let coord = self.view()?.point(p.x, p.y)?;
+        let view = self.view()?;
+        let coord = view.point(p.x, p.y)?;
         let count = p.click_count.unwrap_or(1);
         if !(1..=3).contains(&count) {
             return Err(bad("click_count must be 1, 2 or 3"));
@@ -157,7 +158,7 @@ impl CuaServer {
             MouseButton::Right => Button::Right,
             MouseButton::Middle => Button::Middle,
         };
-        self.do_click(coord, button, count, &p.text).await?;
+        self.do_click(coord, view.layout_rev, button, count, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
@@ -169,14 +170,15 @@ impl CuaServer {
         let view = self.view()?;
         let start = view.point(p.from_x, p.from_y)?;
         let end = view.point(p.to_x, p.to_y)?;
-        self.do_drag(start, end, &p.text).await?;
+        self.do_drag(start, end, view.layout_rev, &p.text).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
     #[tool(name = "move", description = "Move the mouse to x,y in screenshot pixels without clicking.")]
     async fn sky_move(&self, Parameters(p): Parameters<Move>) -> Result<CallToolResult, ErrorData> {
-        let coord = self.view()?.point(p.x, p.y)?;
-        self.do_move(coord).await?;
+        let view = self.view()?;
+        let coord = view.point(p.x, p.y)?;
+        self.do_move(coord, view.layout_rev).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
@@ -190,7 +192,10 @@ impl CuaServer {
         if (p.dx == 0 && p.dy == 0) || p.dx.unsigned_abs().max(p.dy.unsigned_abs()) > 100 {
             return Err(bad("give scrollX or scrollY in wheel ticks, 1 to 100 in either direction"));
         }
-        let req = Request::Scroll { x, y, dx: p.dx, dy: p.dy, modifiers: modifiers(&p.text) };
+        let req = self.guard(
+            view.layout_rev,
+            Request::Scroll { x, y, dx: p.dx, dy: p.dy, modifiers: modifiers(&p.text) },
+        );
         self.blocking(move |c| c.call(&req)).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
@@ -203,7 +208,8 @@ impl CuaServer {
         if !(1..=100).contains(&p.repeat.unwrap_or(1)) {
             return Err(bad("repeat must be between 1 and 100"));
         }
-        self.do_key(&p.key, p.repeat.unwrap_or(1)).await?;
+        let layout_rev = self.keyboard_layout_rev()?;
+        self.do_key(&p.key, p.repeat.unwrap_or(1), layout_rev).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
@@ -212,7 +218,8 @@ impl CuaServer {
         description = "Type literal text in the focused field. Use press_key for shortcuts."
     )]
     async fn type_text(&self, Parameters(p): Parameters<TypeParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_type(&p.text).await?;
+        let layout_rev = self.keyboard_layout_rev()?;
+        self.do_type(&p.text, layout_rev).await?;
         self.done(p.settle.unwrap_or(false)).await
     }
 
@@ -234,11 +241,29 @@ impl CuaServer {
         Parameters(p): Parameters<BatchParams<Item>>,
     ) -> Result<CallToolResult, ErrorData> {
         let mut content = Vec::new();
+        let mut pinned_rev = self.view().ok().map(|v| v.layout_rev).filter(|&r| r != 0);
         for (i, item) in p.actions.into_iter().enumerate() {
+            if let Some(pin) = pinned_rev {
+                let current = self.view().ok().map(|v| v.layout_rev).unwrap_or(0);
+                if current != pin {
+                    content.push(Content::text(format!(
+                        "actions[{i}] failed: display layout changed during batch (was rev {pin}, now {current}). Stopped after {i} completed actions."
+                    )));
+                    return Ok(CallToolResult::error(content));
+                }
+            }
             match self.run_sky_item(item).await {
-                Ok(result) => content.extend(
-                    result.content.into_iter().filter(|c| !matches!(c.as_text(), Some(t) if t.text == "OK")),
-                ),
+                Ok(result) => {
+                    content.extend(
+                        result
+                            .content
+                            .into_iter()
+                            .filter(|c| !matches!(c.as_text(), Some(t) if t.text == "OK")),
+                    );
+                    if pinned_rev.is_none() {
+                        pinned_rev = self.view().ok().map(|v| v.layout_rev).filter(|&r| r != 0);
+                    }
+                }
                 Err(e) => {
                     content.push(Content::text(format!(
                         "actions[{i}] failed: {}. Stopped after {i} completed actions.",

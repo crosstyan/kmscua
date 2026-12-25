@@ -7,7 +7,7 @@ use kmscua::stream::{recv_ack, send_frame, FrameHeader, MAX_FPS};
 use kmscua::{write_frame, Header, Rect};
 use libdrmtap::ExportedFrame;
 
-use super::{reply_err, CaptureCmd};
+use super::{reply_err, CaptureCmd, PeerPolicy};
 
 const MAX_STREAMS: usize = 4;
 
@@ -20,13 +20,13 @@ pub(super) struct Export {
 }
 
 pub(super) struct Streams {
-    uid: Option<u32>,
+    policy: PeerPolicy,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Streams {
-    pub fn new(uid: Option<u32>) -> Self {
-        Self { uid, workers: Vec::new() }
+    pub fn new(policy: PeerPolicy) -> Self {
+        Self { policy, workers: Vec::new() }
     }
 
     pub fn start(
@@ -37,8 +37,11 @@ impl Streams {
         started: Instant,
     ) -> Result<()> {
         let uid = rustix::net::sockopt::socket_peercred(&socket)?.uid.as_raw();
-        if Some(uid) != self.uid {
-            return reply_err(&mut socket, "raw scanout export requires cuad --stream-user USER".into());
+        if !self.policy.allows_stream(uid) {
+            return reply_err(
+                &mut socket,
+                "raw scanout export requires cuad --stream-user or --stream-only-user USER".into(),
+            );
         }
         if !(1..=MAX_FPS).contains(&fps) {
             return reply_err(&mut socket, format!("stream fps must be 1..={MAX_FPS}"));
@@ -131,10 +134,11 @@ mod tests {
             let header = serde_json::from_slice(&read_json_frame(&mut client)?)?;
             Ok((header, client))
         };
-        let mut streams = Streams::new(None);
+        let my_uid = rustix::net::sockopt::socket_peercred(UnixStream::pair()?.0)?.uid.as_raw();
+        let mut streams = Streams::new(PeerPolicy::default());
         assert!(!connect(&mut streams)?.0.ok);
         assert!(rx.try_recv().is_err());
-        streams.uid = Some(rustix::net::sockopt::socket_peercred(UnixStream::pair()?.0)?.uid.as_raw());
+        streams.policy.stream_only_uid = Some(my_uid);
         let producer = std::thread::spawn(move || {
             for rev in 1..=MAX_STREAMS as u64 + 1 {
                 let CaptureCmd::Export(reply) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {

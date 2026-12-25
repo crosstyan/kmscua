@@ -69,17 +69,21 @@ impl CuaServer {
         style: &PenStyle,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
-        let p = style.point(&PenPointParam::XY(coord), self.view()?)?;
+        let view = self.view()?;
+        let p = style.point(&PenPointParam::XY(coord), view)?;
         p.validate().map_err(|e| bad(e.to_string()))?;
-        let req = Request::PenClick {
-            x: p.x,
-            y: p.y,
-            pressure: p.pressure,
-            tilt_x: p.tilt_x,
-            tilt_y: p.tilt_y,
-            eraser: style.eraser.unwrap_or(false),
-            modifiers: modifiers(text),
-        };
+        let req = self.guard(
+            view.layout_rev,
+            Request::PenClick {
+                x: p.x,
+                y: p.y,
+                pressure: p.pressure,
+                tilt_x: p.tilt_x,
+                tilt_y: p.tilt_y,
+                eraser: style.eraser.unwrap_or(false),
+                modifiers: modifiers(text),
+            },
+        );
         self.blocking(move |c| c.call(&req)).await.map(drop)
     }
 
@@ -98,13 +102,16 @@ impl CuaServer {
             .map(|(i, p)| style.point(p, view).map_err(|e| bad(format!("points[{i}]: {}", e.message))))
             .collect::<Result<Vec<_>, _>>()?;
         validate_stroke(&points, duration).map_err(|e| bad(format!("{e:#}")))?;
-        let req = Request::PenStroke {
-            points,
-            smooth: smooth.unwrap_or(false),
-            duration,
-            eraser: style.eraser.unwrap_or(false),
-            modifiers: modifiers(text),
-        };
+        let req = self.guard(
+            view.layout_rev,
+            Request::PenStroke {
+                points,
+                smooth: smooth.unwrap_or(false),
+                duration,
+                eraser: style.eraser.unwrap_or(false),
+                modifiers: modifiers(text),
+            },
+        );
         self.blocking(move |c| c.call(&req)).await.map(drop)
     }
 }

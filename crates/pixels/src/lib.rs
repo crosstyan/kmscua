@@ -41,6 +41,7 @@ pub fn finish<B: Deref<Target = [u8]>>(
         cursor: shot.cursor,
         grab_ms: shot.grab_ms,
         encode_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        layout_rev: 0,
     };
     Ok((info, buf))
 }

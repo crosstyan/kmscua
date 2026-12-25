@@ -1,5 +1,5 @@
 use super::*;
-use crate::mcp::tests::{focused, params, SIDE};
+use crate::mcp::tests::{focused, focused_rev, params, SIDE};
 use rmcp::{
     model::{CallToolRequestParams, NumberOrString},
     service::{serve_directly, RequestContext},
@@ -289,4 +289,638 @@ async fn pen_settle_and_change_sample_only_the_selected_monitor() {
     check_shots(&calls[1..]);
     server.wait_for_change(params(json!({"timeout_ms":1}))).await.unwrap();
     check_shots(&desktop.take());
+}
+
+#[tokio::test]
+async fn mcp_wraps_all_gestures_with_layout_rev_supports_manual_drag_and_blocks_unguarded_kms() {
+    use std::sync::atomic::Ordering;
+
+    let (server, desktop) = focused_rev(true, 42, true).await;
+    call(&server, "click", json!({"x":5, "y":6})).await.unwrap();
+    call(&server, "move", json!({"x":1, "y":2})).await.unwrap();
+    call(&server, "drag", json!({"from_x":0, "from_y":0, "to_x":10, "to_y":10})).await.unwrap();
+    call(&server, "scroll", json!({"x":6, "y":7, "scrollY":2})).await.unwrap();
+    call(&server, "press_key", json!({"key":"Return"})).await.unwrap();
+    call(&server, "type_text", json!({"text":"hi"})).await.unwrap();
+    call(&server, "hold_key", json!({"text":"shift", "duration":0.1})).await.unwrap();
+    call(&server, "pen_click", json!({"x":4, "y":5})).await.unwrap();
+    call(&server, "pen_stroke", json!({"points":[[0,0],[3,4]]})).await.unwrap();
+    let batch = call(
+        &server,
+        "computer_batch",
+        json!({"actions":[
+            {"action":"click", "x":5, "y":6},
+            {"action":"drag", "from_x":1, "from_y":1, "to_x":5, "to_y":5},
+            {"action":"pen_stroke", "points":[[1,1],[2,2]]},
+            {"action":"press_key", "key":"Return"}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.is_error, Some(false), "{batch:?}");
+
+    let calls = desktop.take();
+    assert_eq!(calls.len(), 13);
+    for req in &calls {
+        assert!(matches!(req, Request::Guarded { layout_rev: 42, .. }), "expected guarded rev 42: {req:?}");
+    }
+
+    // Manual drag: left_mouse_down -> guarded move -> left_mouse_up must work on guarded KMS.
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    call(&server, "move", json!({"x":12, "y":14})).await.unwrap();
+    // Clicking while held is still rejected by is_idle.
+    assert!(call(&server, "click", json!({"x":12, "y":14})).await.is_err());
+    call(&server, "left_mouse_up", json!({})).await.unwrap();
+    desktop.take();
+
+    // Advance daemon layout_rev (simulating hotplug / layout update): stale actions must fail.
+    desktop.layout_rev.store(43, Ordering::Release);
+    let err = call(&server, "click", json!({"x":5, "y":6})).await.unwrap_err();
+    assert!(err.message.contains("display layout changed"), "{}", err.message);
+
+    // Zoom observing drifted layout_rev invalidates the stale View.
+    let err = call(&server, "zoom", json!({"region":[0,0,10,10]})).await.unwrap_err();
+    assert!(err.message.contains("display layout changed"), "{}", err.message);
+    desktop.take();
+
+    // Post-zoom invalidation on guarded KMS must reject press_key, type_text, hold_key and move
+    // with ZERO writes reaching the backend.
+    for (tool, args) in [
+        ("move", json!({"x":1, "y":2})),
+        ("press_key", json!({"key":"Return"})),
+        ("type_text", json!({"text":"blocked"})),
+        ("hold_key", json!({"text":"a", "duration":0.1})),
+    ] {
+        let err = call(&server, tool, args).await.unwrap_err();
+        assert!(err.message.contains("screenshot"), "{tool}: {}", err.message);
+    }
+    assert!(desktop.take().is_empty(), "post-zoom invalidated view must emit zero backend calls");
+
+    // Fresh screenshot refreshes View.layout_rev to 43 and unblocks gestures.
+    call(&server, "screenshot", json!({})).await.unwrap();
+    call(&server, "click", json!({"x":5, "y":6})).await.unwrap();
+    let calls = desktop.take();
+    assert!(matches!(calls.last(), Some(Request::Guarded { layout_rev: 43, .. })), "{calls:?}");
+
+    // layout_rev == 0 on guarded KMS must fail both zoom and screenshot without leaving a valid View.
+    desktop.layout_rev.store(0, Ordering::Release);
+    let err = call(&server, "zoom", json!({"region":[0,0,10,10]})).await.unwrap_err();
+    assert!(err.message.contains("layout_rev=0") || err.message.contains("layout"), "{}", err.message);
+    let err = call(&server, "screenshot", json!({})).await.unwrap_err();
+    assert!(err.message.contains("layout_rev=0"), "{}", err.message);
+    desktop.take();
+    assert!(call(&server, "press_key", json!({"key":"Return"})).await.is_err());
+    assert!(desktop.take().is_empty());
+}
+
+#[tokio::test]
+async fn batch_stops_if_layout_rev_drifts_after_intermediate_screenshot() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct DriftOnSecondShot {
+        rev: AtomicU64,
+        shots: AtomicU64,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for DriftOnSecondShot {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness::normal("mock"))
+        }
+        fn requires_layout_guard(&self) -> bool {
+            true
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            let mut payload = Vec::new();
+            let data = match req {
+                Request::Screenshot { .. } => {
+                    let n = self.shots.fetch_add(1, Ordering::AcqRel);
+                    let rev = if n >= 1 {
+                        self.rev.store(43, Ordering::Release);
+                        43
+                    } else {
+                        self.rev.load(Ordering::Acquire)
+                    };
+                    image::RgbaImage::new(40, 20)
+                        .write_to(&mut std::io::Cursor::new(&mut payload), image::ImageFormat::Png)?;
+                    json!({
+                        "origin_x":0, "origin_y":0, "width":40, "height":20,
+                        "source_width":400, "source_height":200, "scale":10.0,
+                        "mime":"image/png", "grab_ms":0, "encode_ms":0, "layout_rev":rev
+                    })
+                }
+                Request::Guarded { layout_rev, .. } => {
+                    let cur = self.rev.load(Ordering::Acquire);
+                    anyhow::ensure!(*layout_rev == cur, "stale");
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            Ok(kmscua::Reply {
+                header: kmscua::Header { ok: true, error: None, data, bytes: payload.len() as u64 },
+                payload,
+            })
+        }
+    }
+
+    let backend = Arc::new(DriftOnSecondShot {
+        rev: AtomicU64::new(42),
+        shots: AtomicU64::new(0),
+        calls: Mutex::default(),
+    });
+    let server = CuaServer::new(backend.clone(), 80);
+    call(&server, "screenshot", json!({})).await.unwrap();
+    backend.calls.lock().unwrap().clear();
+
+    // Batch runs an intermediate screenshot (which observes drift 42 -> 43) followed by a pre-planned click.
+    // The batch MUST stop before executing the pre-planned click against the unseen rev 43!
+    let result = call(
+        &server,
+        "computer_batch",
+        json!({"actions":[
+            {"action":"screenshot"},
+            {"action":"click", "x":10, "y":10}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let text = result.content.last().unwrap().as_text().unwrap().text.as_str();
+    assert!(text.contains("actions[1]") && text.contains("layout changed during batch"), "{text}");
+    assert!(
+        !backend.calls.lock().unwrap().iter().any(|r| matches!(r, Request::Guarded { .. })),
+        "pre-planned click must not execute after layout drift"
+    );
+}
+
+#[tokio::test]
+async fn switch_display_primary_uses_explicit_primary_flag_and_rejects_mid_switch_swap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DualMonitor {
+        swap_mid_switch: AtomicBool,
+        zero_status_rev: AtomicBool,
+        shots: std::sync::atomic::AtomicUsize,
+    }
+    impl Backend for DualMonitor {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness::normal("mock"))
+        }
+        fn requires_layout_guard(&self) -> bool {
+            true
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            let mut payload = Vec::new();
+            let data = match req {
+                Request::Status => {
+                    let rev = if self.zero_status_rev.load(Ordering::Acquire) { 0 } else { 5 };
+                    json!({
+                        "layout_rev": rev, "seat": "seat0", "version": "test",
+                        "uptime_s": 0, "requests_served": 0,
+                        "pointer_device": "mouse", "keyboard_device": "keyboard",
+                        "pen_device": "", "cursor_supported": true,
+                        "desktop": {"x":0,"y":0,"width":3840,"height":1080},
+                        "displays": [
+                            {"name":"DP-1","crtc_id":1,"connector_id":1,"active":true,"primary":false,
+                             "x":0,"y":0,"width":1920,"height":1080,"refresh_hz":60,
+                             "desktop":{"x":0,"y":0,"width":1920,"height":1080},"scale":1.0},
+                            {"name":"DP-2","crtc_id":2,"connector_id":2,"active":true,"primary":true,
+                             "x":1920,"y":0,"width":1920,"height":1080,"refresh_hz":60,
+                             "desktop":{"x":1920,"y":0,"width":1920,"height":1080},"scale":1.0}
+                        ]
+                    })
+                }
+                Request::Screenshot { region, .. } => {
+                    self.shots.fetch_add(1, Ordering::AcqRel);
+                    let r = region.unwrap();
+                    let shot_rev = if self.swap_mid_switch.load(Ordering::Acquire) { 6 } else { 5 };
+                    image::RgbaImage::new(16, 9)
+                        .write_to(&mut std::io::Cursor::new(&mut payload), image::ImageFormat::Png)?;
+                    json!({
+                        "origin_x":r.x, "origin_y":r.y, "width":16, "height":9,
+                        "source_width":r.width, "source_height":r.height, "scale":120.0,
+                        "mime":"image/png", "grab_ms":0, "encode_ms":0, "layout_rev":shot_rev
+                    })
+                }
+                _ => json!({}),
+            };
+            Ok(kmscua::Reply {
+                header: kmscua::Header { ok: true, error: None, data, bytes: payload.len() as u64 },
+                payload,
+            })
+        }
+    }
+
+    let backend = Arc::new(DualMonitor {
+        swap_mid_switch: AtomicBool::new(false),
+        zero_status_rev: AtomicBool::new(false),
+        shots: Default::default(),
+    });
+    let server = CuaServer::new(backend.clone(), 80);
+    call(&server, "switch_display", json!({"display":"primary"})).await.unwrap();
+    let v = server.view().unwrap();
+    assert_eq!(v.source, Rect { x: 1920, y: 0, width: 1920, height: 1080 });
+    assert_eq!(v.layout_rev, 5);
+
+    // Zero Status.layout_rev on guarded Primary/Connector selection must reject BEFORE capture!
+    backend.zero_status_rev.store(true, Ordering::Release);
+    let shots_before = backend.shots.load(Ordering::Acquire);
+    let err = call(&server, "switch_display", json!({"display":"primary"})).await.unwrap_err();
+    assert!(err.message.contains("layout_rev=0"), "{}", err.message);
+    assert_eq!(backend.shots.load(Ordering::Acquire), shots_before);
+    assert!(server.view().is_err());
+
+    // Layout changes between Status (rev 5) and Screenshot (rev 6): switch_display must reject
+    // and leave View unavailable instead of publishing a stale crop.
+    backend.zero_status_rev.store(false, Ordering::Release);
+    backend.swap_mid_switch.store(true, Ordering::Release);
+    let err = call(&server, "switch_display", json!({"display":"DP-1"})).await.unwrap_err();
+    assert!(err.message.contains("display layout changed"), "{}", err.message);
+    assert!(server.view().is_err());
+}
+
+#[tokio::test]
+async fn non_seat0_mcp_fails_closed_when_unreachable_and_revalidates_across_daemon_swap() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    // Mode 0 = unreachable, 1 = seat0, 2 = seat-kmscua (virtual).
+    struct SwappingDaemon {
+        mode: AtomicU8,
+    }
+    impl Backend for SwappingDaemon {
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            match req {
+                Request::Status => match self.mode.load(Ordering::Acquire) {
+                    0 => anyhow::bail!("connection refused"),
+                    1 => Ok(kmscua::Reply::ok(
+                        json!({
+                            "layout_rev": 1, "seat": "seat0", "version": "test",
+                            "uptime_s": 0, "requests_served": 0,
+                            "gpu_driver": "nvidia-drm",
+                            "pointer_device": "kmscua absolute pointer",
+                            "keyboard_device": "kmscua keyboard",
+                            "pen_device": "", "cursor_supported": true,
+                            "desktop": {"x":0,"y":0,"width":2560,"height":1440},
+                            "displays": []
+                        }),
+                        vec![],
+                    )),
+                    _ => Ok(kmscua::Reply::ok(
+                        json!({
+                            "layout_rev": 3, "seat": "seat-kmscua", "version": "test",
+                            "uptime_s": 0, "requests_served": 0,
+                            "gpu_driver": "vkms",
+                            "pointer_device": "kmscua@seat-kmscua absolute pointer",
+                            "keyboard_device": "kmscua@seat-kmscua keyboard",
+                            "pen_device": "", "cursor_supported": true,
+                            "desktop": {"x":0,"y":0,"width":1920,"height":1080},
+                            "displays": []
+                        }),
+                        vec![],
+                    )),
+                },
+                _ => anyhow::bail!("unexpected {req:?}"),
+            }
+        }
+    }
+
+    let backend = Arc::new(SwappingDaemon { mode: AtomicU8::new(0) });
+    // Unreachable daemon fails closed (ambient D-Bus disabled; SWAYSOCK tested explicitly via from_status_with_sway).
+    let no_sway = SessionPolicy::from_status_with_sway(None, false);
+    assert!(no_sway.is_unknown() && !no_sway.allow_ambient_dbus && !no_sway.can_auto_layout());
+    let with_sway = SessionPolicy::from_status_with_sway(None, true);
+    assert!(with_sway.is_unknown() && !with_sway.allow_ambient_dbus && with_sway.can_auto_layout());
+
+    let initial_policy = SessionPolicy::resolve(&*backend);
+    assert!(initial_policy.is_unknown());
+    assert!(!initial_policy.allow_ambient_dbus);
+
+    let server = CuaServer::new_with_policy(backend.clone(), no_sway.clone(), 80);
+    assert!(no_sway.focused_without_atspi(&*backend).expect("unknown seat must fail closed").is_err());
+    if std::env::var_os("SWAYSOCK").is_none() {
+        assert!(call(&server, "get_focused", json!({})).await.is_err());
+    }
+
+    // First daemon comes up as seat0, then gets replaced at the same socket path by seat-kmscua.
+    backend.mode.store(1, Ordering::Release);
+    let _ = server.resolved_policy().await;
+    assert_eq!(server.policy.lock().unwrap().seat(), Some("seat0"));
+    *server.hand.lock().await =
+        Some((std::time::Instant::now(), Handedness { swapped: true, source: "cached seat0".into() }));
+
+    // Swap to seat-kmscua: CuaServer must revalidate immediately instead of keeping cached Seat0!
+    backend.mode.store(2, Ordering::Release);
+    let swapped_policy = server.resolved_policy().await;
+    assert_eq!(swapped_policy.seat(), Some("seat-kmscua"));
+    assert!(!swapped_policy.allow_ambient_dbus);
+    assert_eq!(server.policy.lock().unwrap().seat(), Some("seat-kmscua"));
+    assert!(server.hand.lock().await.is_none(), "cached handedness must clear on seat change");
+
+    let status: kmscua::Status = backend.call(&Request::Status).unwrap().data().unwrap();
+    let isolated_no_sway = SessionPolicy::from_status_with_sway(Some(&status), false);
+    let isolated_err = isolated_no_sway
+        .focused_without_atspi(&*backend)
+        .expect("isolated seat must not fall back to AT-SPI")
+        .unwrap_err()
+        .to_string();
+    assert!(isolated_err.contains("seat-kmscua"), "{isolated_err}");
+
+    if std::env::var_os("SWAYSOCK").is_none() {
+        let focus_err = call(&server, "get_focused", json!({})).await.unwrap_err();
+        assert!(focus_err.message.contains("seat-kmscua"), "{}", focus_err.message);
+        if std::env::var_os("KMSCUA_BUTTONS").is_none() {
+            let doc = call(&server, "doctor", json!({})).await.unwrap();
+            let text = doc.content[0].as_text().unwrap().text.as_str();
+            let val: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(val["buttons"]["swapped"], false);
+            assert!(val["buttons"]["source"].as_str().unwrap().contains("non-seat0 daemon"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn left_mouse_up_releases_the_exact_physical_button_pressed_by_left_mouse_down() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlippingHand {
+        swapped: AtomicBool,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for FlippingHand {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness { swapped: self.swapped.load(Ordering::Acquire), source: "test".into() })
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            Ok(kmscua::Reply::ok(json!({}), vec![]))
+        }
+    }
+
+    let backend = Arc::new(FlippingHand { swapped: AtomicBool::new(true), calls: Mutex::default() });
+    let server = CuaServer::new(backend.clone(), 80);
+    // Swapped handedness: left_mouse_down sends physical Right down.
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    // Flip handedness mid-hold and expire cache: left_mouse_up MUST still release physical Right!
+    backend.swapped.store(false, Ordering::Release);
+    *server.hand.lock().await = None;
+    call(&server, "left_mouse_up", json!({})).await.unwrap();
+
+    let calls = backend.calls.lock().unwrap();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                Request::PointerButton { button: Button::Right, down: true },
+                Request::PointerButton { button: Button::Right, down: false },
+            ]
+        ),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn second_left_mouse_down_is_rejected_across_handedness_flip() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlippingHand {
+        swapped: AtomicBool,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for FlippingHand {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness { swapped: self.swapped.load(Ordering::Acquire), source: "test".into() })
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            Ok(kmscua::Reply::ok(json!({}), vec![]))
+        }
+    }
+
+    let backend = Arc::new(FlippingHand { swapped: AtomicBool::new(true), calls: Mutex::default() });
+    let server = CuaServer::new(backend.clone(), 80);
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    backend.swapped.store(false, Ordering::Release);
+    *server.hand.lock().await = None;
+
+    // A second down while held must fail before resolving/emitting a conflicting physical button.
+    let err = call(&server, "left_mouse_down", json!({})).await.unwrap_err();
+    assert!(err.message.contains("already held"), "{}", err.message);
+
+    // Subsequent up still releases the original physical Right button.
+    call(&server, "left_mouse_up", json!({})).await.unwrap();
+    let calls = backend.calls.lock().unwrap();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                Request::PointerButton { button: Button::Right, down: true },
+                Request::PointerButton { button: Button::Right, down: false },
+            ]
+        ),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn physical_revalidation_does_not_deadlock_when_seat_flips_or_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct FlappingSeat {
+        status_calls: AtomicUsize,
+        buttons: Mutex<Vec<(Button, bool)>>,
+    }
+    impl Backend for FlappingSeat {
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            match req {
+                Request::Status => {
+                    let n = self.status_calls.fetch_add(1, Ordering::AcqRel);
+                    match n {
+                        0 => Ok(kmscua::Reply::ok(
+                            json!({
+                                "layout_rev": 1, "seat": "seat-kmscua", "version": "test",
+                                "uptime_s": 0, "requests_served": 0, "gpu_driver": "vkms",
+                                "pointer_device": "kmscua@seat-kmscua absolute pointer",
+                                "keyboard_device": "kmscua@seat-kmscua keyboard",
+                                "pen_device": "", "cursor_supported": true,
+                                "desktop": {"x":0,"y":0,"width":1920,"height":1080},
+                                "displays": []
+                            }),
+                            vec![],
+                        )),
+                        1 => Ok(kmscua::Reply::ok(
+                            json!({
+                                "layout_rev": 2, "seat": "seat0", "version": "test",
+                                "uptime_s": 0, "requests_served": 0, "gpu_driver": "nvidia-drm",
+                                "pointer_device": "kmscua absolute pointer",
+                                "keyboard_device": "kmscua keyboard",
+                                "pen_device": "", "cursor_supported": true,
+                                "desktop": {"x":0,"y":0,"width":2560,"height":1440},
+                                "displays": []
+                            }),
+                            vec![],
+                        )),
+                        _ => anyhow::bail!("daemon temporarily unreachable"),
+                    }
+                }
+                Request::PointerButton { button, down } => {
+                    self.buttons.lock().unwrap().push((*button, *down));
+                    Ok(kmscua::Reply::ok(json!({}), vec![]))
+                }
+                _ => anyhow::bail!("unexpected {req:?}"),
+            }
+        }
+    }
+
+    let backend = Arc::new(FlappingSeat { status_calls: AtomicUsize::new(0), buttons: Mutex::default() });
+    let initial = SessionPolicy::resolve(&*backend); // consumes status #0 -> seat-kmscua
+    assert_eq!(initial.seat(), Some("seat-kmscua"));
+    let server = CuaServer::new_with_policy(backend.clone(), initial, 80);
+
+    // Status #1 returns seat0 (seat changed from seat-kmscua on cache miss): must NOT deadlock,
+    // and must resolve policy ONCE per physical lookup (total status calls = 2).
+    tokio::time::timeout(Duration::from_secs(2), call(&server, "left_mouse_down", json!({})))
+        .await
+        .expect("left_mouse_down deadlocked on seat flip")
+        .unwrap();
+    assert_eq!(backend.status_calls.load(Ordering::Acquire), 2);
+
+    // Status #2 fails transiently (seat0 -> Unknown): follow-up tools must NOT deadlock!
+    tokio::time::timeout(Duration::from_secs(2), call(&server, "left_mouse_up", json!({})))
+        .await
+        .expect("left_mouse_up deadlocked after seat flip")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), call(&server, "doctor", json!({})))
+        .await
+        .expect("doctor deadlocked on transient status error")
+        .unwrap();
+
+    let buttons = backend.buttons.lock().unwrap();
+    assert_eq!(buttons.len(), 2, "{buttons:?}");
+    assert!(buttons[0].1 && !buttons[1].1 && buttons[0].0 == buttons[1].0, "{buttons:?}");
+}
+
+#[tokio::test]
+async fn left_mouse_down_interrupted_by_shutdown_and_dropped_reply_always_releases() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    // Case A: delayed `down` interrupted mid-flight (like SIGTERM during serve()):
+    // `shutdown_cleanup` must serialize behind the dispatched `down` and send matching `up`.
+    struct DelayedDown {
+        entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for DelayedDown {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness { swapped: true, source: "test".into() })
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            if matches!(req, Request::PointerButton { down: true, .. }) {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Ok(kmscua::Reply::ok(json!({}), vec![]))
+        }
+    }
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let delayed = Arc::new(DelayedDown { entered_tx: Mutex::new(Some(entered_tx)), calls: Mutex::default() });
+    let server_a = CuaServer::new(delayed.clone(), 80);
+    tokio::select! {
+        _ = call(&server_a, "left_mouse_down", json!({})) => panic!("expected cancellation before reply"),
+        _ = entered_rx => {}
+    }
+    server_a.shutdown_cleanup().await.unwrap();
+    {
+        let calls = delayed.calls.lock().unwrap();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [
+                    Request::PointerButton { button: Button::Right, down: true },
+                    Request::PointerButton { button: Button::Right, down: false },
+                ]
+            ),
+            "{calls:?}"
+        );
+    }
+
+    // Case B: `down` drops reply AND compensating `up` fails once; record is retained so
+    // shutdown_cleanup reports failure while failing, then succeeds once backend recovers.
+    struct FlakyRelease {
+        fail_down: AtomicBool,
+        fail_up: AtomicBool,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for FlakyRelease {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness { swapped: true, source: "test".into() })
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            match req {
+                Request::PointerButton { down: true, .. } if self.fail_down.load(Ordering::Acquire) => {
+                    anyhow::bail!("dropped reply after press")
+                }
+                Request::PointerButton { down: false, .. } if self.fail_up.load(Ordering::Acquire) => {
+                    anyhow::bail!("release transport failed")
+                }
+                _ => Ok(kmscua::Reply::ok(json!({}), vec![])),
+            }
+        }
+    }
+
+    let flaky = Arc::new(FlakyRelease {
+        fail_down: AtomicBool::new(true),
+        fail_up: AtomicBool::new(true),
+        calls: Mutex::default(),
+    });
+    let server_b = CuaServer::new(flaky.clone(), 80);
+    let err = call(&server_b, "left_mouse_down", json!({})).await.unwrap_err();
+    assert!(err.message.contains("compensating release failed"), "{}", err.message);
+    // Cleanup while release still fails MUST report error and keep the button recorded.
+    assert!(server_b.shutdown_cleanup().await.is_err());
+    // Once backend recovers, cleanup succeeds and releases physical Right.
+    flaky.fail_up.store(false, Ordering::Release);
+    server_b.shutdown_cleanup().await.unwrap();
+    {
+        let calls = flaky.calls.lock().unwrap();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [
+                    Request::PointerButton { button: Button::Right, down: true },
+                    Request::PointerButton { button: Button::Right, down: false },
+                    Request::PointerButton { button: Button::Right, down: false },
+                    Request::PointerButton { button: Button::Right, down: false },
+                ]
+            ),
+            "{calls:?}"
+        );
+    }
+
+    // Case C: `down` drops reply and immediate compensating `up` succeeds -> shutdown sends no extra `up`.
+    let flaky_ok = Arc::new(FlakyRelease {
+        fail_down: AtomicBool::new(true),
+        fail_up: AtomicBool::new(false),
+        calls: Mutex::default(),
+    });
+    let server_c = CuaServer::new(flaky_ok.clone(), 80);
+    assert!(call(&server_c, "left_mouse_down", json!({})).await.is_err());
+    server_c.shutdown_cleanup().await.unwrap();
+    let calls = flaky_ok.calls.lock().unwrap();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                Request::PointerButton { button: Button::Right, down: true },
+                Request::PointerButton { button: Button::Right, down: false },
+            ]
+        ),
+        "{calls:?}"
+    );
 }

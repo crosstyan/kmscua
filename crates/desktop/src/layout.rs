@@ -14,7 +14,7 @@ pub async fn query() -> Result<Vec<LayoutMonitor>> {
     }
 }
 
-fn query_sway() -> Result<Vec<LayoutMonitor>> {
+pub(crate) fn query_sway() -> Result<Vec<LayoutMonitor>> {
     let output = Command::new("swaymsg")
         .args(["-rt", "get_outputs"])
         .output()

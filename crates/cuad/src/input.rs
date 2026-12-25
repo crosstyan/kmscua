@@ -123,6 +123,7 @@ pub struct Input<D = VirtualDevice> {
     motion: MotionTracker,
     client: Option<UnixStream>,
     held: Vec<Control>,
+    pen_faulted: bool,
     tap_ms: u64,
 }
 
@@ -162,6 +163,7 @@ impl Input {
             motion: MotionTracker::default(),
             client: None,
             held: Vec::new(),
+            pen_faulted: false,
             tap_ms: 30,
         })
     }
@@ -185,6 +187,9 @@ impl Input {
         let pen = build_pen(&self.names.2, desktop);
         self.pointer = pointer;
         self.pen = pen;
+        if self.pen.is_some() {
+            self.pen_faulted = false;
+        }
         self.held.retain(|c| matches!(c, Control::Key(_)));
         self.desktop = desktop;
         sleep(Duration::from_millis(600));
@@ -202,6 +207,34 @@ impl Input {
 impl<D: Device> Input<D> {
     pub fn has_held_controls(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    pub fn has_held_keys(&self) -> bool {
+        self.held.iter().any(|c| matches!(c, Control::Key(_)))
+    }
+
+    pub fn is_pen_idle(&self) -> Result<()> {
+        if self.pen_faulted {
+            bail!("input not idle: tablet release failed");
+        }
+        Ok(())
+    }
+
+    /// Guard check for `PointerMove`: allows held pointer buttons during
+    /// `left_mouse_down` -> `move` -> `left_mouse_up`, while still rejecting
+    /// held keys and tablet release faults.
+    pub fn is_move_idle(&self) -> Result<()> {
+        if self.has_held_keys() {
+            bail!("input not idle: virtual keys still held");
+        }
+        self.is_pen_idle()
+    }
+
+    pub fn is_idle(&self) -> Result<()> {
+        if self.has_held_controls() {
+            bail!("input not idle: virtual keys or buttons still held");
+        }
+        self.is_pen_idle()
     }
 
     pub fn watch(&mut self, socket: Option<UnixStream>) {
@@ -487,6 +520,7 @@ mod tests {
             motion: MotionTracker::default(),
             client: None,
             held: Vec::new(),
+            pen_faulted: false,
             tap_ms: 0,
         }
     }
@@ -697,6 +731,7 @@ mod tests {
             assert!(input.pen_gesture(&[p], false, false, None, &mods).is_err());
             assert!(input.pen.is_none());
             assert!(!input.has_held_controls());
+            assert!(input.is_idle().is_err());
             assert!(input.pen_gesture(&[p], false, false, None, &mods).is_err());
             let ctrl = KeyCode::KEY_LEFTCTRL.0;
             assert_eq!(input.keyboard.keys, [(ctrl, 1), (ctrl, 0)]);
@@ -754,5 +789,24 @@ mod tests {
         tracker.emit(moved, (19, 30), || Ok(())).unwrap();
         assert!(tracker.emit(moved, (19, 35), || bail!("simulated emit failure")).is_err());
         assert_eq!(tracker.latest(), None);
+    }
+
+    #[test]
+    fn input_idle_reflects_held_controls() {
+        let mut input = recording_input();
+        assert!(input.is_idle().is_ok());
+        assert!(input.is_move_idle().is_ok());
+        input.key(KeyCode::KEY_LEFTCTRL.0, true).unwrap();
+        assert!(input.is_idle().is_err());
+        assert!(input.is_move_idle().is_err());
+        input.key(KeyCode::KEY_LEFTCTRL.0, false).unwrap();
+        assert!(input.is_idle().is_ok());
+        assert!(input.is_move_idle().is_ok());
+        input.button(Button::Left, true).unwrap();
+        assert!(input.is_idle().is_err());
+        assert!(input.is_move_idle().is_ok());
+        input.release_all();
+        assert!(input.is_idle().is_ok());
+        assert!(input.is_move_idle().is_ok());
     }
 }

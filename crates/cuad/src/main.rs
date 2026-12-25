@@ -33,6 +33,12 @@ struct Args {
         help = "Allow this trusted local user to receive raw primary scanout DMA-BUFs. Disabled by default. The user must also have access to the socket"
     )]
     stream_user: Option<String>,
+    #[arg(
+        long,
+        env = "KMSCUA_STREAM_ONLY_USER",
+        help = "Allow this local user to read status/displays/cursor and receive raw primary scanout DMA-BUFs while rejecting all input and layout operations when distinct from the control user"
+    )]
+    stream_only_user: Option<String>,
     #[arg(long, help = "DRM device (default: auto-detect the card with an active CRTC)")]
     device: Option<String>,
     #[arg(
@@ -89,9 +95,14 @@ fn main() -> Result<()> {
         if capture.cursor_supported() { "ok" } else { "unavailable" }
     );
     let input = input::Input::create(desktop, args.seat.as_deref()).context("create uinput devices")?;
-    let stream_uid = args.stream_user.as_deref().map(server::lookup_uid).transpose()?;
+    let peer_policy = server::PeerPolicy {
+        control_uid: args.owner.as_deref().map(server::lookup_uid).transpose()?,
+        stream_uid: args.stream_user.as_deref().map(server::lookup_uid).transpose()?,
+        stream_only_uid: args.stream_only_user.as_deref().map(server::lookup_uid).transpose()?,
+    };
+    peer_policy.validate()?;
     let mut daemon =
-        server::Daemon::new(capture, input, args.layout_file.clone(), stream_uid, args.seat.as_deref());
+        server::Daemon::new(capture, input, args.layout_file.clone(), peer_policy, args.seat.as_deref());
 
     if args.check {
         let (info, bytes) = daemon.screenshot(Some(1280))?;

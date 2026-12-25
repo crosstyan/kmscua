@@ -28,15 +28,21 @@ impl Handedness {
     }
 }
 
-pub async fn detect() -> Handedness {
-    if let Ok(v) = std::env::var("KMSCUA_BUTTONS") {
-        match v.to_ascii_lowercase().as_str() {
-            "swapped" | "left-handed" => {
-                return Handedness { swapped: true, source: "KMSCUA_BUTTONS".into() }
-            }
-            "normal" | "right-handed" => return Handedness::normal("KMSCUA_BUTTONS"),
-            _ => log::warn!("KMSCUA_BUTTONS={v} ignored: want swapped or normal"),
+pub fn from_env() -> Option<Handedness> {
+    let v = std::env::var("KMSCUA_BUTTONS").ok()?;
+    match v.to_ascii_lowercase().as_str() {
+        "swapped" | "left-handed" => Some(Handedness { swapped: true, source: "KMSCUA_BUTTONS".into() }),
+        "normal" | "right-handed" => Some(Handedness::normal("KMSCUA_BUTTONS")),
+        _ => {
+            log::warn!("KMSCUA_BUTTONS={v} ignored: want swapped or normal");
+            None
         }
+    }
+}
+
+pub async fn detect() -> Handedness {
+    if let Some(h) = from_env() {
+        return h;
     }
     #[cfg(feature = "dbus")]
     if let Ok(conn) = zbus::Connection::session().await {
@@ -131,7 +137,7 @@ fn gnome() -> Option<Handedness> {
     })
 }
 
-fn sway() -> Option<Handedness> {
+pub(crate) fn sway() -> Option<Handedness> {
     let out = Command::new("swaymsg").args(["-t", "get_inputs", "-r"]).output().ok()?;
     let inputs: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
     let dev = inputs.iter().find(|i| {

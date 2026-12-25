@@ -13,10 +13,7 @@ use serde::Deserialize;
 
 #[cfg(feature = "atspi")]
 use kmscua_desktop::atspi;
-use kmscua_desktop::{
-    handedness::{self, Handedness},
-    Backend,
-};
+use kmscua_desktop::{handedness::Handedness, session::SessionPolicy, Backend};
 
 mod pen;
 mod sky;
@@ -35,6 +32,7 @@ struct View {
     source: Rect,
     image_size: (u32, u32),
     max_side: u32,
+    layout_rev: u64,
 }
 
 impl View {
@@ -69,28 +67,54 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq)]
+enum DisplayTarget {
+    All,
+    Primary,
+    Connector(String),
+}
+
+#[derive(Clone)]
 enum Screen {
-    AwaitingFrame(Option<Rect>),
-    Ready { region: Option<Rect>, view: View },
+    AwaitingFrame(DisplayTarget),
+    Ready { target: DisplayTarget, region: Option<Rect>, view: View },
 }
 
 impl Screen {
-    fn region(self) -> Option<Rect> {
+    fn target(&self) -> DisplayTarget {
         match self {
-            Self::AwaitingFrame(r) | Self::Ready { region: r, .. } => r,
+            Self::AwaitingFrame(t) | Self::Ready { target: t, .. } => t.clone(),
+        }
+    }
+
+    fn region(&self) -> Option<Rect> {
+        match self {
+            Self::AwaitingFrame(_) => None,
+            Self::Ready { region, .. } => *region,
         }
     }
 }
 
+#[derive(Default)]
+struct LeftButtonState {
+    closing: bool,
+    held: Option<Button>,
+}
+
+const BUTTON_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+const CLEANUP_BUTTON_TIMEOUT: Duration = Duration::from_millis(500);
+
 #[derive(Clone)]
 pub struct CuaServer {
     backend: Arc<dyn Backend>,
+    policy: Arc<Mutex<SessionPolicy>>,
     screen: Arc<Mutex<Screen>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
     hand: Arc<tokio::sync::Mutex<Option<(Instant, Handedness)>>>,
+    left_button: Arc<tokio::sync::Mutex<LeftButtonState>>,
+    shutdown_signaled: Arc<std::sync::atomic::AtomicBool>,
     max_side: u32,
     tool_router: ToolRouter<Self>,
 }
@@ -206,12 +230,32 @@ fn ok() -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::success(vec![Content::text("OK")]))
 }
 
+pub(super) fn guard_req(requires_guard: bool, layout_rev: u64, req: Request) -> Request {
+    if requires_guard || layout_rev != 0 {
+        Request::Guarded { layout_rev, action: Box::new(req) }
+    } else {
+        req
+    }
+}
+
 impl CuaServer {
     fn view(&self) -> Result<View, ErrorData> {
-        match *self.screen.lock().unwrap() {
-            Screen::Ready { view, .. } => Ok(view),
+        match &*self.screen.lock().unwrap() {
+            Screen::Ready { view, .. } => Ok(*view),
             Screen::AwaitingFrame(_) => Err(bad("take a screenshot before sending coordinates")),
         }
+    }
+
+    fn keyboard_layout_rev(&self) -> Result<u64, ErrorData> {
+        if self.backend.requires_layout_guard() {
+            Ok(self.view()?.layout_rev)
+        } else {
+            Ok(self.view().ok().map_or(0, |v| v.layout_rev))
+        }
+    }
+
+    fn guard(&self, layout_rev: u64, req: Request) -> Request {
+        guard_req(self.backend.requires_layout_guard(), layout_rev, req)
     }
 
     fn region_xywh(&self, region: Option<[i32; 4]>) -> Result<Option<Rect>, ErrorData> {
@@ -235,19 +279,80 @@ impl CuaServer {
         Ok((c.x + c.hot_x, c.y + c.hot_y))
     }
 
+    async fn resolve_display_region(&self, target: &DisplayTarget) -> Result<(Option<Rect>, u64), ErrorData> {
+        if *target == DisplayTarget::All {
+            return Ok((None, 0));
+        }
+        let status: Status = self.blocking(|c| c.call(&Request::Status)?.data()).await?;
+        let placed: Vec<_> = status.displays.iter().filter(|d| d.desktop.is_some()).collect();
+        let region = match target {
+            DisplayTarget::All => None,
+            DisplayTarget::Primary => {
+                placed
+                    .iter()
+                    .find(|d| d.primary)
+                    .or_else(|| placed.iter().find(|d| (d.scale - 1.0).abs() < 1e-3))
+                    .or(placed.first())
+                    .ok_or_else(|| bad("no display is placed"))?
+                    .desktop
+            }
+            DisplayTarget::Connector(want) => {
+                let normalize = |name: &str| name.to_ascii_uppercase().replace("HDMI-A-", "HDMI-");
+                let key = normalize(want);
+                placed
+                    .iter()
+                    .find(|d| normalize(&d.name) == key)
+                    .ok_or_else(|| {
+                        let names = placed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+                        bad(format!("no placed display named {want}; available: {names}, primary, all"))
+                    })?
+                    .desktop
+            }
+        };
+        Ok((region, status.layout_rev))
+    }
+
     async fn shot_full_side(&self, max_side: Option<u32>) -> Result<Content, ErrorData> {
-        let region = self.screen.lock().unwrap().region();
-        self.refresh(region, max_side.unwrap_or(self.max_side)).await
+        let side = max_side.unwrap_or(self.max_side);
+        let state = self.screen.lock().unwrap().clone();
+        match state {
+            Screen::AwaitingFrame(target) => self.refresh_target(target, side).await,
+            Screen::Ready { target: DisplayTarget::All, .. } => {
+                self.refresh_target(DisplayTarget::All, side).await
+            }
+            Screen::Ready { target, region, view } => {
+                *self.screen.lock().unwrap() = Screen::AwaitingFrame(target.clone());
+                let (image, next_view) = self.capture(region, side).await?;
+                if view.layout_rev != 0 && next_view.layout_rev != view.layout_rev {
+                    return self.refresh_target(target, side).await;
+                }
+                *self.screen.lock().unwrap() = Screen::Ready { target, region, view: next_view };
+                Ok(image)
+            }
+        }
     }
 
     async fn shot_full(&self) -> Result<Content, ErrorData> {
         self.shot_full_side(self.view().ok().map(|v| v.max_side)).await
     }
 
-    async fn refresh(&self, region: Option<Rect>, side: u32) -> Result<Content, ErrorData> {
-        *self.screen.lock().unwrap() = Screen::AwaitingFrame(region);
+    async fn refresh_target(&self, target: DisplayTarget, side: u32) -> Result<Content, ErrorData> {
+        *self.screen.lock().unwrap() = Screen::AwaitingFrame(target.clone());
+        let (region, status_rev) = self.resolve_display_region(&target).await?;
+        if target != DisplayTarget::All && self.backend.requires_layout_guard() && status_rev == 0 {
+            return Err(ErrorData::internal_error(
+                "cannot verify display layout from status (layout_rev=0), retry switch_display",
+                None,
+            ));
+        }
         let (image, view) = self.capture(region, side).await?;
-        *self.screen.lock().unwrap() = Screen::Ready { region, view };
+        if status_rev != 0 && view.layout_rev != status_rev {
+            return Err(ErrorData::internal_error(
+                "display layout changed while selecting display, retry",
+                None,
+            ));
+        }
+        *self.screen.lock().unwrap() = Screen::Ready { target, region, view };
         Ok(image)
     }
 
@@ -265,6 +370,12 @@ impl CuaServer {
             })
             .await?;
         let info: ScreenshotInfo = reply.data().map_err(err)?;
+        if self.backend.requires_layout_guard() && info.layout_rev == 0 {
+            return Err(ErrorData::internal_error(
+                "cannot verify display layout (layout_rev=0), take another screenshot",
+                None,
+            ));
+        }
         if info.width == 0
             || info.height == 0
             || info.width > info.source_width
@@ -281,6 +392,7 @@ impl CuaServer {
             },
             image_size: (info.width, info.height),
             max_side,
+            layout_rev: info.layout_rev,
         };
         let b64 = base64::engine::general_purpose::STANDARD.encode(&reply.payload);
         Ok((Content::image(b64, info.mime), view))
@@ -352,99 +464,232 @@ impl CuaServer {
         ]))
     }
 
-    async fn detect_hand(&self) -> Handedness {
-        match self.backend.handedness() {
-            Some(h) => h,
-            None => handedness::detect().await,
+    async fn resolved_policy(&self) -> SessionPolicy {
+        let current = self.policy.lock().unwrap().clone();
+        if matches!(current.scope, kmscua_desktop::session::SeatScope::BackendOwned) {
+            return current;
         }
+        if let Ok(fresh) = self.blocking(|b| Ok(SessionPolicy::resolve(b))).await {
+            if fresh != current {
+                *self.policy.lock().unwrap() = fresh.clone();
+                *self.hand.lock().await = None;
+                #[cfg(feature = "atspi")]
+                if !fresh.allow_ambient_dbus {
+                    *self.ui.lock().await = None;
+                }
+            }
+            return fresh;
+        }
+        current
+    }
+
+    async fn detect_hand(&self) -> Handedness {
+        let policy = self.resolved_policy().await;
+        policy.detect_handedness(&*self.backend).await
     }
 
     async fn physical(&self, logical: Button) -> Button {
-        let mut hand = self.hand.lock().await;
-        if !matches!(&*hand, Some((at, _)) if at.elapsed() < HANDEDNESS_TTL) {
-            let h = self.detect_hand().await;
-            if hand.as_ref().map(|(_, old)| old.swapped) != Some(h.swapped) {
-                log::info!("buttons {}: {}", if h.swapped { "swapped" } else { "normal" }, h.source);
-            }
-            *hand = Some((Instant::now(), h));
+        // Resolve policy ONCE before locking `self.hand`, and never hold `self.hand`
+        // across `.await` so policy revalidation cannot deadlock re-entrantly.
+        let policy = self.resolved_policy().await;
+        let cached = {
+            let hand = self.hand.lock().await;
+            hand.as_ref().and_then(|(at, h)| (at.elapsed() < HANDEDNESS_TTL).then(|| h.clone()))
+        };
+        if let Some(h) = cached {
+            return h.physical(logical);
         }
-        hand.as_ref().map(|(_, h)| h.physical(logical)).unwrap_or(logical)
+        let h = policy.detect_handedness(&*self.backend).await;
+        let mut hand = self.hand.lock().await;
+        if hand.as_ref().map(|(_, old)| old.swapped) != Some(h.swapped) {
+            log::info!("buttons {}: {}", if h.swapped { "swapped" } else { "normal" }, h.source);
+        }
+        let phys = h.physical(logical);
+        *hand = Some((Instant::now(), h));
+        phys
     }
 
     async fn do_click(
         &self,
         (x, y): (i32, i32),
+        layout_rev: u64,
         button: Button,
         count: u32,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
         let button = self.physical(button).await;
         let m = modifiers(text);
-        self.blocking(move |c| c.call(&Request::Click { x, y, button, count, modifiers: m }))
-            .await
-            .map(|_| ())
+        let req = self.guard(layout_rev, Request::Click { x, y, button, count, modifiers: m });
+        self.blocking(move |c| c.call(&req)).await.map(|_| ())
     }
 
-    async fn do_move(&self, (x, y): (i32, i32)) -> Result<(), ErrorData> {
-        self.blocking(move |c| c.call(&Request::PointerMove { x, y })).await.map(|_| ())
+    async fn do_move(&self, (x, y): (i32, i32), layout_rev: u64) -> Result<(), ErrorData> {
+        let req = self.guard(layout_rev, Request::PointerMove { x, y });
+        self.blocking(move |c| c.call(&req)).await.map(|_| ())
     }
 
     async fn do_drag(
         &self,
         (fx, fy): (i32, i32),
         (tx, ty): (i32, i32),
+        layout_rev: u64,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
         let m = modifiers(text);
         let button = self.physical(Button::Left).await;
-        self.blocking(move |c| {
-            c.call(&Request::Drag {
-                from_x: fx,
-                from_y: fy,
-                to_x: tx,
-                to_y: ty,
-                button,
-                steps: 16,
-                modifiers: m,
-            })
-        })
-        .await
-        .map(|_| ())
+        let req = self.guard(
+            layout_rev,
+            Request::Drag { from_x: fx, from_y: fy, to_x: tx, to_y: ty, button, steps: 16, modifiers: m },
+        );
+        self.blocking(move |c| c.call(&req)).await.map(|_| ())
     }
 
-    async fn do_key(&self, text: &str, repeat: u32) -> Result<(), ErrorData> {
+    async fn do_key(&self, text: &str, repeat: u32, layout_rev: u64) -> Result<(), ErrorData> {
         let combo = text.to_string();
         let n = repeat.clamp(1, 100);
+        let requires_guard = self.backend.requires_layout_guard();
         self.blocking(move |c| {
             for _ in 0..n {
-                c.call(&Request::KeyCombo { keys: vec![combo.clone()] })?;
+                let req =
+                    guard_req(requires_guard, layout_rev, Request::KeyCombo { keys: vec![combo.clone()] });
+                c.call(&req)?;
             }
             Ok(())
         })
         .await
     }
 
-    async fn do_hold_key(&self, text: &str, duration: f32) -> Result<(), ErrorData> {
+    async fn do_hold_key(&self, text: &str, duration: f32, layout_rev: u64) -> Result<(), ErrorData> {
         let combo = text.to_string();
         let secs = duration.clamp(0.0, 100.0);
-        self.blocking(move |c| {
-            c.call_timeout(
-                &Request::KeyHold { keys: vec![combo], seconds: secs },
-                Duration::from_secs_f32(secs + 20.0),
-            )
-        })
-        .await
-        .map(|_| ())
+        let req = self.guard(layout_rev, Request::KeyHold { keys: vec![combo], seconds: secs });
+        self.blocking(move |c| c.call_timeout(&req, Duration::from_secs_f32(secs + 20.0))).await.map(|_| ())
     }
 
-    async fn do_type(&self, text: &str) -> Result<(), ErrorData> {
+    async fn do_type(&self, text: &str, layout_rev: u64) -> Result<(), ErrorData> {
         let t = text.to_string();
-        self.blocking(move |c| kmscua_desktop::type_text(c, &t)).await
+        self.blocking(move |c| kmscua_desktop::type_text_guarded(c, &t, layout_rev)).await
     }
 
     async fn do_button(&self, button: Button, down: bool) -> Result<(), ErrorData> {
-        let button = self.physical(button).await;
-        self.blocking(move |c| c.call(&Request::PointerButton { button, down })).await.map(|_| ())
+        if button != Button::Left {
+            let physical = self.physical(button).await;
+            return self
+                .blocking(move |c| c.call(&Request::PointerButton { button: physical, down }))
+                .await
+                .map(|_| ());
+        }
+        if down {
+            {
+                let st = self.left_button.lock().await;
+                if st.closing {
+                    return Err(ErrorData::internal_error("server shutting down", None));
+                }
+                if st.held.is_some() {
+                    return Err(bad("left mouse button is already held; call left_mouse_up first"));
+                }
+            }
+            let p = self.physical(Button::Left).await;
+            let state = self.left_button.clone();
+            let shutdown_signaled = self.shutdown_signaled.clone();
+            let backend = self.backend.clone();
+            // Spawn so cancelling `serve()` on SIGTERM/EOF cannot abort the press mid-flight
+            // and skip `cleanup_left_button` serialization.
+            tokio::spawn(async move {
+                let mut st = state.lock().await;
+                if st.closing {
+                    return Err(ErrorData::internal_error("server shutting down", None));
+                }
+                if st.held.is_some() {
+                    return Err(bad("left mouse button is already held; call left_mouse_up first"));
+                }
+                st.held = Some(p);
+                let b = backend.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    b.call_timeout(&Request::PointerButton { button: p, down: true }, BUTTON_CALL_TIMEOUT)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("join button down: {e}"))
+                .and_then(|r| r);
+                match res {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        // If shutdown has already been signaled, leave `st.held = Some(p)` and hand
+                        // off immediately so `cleanup_left_button` performs one bounded release.
+                        if shutdown_signaled.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(err(e));
+                        }
+                        // Transport/reply failure is ambiguous: the backend may have applied `down`
+                        // before dropping the reply. Attempt matching `up`, retaining `st.held` if
+                        // that fails.
+                        let b2 = backend.clone();
+                        let up_res = tokio::task::spawn_blocking(move || {
+                            b2.call_timeout(
+                                &Request::PointerButton { button: p, down: false },
+                                BUTTON_CALL_TIMEOUT,
+                            )
+                        })
+                        .await
+                        .map_err(|je| anyhow::anyhow!("join compensating button up: {je}"))
+                        .and_then(|r| r);
+                        match up_res {
+                            Ok(_) => {
+                                st.held = None;
+                                Err(err(e))
+                            }
+                            Err(up_err) => Err(err(e.context(format!(
+                                "button press failed and compensating release failed: {up_err:#}"
+                            )))),
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+        } else {
+            let saved = {
+                let st = self.left_button.lock().await;
+                if st.closing {
+                    return Err(ErrorData::internal_error("server shutting down", None));
+                }
+                st.held
+            };
+            let fallback = match saved {
+                Some(_) => None,
+                None => Some(self.physical(Button::Left).await),
+            };
+            let state = self.left_button.clone();
+            let backend = self.backend.clone();
+            tokio::spawn(async move {
+                let mut st = state.lock().await;
+                if st.closing {
+                    return Err(ErrorData::internal_error("server shutting down", None));
+                }
+                let p = st.held.or(fallback).unwrap_or(Button::Left);
+                let b = backend.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    b.call_timeout(&Request::PointerButton { button: p, down: false }, BUTTON_CALL_TIMEOUT)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("join button up: {e}"))
+                .and_then(|r| r);
+                match res {
+                    Ok(_) => {
+                        st.held = None;
+                        Ok(())
+                    }
+                    Err(e) => Err(err(e)),
+                }
+            })
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn shutdown_cleanup(&self) -> anyhow::Result<()> {
+        self.shutdown_signaled.store(true, std::sync::atomic::Ordering::Release);
+        cleanup_left_button(&self.left_button, &self.backend).await
     }
 
     async fn do_cursor_position(&self) -> Result<String, ErrorData> {
@@ -462,8 +707,26 @@ impl CuaServer {
 
     async fn do_zoom(&self, region: [i32; 4], max_side: Option<u32>) -> Result<Content, ErrorData> {
         let [x0, y0, x1, y1] = region;
-        let rect = self.view()?.crop([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])?;
-        let (image, _) = self.capture(Some(rect), max_side.unwrap_or(MAX_IMAGE_SIDE)).await?;
+        let view = self.view()?;
+        let rect = view.crop([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])?;
+        let (image, zoomed) = match self.capture(Some(rect), max_side.unwrap_or(MAX_IMAGE_SIDE)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                if self.backend.requires_layout_guard() {
+                    let target = self.screen.lock().unwrap().target();
+                    *self.screen.lock().unwrap() = Screen::AwaitingFrame(target);
+                }
+                return Err(e);
+            }
+        };
+        if view.layout_rev != 0 && zoomed.layout_rev != view.layout_rev {
+            let target = self.screen.lock().unwrap().target();
+            *self.screen.lock().unwrap() = Screen::AwaitingFrame(target);
+            return Err(ErrorData::internal_error(
+                "display layout changed since observation, take another screenshot",
+                None,
+            ));
+        }
         Ok(image)
     }
 
@@ -493,7 +756,13 @@ impl CuaServer {
 
 #[tool_router]
 impl CuaServer {
+    #[cfg(test)]
     pub fn new(backend: Arc<dyn Backend>, max_side: u32) -> Self {
+        let policy = SessionPolicy::resolve(&*backend);
+        Self::new_with_policy(backend, policy, max_side)
+    }
+
+    pub fn new_with_policy(backend: Arc<dyn Backend>, policy: SessionPolicy, max_side: u32) -> Self {
         let mut tool_router = Self::actions(backend.supports_pen());
         if !backend.supports_holds() {
             for name in ["hold_key", "left_mouse_down", "left_mouse_up"] {
@@ -502,11 +771,14 @@ impl CuaServer {
         }
         Self {
             backend,
-            screen: Arc::new(Mutex::new(Screen::AwaitingFrame(None))),
+            policy: Arc::new(Mutex::new(policy)),
+            screen: Arc::new(Mutex::new(Screen::AwaitingFrame(DisplayTarget::All))),
             dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
             hand: Arc::new(tokio::sync::Mutex::new(None)),
+            left_button: Arc::new(tokio::sync::Mutex::new(LeftButtonState::default())),
+            shutdown_signaled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             max_side,
             tool_router,
         }
@@ -576,7 +848,8 @@ impl CuaServer {
         description = "Hold a key or chord down for `duration` seconds, then release it."
     )]
     async fn hold_key(&self, Parameters(p): Parameters<HoldKeyParams>) -> Result<CallToolResult, ErrorData> {
-        self.do_hold_key(&p.text, p.duration).await?;
+        let layout_rev = self.keyboard_layout_rev()?;
+        self.do_hold_key(&p.text, p.duration, layout_rev).await?;
         self.done(false).await
     }
 
@@ -597,30 +870,14 @@ impl CuaServer {
         Parameters(p): Parameters<SwitchDisplayParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let want = p.display.trim();
-        let status: Status = self.blocking(|c| c.call(&Request::Status)?.data()).await?;
-        let placed: Vec<_> = status.displays.iter().filter(|d| d.desktop.is_some()).collect();
-        let region = if want.eq_ignore_ascii_case("all") {
-            None
+        let target = if want.eq_ignore_ascii_case("all") {
+            DisplayTarget::All
         } else if want.eq_ignore_ascii_case("primary") {
-            placed
-                .iter()
-                .find(|d| (d.scale - 1.0).abs() < 1e-3)
-                .or(placed.first())
-                .ok_or_else(|| bad("no display is placed"))?
-                .desktop
+            DisplayTarget::Primary
         } else {
-            let normalize = |name: &str| name.to_ascii_uppercase().replace("HDMI-A-", "HDMI-");
-            let key = normalize(want);
-            placed
-                .iter()
-                .find(|d| normalize(&d.name) == key)
-                .ok_or_else(|| {
-                    let names = placed.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
-                    bad(format!("no placed display named {want}; available: {names}, primary, all"))
-                })?
-                .desktop
+            DisplayTarget::Connector(want.to_owned())
         };
-        let frame = self.refresh(region, p.max_side.unwrap_or(self.max_side)).await?;
+        let frame = self.refresh_target(target, p.max_side.unwrap_or(self.max_side)).await?;
         Ok(CallToolResult::success(vec![frame]))
     }
 
@@ -680,7 +937,8 @@ impl CuaServer {
         description = "Read keyboard focus and accessible text where available. Check the screenshot for apps without accessibility support."
     )]
     async fn get_focused(&self) -> Result<CallToolResult, ErrorData> {
-        let text = match self.blocking(|b| b.focused().transpose()).await? {
+        let policy = self.resolved_policy().await;
+        let text = match self.blocking(move |b| policy.focused_without_atspi(b).transpose()).await? {
             Some(t) => t,
             None => self.atspi_focused().await?,
         };
@@ -718,20 +976,72 @@ impl ServerHandler for CuaServer {
     }
 }
 
-pub async fn serve_stdio(backend: Arc<dyn Backend>, max_side: Option<u32>) -> anyhow::Result<()> {
+async fn cleanup_left_button(
+    left_button: &Arc<tokio::sync::Mutex<LeftButtonState>>,
+    backend: &Arc<dyn Backend>,
+) -> anyhow::Result<()> {
+    let mut st =
+        tokio::time::timeout(BUTTON_CALL_TIMEOUT + Duration::from_millis(500), left_button.lock())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out waiting for in-flight left mouse button press during shutdown; release unconfirmed"
+                )
+            })?;
+    st.closing = true;
+    let Some(button) = st.held else {
+        return Ok(());
+    };
+    let b = backend.clone();
+    let res = tokio::time::timeout(
+        CLEANUP_BUTTON_TIMEOUT + Duration::from_millis(250),
+        tokio::task::spawn_blocking(move || {
+            b.call_timeout(&Request::PointerButton { button, down: false }, CLEANUP_BUTTON_TIMEOUT)
+        }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out releasing held {button:?} button during shutdown"))?
+    .map_err(|e| anyhow::anyhow!("join left button cleanup: {e}"))?;
+    match res {
+        Ok(_) => {
+            st.held = None;
+            Ok(())
+        }
+        Err(e) => Err(e.context(format!("failed to release held {button:?} button during shutdown"))),
+    }
+}
+
+pub async fn serve_stdio(
+    backend: Arc<dyn Backend>,
+    policy: SessionPolicy,
+    max_side: Option<u32>,
+) -> anyhow::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut int = signal(SignalKind::interrupt())?;
-    let server = CuaServer::new(backend.clone(), max_side.unwrap_or(MAX_IMAGE_SIDE));
+    let server = CuaServer::new_with_policy(backend.clone(), policy, max_side.unwrap_or(MAX_IMAGE_SIDE));
+    let left_button = server.left_button.clone();
+    let shutdown_signaled = server.shutdown_signaled.clone();
     let result = tokio::select! {
         r = serve(server) => r,
         _ = term.recv() => Ok(()),
         _ = hup.recv() => Ok(()),
         _ = int.recv() => Ok(()),
     };
+    shutdown_signaled.store(true, std::sync::atomic::Ordering::Release);
+    backend.interrupt_active();
+    let cleanup = cleanup_left_button(&left_button, &backend).await;
     backend.shutdown();
-    result
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(c)) => Err(c),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(c)) => {
+            log::error!("shutdown left-button cleanup failed: {c:#}");
+            Err(e)
+        }
+    }
 }
 
 async fn serve(server: CuaServer) -> anyhow::Result<()> {

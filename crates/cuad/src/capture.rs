@@ -131,6 +131,7 @@ impl Capturer {
                     height: d.height,
                     refresh_hz: d.refresh_hz,
                     active: d.active,
+                    primary: false,
                     desktop: None,
                     scale: 1.0,
                 },
@@ -157,6 +158,7 @@ impl Capturer {
     fn apply_default(&mut self) {
         for (i, h) in self.heads.iter_mut().enumerate() {
             h.info.scale = 1.0;
+            h.info.primary = i == 0;
             h.info.desktop =
                 (i == 0).then_some(Rect { x: 0, y: 0, width: h.info.width, height: h.info.height });
         }
@@ -184,8 +186,9 @@ impl Capturer {
             .map(|h| HeadMode { name: h.info.name.clone(), width: h.info.width, height: h.info.height })
             .collect();
         let plan = plan_layout(&modes, &monitors)?;
-        for (h, place) in self.heads.iter_mut().zip(plan.placement) {
+        for (i, (h, place)) in self.heads.iter_mut().zip(plan.placement).enumerate() {
             h.info.desktop = place;
+            h.info.primary = i == plan.primary;
             h.info.scale = match place {
                 Some(r) if r.width > 0 => h.info.width as f32 / r.width as f32,
                 _ => 1.0,

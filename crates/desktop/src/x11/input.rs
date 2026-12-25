@@ -17,6 +17,24 @@ pub(super) struct Controls {
     borrowed: Vec<u8>,
 }
 
+impl Controls {
+    pub(super) fn is_idle(&self) -> bool {
+        self.down.is_empty()
+    }
+
+    pub(super) fn has_held_keys(&self) -> bool {
+        self.down.iter().any(|c| matches!(c, Control::Key(_)))
+    }
+
+    pub(super) fn needs_release(&self) -> bool {
+        self.needs_release_from(0)
+    }
+
+    pub(super) fn needs_release_from(&self, start: usize) -> bool {
+        self.down.len() > start || !self.borrowed.is_empty()
+    }
+}
+
 fn button(b: Button) -> Control {
     Control::Button(match b {
         Button::Left => 1,
@@ -89,13 +107,29 @@ impl Session {
         Ok(())
     }
 
+    fn with_cleanup_budget<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let prev = *self.deadline.lock().unwrap();
+        if let Some(dl) = prev {
+            let floor = Instant::now() + super::TEARDOWN_TIMEOUT;
+            if dl < floor {
+                self.set_deadline_raw(Some(floor));
+            }
+        }
+        let res = f(self);
+        self.set_deadline_raw(prev);
+        res
+    }
+
     fn unbind(&mut self) -> Result<()> {
         if !self.controls.borrowed.is_empty() {
-            sleep(Duration::from_millis(40));
-            while let Some(&code) = self.controls.borrowed.last() {
-                self.conn.change_keyboard_mapping(1, code, 2, &[0, 0])?.check()?;
-                self.controls.borrowed.pop();
-            }
+            self.with_cleanup_budget(|s| {
+                sleep(Duration::from_millis(40));
+                while let Some(&code) = s.controls.borrowed.last() {
+                    s.conn.change_keyboard_mapping(1, code, 2, &[0, 0])?.check()?;
+                    s.controls.borrowed.pop();
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -103,7 +137,11 @@ impl Session {
     fn pause(&self, ms: u32) -> Result<()> {
         let end = Instant::now() + Duration::from_millis(ms.into());
         loop {
-            ensure!(!self.cancelled.load(Ordering::Relaxed), "X11 operation cancelled");
+            ensure!(!self.cancelled.load(Ordering::Acquire), "X11 operation cancelled");
+            ensure!(!self.interrupted.load(Ordering::Acquire), "X11 operation interrupted");
+            if self.deadline.lock().unwrap().is_some_and(|dl| Instant::now() >= dl) {
+                bail!("X11 request timed out");
+            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
@@ -212,6 +250,7 @@ impl Session {
         self.pause(35)?;
         ensure!(focus()? == window, "focus changed before typing");
         while symbols.peek().is_some() {
+            self.pause(0)?;
             let mut map = self.keymap()?;
             let mut chunk = Vec::new();
             while let Some(&sym) = symbols.peek() {
@@ -255,7 +294,21 @@ impl Session {
         } else {
             before
         };
-        self.release_from(keep)?;
+        if self.controls.needs_release_from(keep) {
+            if !self.poisoned.load(Ordering::Acquire) {
+                // Give outstanding controls and borrowed keycodes a bounded cleanup budget even
+                // after a successful dispatch with a tight deadline (preserving `shutdown_deadline`).
+                self.with_cleanup_budget(|s| s.release_from(keep))?;
+            }
+            return result;
+        }
+        if result.is_ok() {
+            if matches!(req, Request::PointerButton { .. }) {
+                self.release_from(keep)?;
+            } else {
+                self.with_cleanup_budget(|s| s.release_from(keep))?;
+            }
+        }
         result
     }
 
@@ -320,6 +373,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.release_from(0);
+        if self.controls.needs_release() && !self.poisoned.load(Ordering::Acquire) {
+            self.set_deadline_raw(Some(Instant::now() + super::TEARDOWN_TIMEOUT));
+            let _ = self.release_from(0);
+        }
     }
 }

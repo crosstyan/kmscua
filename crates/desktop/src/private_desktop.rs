@@ -194,6 +194,7 @@ impl PrivateDesktop {
             height: self.region.height,
             refresh_hz: 60,
             active: true,
+            primary: true,
             desktop: Some(self.region),
             scale: 1.0,
         }
@@ -202,6 +203,7 @@ impl PrivateDesktop {
     fn status(&self) -> Status {
         Status {
             layout_rev: 1,
+            seat: None,
             version: env!("CARGO_PKG_VERSION").into(),
             build_id: env!("KMSCUA_BUILD_ID").into(),
             build: env!("KMSCUA_BUILD").into(),
@@ -248,9 +250,9 @@ impl PrivateDesktop {
         cursor: bool,
     ) -> Result<Reply> {
         ensure!(max_side != Some(0), "max_side must be > 0");
-        let (info, payload) = finish(self.grab(region, cursor)?, max_side, format, quality)?;
-        let mut data = serde_json::to_value(info)?;
-        data["layout_rev"] = json!(1u64);
+        let (mut info, payload) = finish(self.grab(region, cursor)?, max_side, format, quality)?;
+        info.layout_rev = 1;
+        let data = serde_json::to_value(info)?;
         Ok(Reply::ok(data, payload))
     }
 
@@ -357,7 +359,28 @@ impl Backend for PrivateDesktop {
                 self.send_ok(&["type", text])?;
                 Ok(Reply::ok(json!({}), Vec::new()))
             }
-            Request::Guarded { action, .. } => self.call(action),
+            Request::InputIdle | Request::ReleaseAll => Ok(Reply::ok(json!({"idle": true}), Vec::new())),
+            Request::Guarded { layout_rev, action } => {
+                ensure!(
+                    *layout_rev == 1,
+                    "display layout changed since observation, take another screenshot"
+                );
+                ensure!(
+                    matches!(
+                        action.as_ref(),
+                        Request::PointerMove { .. }
+                            | Request::Click { .. }
+                            | Request::Drag { .. }
+                            | Request::PenClick { .. }
+                            | Request::PenStroke { .. }
+                            | Request::Scroll { .. }
+                            | Request::KeyCombo { .. }
+                            | Request::Type { .. }
+                    ),
+                    "expected one complete input gesture"
+                );
+                self.call(action)
+            }
             Request::Wake => bail!("wake is not supported on a private desktop"),
             Request::SetLayout { .. } => bail!("layout is not supported on a private desktop"),
             Request::PointerButton { .. } | Request::Key { .. } | Request::KeyHold { .. } => {
@@ -371,6 +394,10 @@ impl Backend for PrivateDesktop {
 
     fn supports_holds(&self) -> bool {
         false
+    }
+
+    fn requires_layout_guard(&self) -> bool {
+        true
     }
 
     fn supports_pen(&self) -> bool {
@@ -535,10 +562,19 @@ mod tests {
         let cur: CursorInfo = desk.call(&Request::Cursor)?.data()?;
         assert_eq!((cur.x, cur.y), (60, 40));
 
+        desk.call(&Request::InputIdle)?;
+        crate::type_text(&desk, "plain")?;
         desk.call(&Request::Guarded {
             layout_rev: 1,
             action: Box::new(Request::Type { text: "héllo".into(), delay_ms: None }),
         })?;
+        assert!(desk
+            .call(&Request::Guarded {
+                layout_rev: 2,
+                action: Box::new(Request::Type { text: "stale".into(), delay_ms: None }),
+            })
+            .is_err());
+        assert!(desk.status().seat.is_none());
 
         desk.call(&Request::KeyCombo { keys: vec!["ctrl".into(), "s".into()] })?;
 
@@ -551,7 +587,7 @@ mod tests {
         let commands: Vec<_> = mock.commands.try_iter().map(|args| args.join(" ")).collect();
         assert_eq!(
             commands,
-            ["info", "move 50 30", "click 60 40 right 2", "type héllo", "key ctrl+s", "focus"]
+            ["info", "move 50 30", "click 60 40 right 2", "type plain", "type héllo", "key ctrl+s", "focus"]
         );
         Ok(())
     }

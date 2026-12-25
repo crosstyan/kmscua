@@ -26,7 +26,16 @@ pub trait Backend: Send + Sync {
         self.call(req)
     }
 
+    /// Interrupt active in-flight holds/sleeps before final shutdown cleanup without
+    /// rejecting the follow-up release call itself.
+    fn interrupt_active(&self) {}
+
     fn shutdown(&self) {}
+
+    /// Whether input gestures must be guarded by a verified nonzero `layout_rev`.
+    fn requires_layout_guard(&self) -> bool {
+        false
+    }
 
     fn supports_holds(&self) -> bool {
         true
@@ -62,6 +71,14 @@ pub trait Backend: Send + Sync {
 impl Backend for Client {
     fn supports_pen(&self) -> bool {
         true
+    }
+
+    fn requires_layout_guard(&self) -> bool {
+        true
+    }
+
+    fn shutdown(&self) {
+        Client::shutdown(self);
     }
 
     fn call(&self, req: &Request) -> Result<Reply> {
