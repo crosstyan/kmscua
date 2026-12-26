@@ -412,6 +412,12 @@ class RegisteredRuns:
             if latch.stopping():
                 raise AbortedBySignal()
             self.prune(proc_root=proc_root)
+            if any(
+                existing_pid == peer_pid and existing_ticks == ticks
+                for _, existing_pid, existing_ticks in self._entries
+            ):
+                os.close(pfd)
+                return
             self._entries.append((pfd, peer_pid, ticks))
         except BaseException:
             try:
@@ -913,6 +919,52 @@ def chord(value, x11=False):
     return [*args, "-k", name]
 
 
+def _read_elf64_pt_interp(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            ehdr = f.read(64)
+            if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2 or ehdr[5] != 1:
+                return None
+            (e_phoff,) = struct.unpack_from("<Q", ehdr, 32)
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+            if e_phentsize < 56 or e_phnum > 128:
+                return None
+            f.seek(e_phoff)
+            for _ in range(e_phnum):
+                ph = f.read(e_phentsize)
+                if len(ph) < 56:
+                    return None
+                p_type, _flags, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from(
+                    "<IIQQQQ", ph
+                )
+                if p_type == 3 and 1 < p_filesz <= 4096:
+                    f.seek(p_offset)
+                    interp = os.fsdecode(f.read(p_filesz).rstrip(b"\0"))
+                    if interp.startswith("/") and os.path.isfile(interp):
+                        return interp
+    except OSError:
+        return None
+    return None
+
+
+def _tablet_sway_argv(sway_bin: str) -> list[str]:
+    """Invoke headless Sway without file capabilities (such as distro `cap_sys_nice=ep`)
+    in `--tablet` mode so glibc does not set `AT_SECURE=1` and strip `LD_PRELOAD=tablet.so`."""
+    real_sway = os.path.realpath(sway_bin)
+    has_fscaps = False
+    listxattr_fn = getattr(os, "listxattr", None)
+    if listxattr_fn is not None:
+        try:
+            has_fscaps = "security.capability" in listxattr_fn(real_sway)
+        except OSError:
+            has_fscaps = False
+    if has_fscaps:
+        interp = _read_elf64_pt_interp(real_sway)
+        if interp is not None:
+            return [interp, "--argv0", "sway", real_sway]
+    return [sway_bin]
+
+
 def xwayland_display(env, runtime, *, latch: SignalLatch | None = None):
     path = runtime / "display"
     _run_interruptible(
@@ -955,6 +1007,7 @@ def serve(
     app_env_payload: bytes,
     latch: SignalLatch,
     *,
+    app_id: str = "",
     lazy_session: bool = False,
     registered_runs: RegisteredRuns | None = None,
     scope_unit: str | None = None,
@@ -1003,8 +1056,14 @@ def serve(
             geometry(deadline=win_deadline)
             tree = query("get_tree", deadline=win_deadline)
             return json.dumps({"count": count_sway_windows(tree)}, separators=(",", ":")).encode() + b"\n"
-        if args == ["register-run"]:
-            if not lazy_session or registered_runs is None:
+        if args[:1] == ["register-run"]:
+            if (
+                not lazy_session
+                or registered_runs is None
+                or len(args) != 2
+                or not app_id
+                or args[1] != app_id
+            ):
                 raise ValueError("invalid private desktop command or arguments")
             registered_runs.register(
                 client,
@@ -1081,13 +1140,18 @@ def serve(
                 raise ValueError("invalid private desktop command or arguments")
         return b"OK\n"
 
+    def _close_admission() -> None:
+        close_fn = getattr(server, "close", None)
+        if close_fn is not None:
+            try:
+                close_fn()
+            except OSError:
+                pass
+
     server.setblocking(False)
     while True:
         if latch.stopping():
-            try:
-                server.close()
-            except OSError:
-                pass
+            _close_admission()
             return latch.stop_exit_code()
         app = owner_fn()
         if app is not None:
@@ -1100,10 +1164,7 @@ def serve(
         if latch.wake_fd in readable:
             latch.drain_wake()
         if latch.stopping():
-            try:
-                server.close()
-            except OSError:
-                pass
+            _close_admission()
             return latch.stop_exit_code()
         if server not in readable:
             continue
@@ -1124,17 +1185,11 @@ def serve(
                 client.settimeout(3)
                 result = b"+" + request(parsed, client)
             except AbortedBySignal:
-                try:
-                    server.close()
-                except OSError:
-                    pass
+                _close_admission()
                 return latch.stop_exit_code()
             except (ValueError, subprocess.SubprocessError, OSError, RuntimeError, struct.error) as error:
                 if latch.stopping():
-                    try:
-                        server.close()
-                    except OSError:
-                        pass
+                    _close_admission()
                     return latch.stop_exit_code()
                 result = b"-" + str(error).encode()
             try:
@@ -1612,6 +1667,14 @@ def supervise_scoped_launch_lazy(
             fs_failures.append(f"{label} ({err})")
 
     try:
+        startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
+        if startup_hold_file:
+            hold_until = time.monotonic() + 3.0
+            while os.path.exists(startup_hold_file) and time.monotonic() < hold_until:
+                readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
+                if readable:
+                    latch.drain_wake()
+
         _maybe_test_barrier("pre_alloc", latch)
         if latch.stopping():
             return latch.stop_exit_code()
@@ -1795,6 +1858,12 @@ def supervise_scoped_launch_lazy(
                         raise RuntimeError("scoped relay peer credential mismatch")
                     if os.stat(proc_root / str(peer_pid)).st_uid != uid:
                         raise RuntimeError("scoped relay peer PID owner mismatch")
+                    raw_peer_stat = RegisteredRuns._read_bounded_proc(
+                        proc_root / str(peer_pid) / "stat"
+                    )
+                    parsed_peer = parse_stat_state_and_starttime(raw_peer_stat or b"")
+                    if parsed_peer is None or parsed_peer[0] in (b"Z", b"X", b"x"):
+                        raise RuntimeError("scoped relay peer is not a live process")
                     try:
                         hello = json.loads(msg.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError) as err:
@@ -1806,14 +1875,15 @@ def supervise_scoped_launch_lazy(
                         or hello.get("unit") != unit
                     ):
                         raise RuntimeError("scoped relay handshake payload mismatch")
-                    inner_rel = read_unified_cgroup(peer_pid, proc_root=proc_root)
-                    if Path(inner_rel).name != unit:
-                        raise RuntimeError(
-                            f"scoped inner cgroup {inner_rel} does not match expected {unit}"
-                        )
+                    inner_rel, _eff_max, _eff_swap = verify_scope_limits(
+                        unit,
+                        max_bytes,
+                        swap_bytes,
+                        pid=peer_pid,
+                        proc_root=proc_root,
+                        cgroup_root=cgroup_root,
+                    )
                     verified_cg = cgroup_root / inner_rel.lstrip("/")
-                    if not verified_cg.is_dir():
-                        raise RuntimeError(f"verified scope cgroup missing: {verified_cg}")
 
                     if (
                         not session_dir.matches_path()
@@ -1860,8 +1930,12 @@ def supervise_scoped_launch_lazy(
                     _sync_stop(shutdown_budget_s)
                     rc = child.poll()
                     if rc is not None:
-                        if latch.stopping():
-                            return latch.stop_exit_code()
+                        if latch.first_signal is not None:
+                            return 128 + latch.first_signal
+                        if latch.eof_seen and rc == 0:
+                            return 0
+                        if latch.eof_seen:
+                            return rc if rc > 0 else (128 - rc if rc < 0 else 1)
                         raise RuntimeError(
                             f"scoped inner launcher exited ({rc}) before readiness"
                         )
@@ -2012,7 +2086,12 @@ def _receive_lazy_relay_handles(
     )
     relay_sock.setblocking(True)
     relay_sock.settimeout(2.0)
-    relay_sock.sendall(hello)
+    try:
+        relay_sock.sendall(hello)
+    except (BrokenPipeError, ConnectionResetError):
+        if not latch.stopping():
+            latch.record_eof()
+        raise AbortedBySignal() from None
     relay_sock.setblocking(False)
 
     deadline = time.monotonic() + 5.0
@@ -2040,12 +2119,14 @@ def _receive_lazy_relay_handles(
             )
         except BlockingIOError:
             continue
+        except ConnectionResetError:
+            msg = b""
         break
 
     if not msg:
-        raise AbortedBySignal() if latch.stopping() else RuntimeError(
-            "outer scoped relay closed before acknowledgement"
-        )
+        if not latch.stopping():
+            latch.record_eof()
+        raise AbortedBySignal()
 
     rec_fds: list[int] = []
     for cmsg_level, cmsg_type, cmsg_data in ancdata:
@@ -2340,6 +2421,14 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
         if args.lazy_session:
             require_working_pidfd(proc_root=proc_root)
 
+        startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
+        if startup_hold_file:
+            hold_until = time.monotonic() + 3.0
+            while os.path.exists(startup_hold_file) and time.monotonic() < hold_until:
+                readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
+                if readable:
+                    latch.drain_wake()
+
         _maybe_test_barrier("pre_alloc", latch)
         if latch.stopping():
             return latch.stop_exit_code()
@@ -2487,17 +2576,6 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             preview_srv: PreviewServer | None = None
             registered_runs = RegisteredRuns() if args.lazy_session else None
             exit_rc = 0
-            startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
-            if startup_hold_file:
-                hold_until = time.monotonic() + 3.0
-                while (
-                    os.path.exists(startup_hold_file)
-                    and time.monotonic() < hold_until
-                    and not latch.stopping()
-                ):
-                    readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
-                    if readable:
-                        latch.drain_wake()
             _maybe_test_barrier("pre_sway", latch)
             try:
                 if latch.stopping():
@@ -2506,27 +2584,42 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 tablet = None
                 if args.tablet:
                     helper = validate_tablet_preload(local.parent / "tablet.so")
+                    preload_path = helper
+                    if any(ch.isspace() or ch == ":" for ch in str(helper)):
+                        os.symlink(str(helper), "tablet.so", dir_fd=runtime_dir.fd)
+                        preload_path = runtime / "tablet.so"
+                    sway_resolved = shutil.which("sway", path=env["PATH"]) or "sway"
+                    sway_prefix = _tablet_sway_argv(sway_resolved)
                     channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                     resources.enter_context(channel)
                     with child:
                         fd = child.fileno()
                         sway = spawn_group(
-                            "sway",
+                            *sway_prefix,
                             "--unsupported-gpu",
                             "-c",
                             str(config),
                             pass_fds=(fd,),
-                            child_env=dict(env, LD_PRELOAD=str(helper), KMSCUA_TABLET_FD=str(fd)),
+                            child_env=dict(
+                                env,
+                                LD_PRELOAD=str(preload_path),
+                                KMSCUA_TABLET_FD=str(fd),
+                            ),
                         )
                     if latch.stopping():
                         return latch.stop_exit_code()
-                    tablet = Tablet(
-                        channel,
-                        width,
-                        height,
-                        stop_fd=latch.wake_fd,
-                        stop_check=latch.stopping,
-                    )
+                    try:
+                        tablet = Tablet(
+                            channel,
+                            width,
+                            height,
+                            stop_fd=latch.wake_fd,
+                            stop_check=latch.stopping,
+                        )
+                    except (OSError, RuntimeError, TimeoutError):
+                        if latch.stopping():
+                            return latch.stop_exit_code()
+                        raise
                 else:
                     sway = spawn_group("sway", "--unsupported-gpu", "-c", str(config))
                 if latch.stopping():
@@ -2573,13 +2666,18 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                     return latch.stop_exit_code()
 
                 env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
-                pointer = Pointer(
-                    env["WAYLAND_DISPLAY"],
-                    width,
-                    height,
-                    stop_fd=latch.wake_fd,
-                    stop_check=latch.stopping,
-                )
+                try:
+                    pointer = Pointer(
+                        env["WAYLAND_DISPLAY"],
+                        width,
+                        height,
+                        stop_fd=latch.wake_fd,
+                        stop_check=latch.stopping,
+                    )
+                except (OSError, RuntimeError, TimeoutError):
+                    if latch.stopping():
+                        return latch.stop_exit_code()
+                    raise
                 if args.xwayland:
                     try:
                         env["DISPLAY"] = xwayland_display(env, runtime, latch=latch)
@@ -2593,6 +2691,10 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                             )
                     except AbortedBySignal:
                         return latch.stop_exit_code()
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        if latch.stopping():
+                            return latch.stop_exit_code()
+                        raise
                     for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
                         env.pop(key, None)
 
@@ -2700,6 +2802,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                     pointer,
                     app_env_payload,
                     latch,
+                    app_id=app_id,
                     lazy_session=args.lazy_session,
                     registered_runs=registered_runs,
                     scope_unit=scope_unit,
@@ -2765,6 +2868,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         app_id,
                         runtime,
                         exclude_pids=infra_pids,
+                        exclude_pgids=infra_pids,
                         grace_s=0.8,
                         deadline=min(teardown_deadline, time.monotonic() + 1.8),
                         proc_root=proc_root,

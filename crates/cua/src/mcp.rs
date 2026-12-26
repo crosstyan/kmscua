@@ -2011,14 +2011,30 @@ pub async fn serve_stdio_lazy(
     let eof_flag = shutdown_signaled.clone();
     let eof_tx = shutdown_tx.clone();
     let eof_lazy = lazy.clone();
-    let on_stdin_eof = move || {
-        eof_flag.store(true, std::sync::atomic::Ordering::Release);
-        let _ = eof_tx.send(true);
-        eof_lazy.begin_shutdown();
+    let eof_dispatch = server.dispatch.clone();
+    let on_stdin_end = move |end: StdinEnd| match end {
+        StdinEnd::Error => {
+            // Mark closing and start lazy backend teardown immediately without firing shutdown_tx,
+            // so `serve_lazy` returns the underlying transport read `Err(e)` directly!
+            eof_flag.store(true, std::sync::atomic::Ordering::Release);
+            eof_lazy.begin_shutdown();
+        }
+        StdinEnd::Eof => {
+            // Allow any already-buffered pipelined request a brief bounded window to finish
+            // dispatch and flush stdout before cutting rmcp's 5s stdin drain.
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(50), eof_dispatch.lock()).await;
+                eof_flag.store(true, std::sync::atomic::Ordering::Release);
+                eof_lazy.begin_shutdown();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = eof_tx.send(true);
+            });
+        }
     };
 
     let result = tokio::select! {
-        r = serve_lazy(server.clone(), on_stdin_eof) => r,
+        biased;
+        r = serve_lazy(server.clone(), on_stdin_end) => r,
         _ = async {
             while !*shutdown_rx.borrow_and_update() {
                 if shutdown_rx.changed().await.is_err() {
@@ -2053,6 +2069,12 @@ pub async fn serve_stdio_lazy(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinEnd {
+    Eof,
+    Error,
+}
+
 struct EofWatchReader<R, F> {
     inner: R,
     eof_fired: bool,
@@ -2068,7 +2090,7 @@ impl<R, F> EofWatchReader<R, F> {
 impl<R, F> tokio::io::AsyncRead for EofWatchReader<R, F>
 where
     R: tokio::io::AsyncRead + Unpin,
-    F: FnOnce() + Unpin,
+    F: FnOnce(StdinEnd) + Unpin,
 {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -2086,7 +2108,7 @@ where
                 if !this.eof_fired {
                     this.eof_fired = true;
                     if let Some(cb) = this.on_eof.take() {
-                        cb();
+                        cb(StdinEnd::Eof);
                     }
                 }
             }
@@ -2094,7 +2116,7 @@ where
                 if !this.eof_fired {
                     this.eof_fired = true;
                     if let Some(cb) = this.on_eof.take() {
-                        cb();
+                        cb(StdinEnd::Error);
                     }
                 }
             }
@@ -2106,7 +2128,7 @@ where
 
 async fn serve_lazy<F>(server: CuaServer, on_eof: F) -> anyhow::Result<()>
 where
-    F: FnOnce() + Send + Unpin + 'static,
+    F: FnOnce(StdinEnd) + Send + Unpin + 'static,
 {
     let watched = EofWatchReader::new(tokio::io::stdin(), on_eof);
     let mut stdin = tokio::io::BufReader::new(watched);
@@ -2194,18 +2216,21 @@ mod preflight_tests {
     }
 
     #[tokio::test]
-    async fn eof_watch_reader_ignores_zero_capacity_reads_and_fires_once_on_real_eof() {
-        use super::EofWatchReader;
+    async fn eof_watch_reader_ignores_zero_capacity_reads_and_distinguishes_eof_vs_error() {
+        use super::{EofWatchReader, StdinEnd};
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
-            Arc,
+            Arc, Mutex,
         };
         use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
+        let events = Arc::new(Mutex::new(Vec::<StdinEnd>::new()));
         let fires = Arc::new(AtomicUsize::new(0));
         let fires_cb = fires.clone();
-        let mut reader = EofWatchReader::new(std::io::Cursor::new(b"hi".to_vec()), move || {
+        let events_cb = events.clone();
+        let mut reader = EofWatchReader::new(std::io::Cursor::new(b"hi".to_vec()), move |end| {
             fires_cb.fetch_add(1, Ordering::AcqRel);
+            events_cb.lock().unwrap().push(end);
         });
 
         let waker = futures_task_noop_waker();
@@ -2223,8 +2248,27 @@ mod preflight_tests {
         let mut eof_probe = [0u8; 4];
         assert_eq!(reader.read(&mut eof_probe).await.unwrap(), 0);
         assert_eq!(fires.load(Ordering::Acquire), 1);
+        assert_eq!(*events.lock().unwrap(), vec![StdinEnd::Eof]);
         assert_eq!(reader.read(&mut eof_probe).await.unwrap(), 0);
         assert_eq!(fires.load(Ordering::Acquire), 1, "EOF callback must fire only once");
+
+        struct ErrReader;
+        impl AsyncRead for ErrReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom")))
+            }
+        }
+        let err_events = Arc::new(Mutex::new(Vec::<StdinEnd>::new()));
+        let err_cb = err_events.clone();
+        let mut err_reader = EofWatchReader::new(ErrReader, move |end| {
+            err_cb.lock().unwrap().push(end);
+        });
+        assert!(err_reader.read(&mut eof_probe).await.is_err());
+        assert_eq!(*err_events.lock().unwrap(), vec![StdinEnd::Error]);
     }
 
     fn futures_task_noop_waker() -> std::task::Waker {

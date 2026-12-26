@@ -96,7 +96,7 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
         )
         if srv_info.get("register_run") is True:
             reg_reply, reg_peer = send_request(
-                pin, ["register-run"], timeout=5.0, max_bytes=64
+                pin, ["register-run", info["id"]], timeout=5.0, max_bytes=64
             )
             if reg_peer != peer_pid or reg_reply != b"OK\n":
                 raise RuntimeError("private desktop refused launch registration")

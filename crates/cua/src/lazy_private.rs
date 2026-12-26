@@ -307,6 +307,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
                                     "writable .deps/usr/{sub} refused: {}",
                                     sub_p.display()
                                 );
+                                validate_deps_subtree_entries(&sub_p, uid, require_root)?;
                             }
                             Err(e) if e.kind() == ErrorKind::NotFound => {}
                             Err(e) => return Err(e).with_context(|| format!("inspect {}", sub_p.display())),
@@ -346,6 +347,51 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
     let control_path = dir.join("control");
     let control_str = check_clean_utf8_path(&control_path, "control")?;
     Ok(ValidatedHelperDir { dir, start_path, control_path, control_str })
+}
+
+fn validate_deps_subtree_entries(sub_p: &Path, uid: u32, require_root: bool) -> Result<()> {
+    let mut stack = vec![sub_p.to_path_buf()];
+    while let Some(cur_dir) = stack.pop() {
+        let rd = std::fs::read_dir(&cur_dir)
+            .with_context(|| format!("read helper .deps directory {}", cur_dir.display()))?;
+        for entry in rd {
+            let entry =
+                entry.with_context(|| format!("inspect entry in helper .deps {}", cur_dir.display()))?;
+            let p = entry.path();
+            let lmeta = p.symlink_metadata().with_context(|| format!("stat {}", p.display()))?;
+            check_owner(&lmeta, uid, require_root, &p)?;
+            if lmeta.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&p)
+                    .with_context(|| format!("broken or inaccessible symlink in .deps: {}", p.display()))?;
+                if let Some(parent) = target.parent() {
+                    if parent != Path::new("/") {
+                        let _ = validate_dir_components(parent, uid, false, ".deps symlink target parent")?;
+                    }
+                }
+                let tmeta =
+                    target.symlink_metadata().with_context(|| format!("stat {}", target.display()))?;
+                ensure!(
+                    !tmeta.file_type().is_symlink() && (tmeta.is_file() || tmeta.is_dir()),
+                    "unsafe symlink target in .deps: {}",
+                    p.display()
+                );
+                check_owner(&tmeta, uid, require_root, &target)?;
+                ensure!(
+                    (tmeta.mode() & 0o022) == 0,
+                    "writable symlink target refused in .deps: {}",
+                    target.display()
+                );
+            } else if lmeta.is_dir() {
+                ensure!((lmeta.mode() & 0o022) == 0, "writable directory refused in .deps: {}", p.display());
+                stack.push(p);
+            } else if lmeta.is_file() {
+                ensure!((lmeta.mode() & 0o022) == 0, "writable file refused in .deps: {}", p.display());
+            } else {
+                bail!("unexpected special file in .deps: {}", p.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn resolve_helper_dir_with(
@@ -419,9 +465,14 @@ pub fn resolve_helper_dir_with(
 }
 
 pub fn resolve_trusted_python(uid: u32) -> Result<PathBuf> {
+    let env_path = std::env::var_os("PATH");
+    resolve_trusted_python_with(uid, env_path.as_deref())
+}
+
+fn resolve_trusted_python_with(uid: u32, raw_path: Option<&OsStr>) -> Result<PathBuf> {
     let mut candidates = vec![PathBuf::from("/usr/bin/python3"), PathBuf::from("/usr/local/bin/python3")];
-    if let Some(raw_path) = std::env::var_os("PATH") {
-        for entry in std::env::split_paths(&raw_path) {
+    if let Some(raw) = raw_path {
+        for entry in std::env::split_paths(raw) {
             if entry.is_absolute() {
                 let cand = entry.join("python3");
                 if !candidates.contains(&cand) {
@@ -463,7 +514,7 @@ pub fn resolve_trusted_python(uid: u32) -> Result<PathBuf> {
         let Some(parent) = real.parent() else {
             continue;
         };
-        if let Err(e) = validate_dir_components(parent, uid, false, "python3 parent") {
+        if let Err(e) = validate_dir_components(parent, uid, true, "python3 parent") {
             last_reason = Some(format!("{e:#}"));
             continue;
         }
@@ -491,25 +542,57 @@ pub fn resolve_trusted_python(uid: u32) -> Result<PathBuf> {
     }
 }
 
-fn build_controlled_path() -> String {
+fn validate_trusted_path_entry(p: &Path, uid: u32, require_root: bool) -> Option<String> {
+    if !p.is_absolute() {
+        return None;
+    }
+    let s = p.to_str()?;
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c == ':') {
+        return None;
+    }
+    let lmeta = p.symlink_metadata().ok()?;
+    let need_root = require_root || is_system_install_path(p);
+    if (need_root && lmeta.uid() != 0) || (!need_root && lmeta.uid() != 0 && lmeta.uid() != uid) {
+        return None;
+    }
+    let real = std::fs::canonicalize(p).ok()?;
+    let real_str = real.to_str()?;
+    if real_str.is_empty() || real_str.chars().any(|c| c.is_control() || c == ':') {
+        return None;
+    }
+    let (_, rmeta) = validate_dir_components(&real, uid, true, "PATH").ok()?;
+    let real_need_root = require_root || is_system_install_path(&real);
+    if (real_need_root && rmeta.uid() != 0) || (!real_need_root && rmeta.uid() != 0 && rmeta.uid() != uid) {
+        return None;
+    }
+    Some(real_str.to_owned())
+}
+
+fn build_controlled_path(uid: u32) -> String {
+    let env_path = std::env::var_os("PATH");
+    build_controlled_path_with(uid, env_path.as_deref())
+}
+
+fn build_controlled_path_with(uid: u32, raw_path: Option<&OsStr>) -> String {
     let mut dirs: Vec<String> = Vec::new();
-    if let Some(raw) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&raw) {
-            if p.is_absolute() {
-                if let Some(s) = p.to_str() {
-                    if !s.is_empty()
-                        && !s.chars().any(|c| c.is_control() || c == ':')
-                        && !dirs.iter().any(|d| d == s)
-                    {
-                        dirs.push(s.to_owned());
-                    }
-                }
+    for def in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if let Some(valid) = validate_trusted_path_entry(Path::new(def), uid, true) {
+            if !dirs.iter().any(|d| d == &valid) {
+                dirs.push(valid);
             }
         }
     }
-    for def in ["/usr/local/bin", "/usr/bin", "/bin"] {
-        if !dirs.iter().any(|d| d == def) {
-            dirs.push(def.to_owned());
+    if dirs.is_empty() {
+        dirs.push("/usr/bin".into());
+        dirs.push("/bin".into());
+    }
+    if let Some(raw) = raw_path {
+        for p in std::env::split_paths(raw) {
+            if let Some(valid) = validate_trusted_path_entry(&p, uid, false) {
+                if !dirs.iter().any(|d| d == &valid) {
+                    dirs.push(valid);
+                }
+            }
         }
     }
     dirs.join(":")
@@ -598,6 +681,7 @@ enum State {
     Failed {
         dir: Option<PathBuf>,
         error: String,
+        cleanup_error: Option<String>,
         done_rx: Option<tokio::sync::watch::Receiver<bool>>,
         worker: Option<JoinHandle<()>>,
     },
@@ -831,17 +915,14 @@ impl LazyPrivateBackend {
             }
         };
         if let Some(mut rx) = wait_rx {
-            while !*rx.borrow_and_update() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
+            wait_worker_done(&mut rx).await;
         }
         let (worker, err_msg) = {
             let mut st = self.inner.state.lock().unwrap();
             match &mut *st {
-                State::Closed { cleanup_error, worker, .. } => (worker.take(), cleanup_error.clone()),
-                State::Failed { worker, .. } => (worker.take(), None),
+                State::Closed { cleanup_error, worker, .. } | State::Failed { cleanup_error, worker, .. } => {
+                    (worker.take(), cleanup_error.clone())
+                }
                 State::Stopping { worker, .. } => (worker.take(), None),
                 _ => (None, None),
             }
@@ -855,7 +936,9 @@ impl LazyPrivateBackend {
         let post_err = {
             let st = self.inner.state.lock().unwrap();
             match &*st {
-                State::Closed { cleanup_error, .. } => cleanup_error.clone(),
+                State::Closed { cleanup_error, .. } | State::Failed { cleanup_error, .. } => {
+                    cleanup_error.clone().or(err_msg)
+                }
                 _ => err_msg,
             }
         };
@@ -1078,7 +1161,7 @@ impl LazyPrivateBackend {
                         _ = wait_for_true(&mut shut) => {
                             return Err(rmcp::ErrorData::internal_error("server shutting down", None));
                         }
-                        _ = wait_for_true(&mut wait_rx) => {
+                        _ = wait_worker_done(&mut wait_rx) => {
                             continue;
                         }
                     }
@@ -1101,25 +1184,44 @@ impl LazyPrivateBackend {
                             let msg = format!("failed to spawn lazy private supervisor thread: {e}");
                             rollback_guard.disarm();
                             let mut st = self.inner.state.lock().unwrap();
-                            *st =
-                                State::Failed { dir: None, error: msg.clone(), done_rx: None, worker: None };
+                            *st = State::Failed {
+                                dir: None,
+                                error: msg.clone(),
+                                cleanup_error: None,
+                                done_rx: None,
+                                worker: None,
+                            };
                             if tool_name == "doctor" {
                                 return Ok(LazyAdmission::FailedDiagnostic);
                             }
                             return Err(rmcp::ErrorData::internal_error(msg, None));
                         }
                     };
-                    {
+                    let orphan_handle = {
                         let mut st = self.inner.state.lock().unwrap();
                         match &mut *st {
-                            State::Starting { gen_id: g, worker, .. } if *g == gen_id => {
+                            State::Starting { gen_id: g, worker, .. }
+                            | State::Running { gen_id: g, worker, .. }
+                            | State::Stopping { gen_id: g, worker, .. }
+                                if *g == gen_id =>
+                            {
                                 *worker = Some(handle);
+                                None
                             }
-                            State::Stopping { gen_id: g, worker, .. } if *g == gen_id => {
+                            State::Failed { worker, .. } | State::Closed { worker, .. }
+                                if worker.is_none() =>
+                            {
                                 *worker = Some(handle);
+                                None
                             }
-                            _ => {}
+                            _ => Some(handle),
                         }
+                    };
+                    if let Some(h) = orphan_handle {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = h.join();
+                        })
+                        .await;
                     }
 
                     let mut shut = shutdown_rx.clone();
@@ -1146,7 +1248,45 @@ impl LazyPrivateBackend {
                             if ct_cancelled() {
                                 return Err(rmcp::ErrorData::internal_error("request cancelled", None));
                             }
+                            if self.inner.closing.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+                                return Err(rmcp::ErrorData::internal_error("server shutting down", None));
+                            }
                             let msg = "lazy private desktop startup aborted unexpectedly".to_owned();
+                            {
+                                let mut st = self.inner.state.lock().unwrap();
+                                let prev = std::mem::replace(&mut *st, State::Idle { next_gen: gen_id });
+                                *st = match prev {
+                                    State::Starting { gen_id: g, stop_flag, mut cmd_tx, done_rx, worker }
+                                        if g == gen_id =>
+                                    {
+                                        stop_flag.store(true, Ordering::Release);
+                                        if let Some(tx) = cmd_tx.take() {
+                                            let _ = tx.send(WorkerCmd::Fail);
+                                        }
+                                        if *done_rx.borrow() || done_rx.has_changed().is_err() {
+                                            State::Failed {
+                                                dir: None,
+                                                error: msg.clone(),
+                                                cleanup_error: None,
+                                                done_rx: Some(done_rx),
+                                                worker,
+                                            }
+                                        } else {
+                                            State::Stopping {
+                                                gen_id: g,
+                                                reason: StopReason::StickyFailure {
+                                                    dir: None,
+                                                    error: msg.clone(),
+                                                },
+                                                done_rx,
+                                                worker,
+                                            }
+                                        }
+                                    }
+                                    other => other,
+                                };
+                            }
+                            rollback_guard.disarm();
                             if tool_name == "doctor" {
                                 return Ok(LazyAdmission::FailedDiagnostic);
                             }
@@ -1231,6 +1371,7 @@ impl LazyPrivateBackend {
                                         *st = State::Failed {
                                             dir: Some(candidate.dir),
                                             error: msg.clone(),
+                                            cleanup_error: None,
                                             done_rx: Some(done_rx),
                                             worker,
                                         };
@@ -1243,6 +1384,7 @@ impl LazyPrivateBackend {
                                         *st = State::Failed {
                                             dir: Some(candidate.dir),
                                             error: msg.clone(),
+                                            cleanup_error: None,
                                             done_rx: Some(done_rx),
                                             worker,
                                         };
@@ -1287,6 +1429,14 @@ async fn wait_for_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+async fn wait_worker_done(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 fn fail_starting_locked(st: &mut State, gen_id: u64, dir: Option<PathBuf>, error: String) {
     if matches!(&*st, State::Starting { gen_id: g, .. } if *g == gen_id) {
         let prev = std::mem::replace(st, State::Idle { next_gen: gen_id });
@@ -1321,9 +1471,14 @@ fn finish_worker_state(
                     if closing {
                         State::Closed { cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                     } else if let Some(err) = reap_err {
-                        State::Failed { dir: None, error: err, done_rx: Some(done_rx), worker }
+                        State::Failed {
+                            dir: None,
+                            error: err.clone(),
+                            cleanup_error: Some(err),
+                            done_rx: Some(done_rx),
+                            worker,
+                        }
                     } else {
-                        // Drop old worker handle outside lock after restoring Idle!
                         if let Some(h) = worker {
                             drop(h);
                         }
@@ -1331,14 +1486,20 @@ fn finish_worker_state(
                     }
                 }
                 StopReason::StickyFailure { dir, error } => {
-                    let full_err = match reap_err {
+                    let full_err = match &reap_err {
                         Some(re) => format!("{error}; cleanup failed: {re}"),
                         None => error,
                     };
                     if closing {
-                        State::Closed { cleanup_error: Some(full_err), done_rx: Some(done_rx), worker }
+                        State::Closed { cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                     } else {
-                        State::Failed { dir, error: full_err, done_rx: Some(done_rx), worker }
+                        State::Failed {
+                            dir,
+                            error: full_err,
+                            cleanup_error: reap_err,
+                            done_rx: Some(done_rx),
+                            worker,
+                        }
                     }
                 }
             },
@@ -1350,9 +1511,12 @@ fn finish_worker_state(
                     State::Closed { cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                 } else {
                     let (dir, err) = default_fail.unwrap_or_else(|| {
-                        (None, reap_err.unwrap_or_else(|| "private desktop exited unexpectedly".into()))
+                        (
+                            None,
+                            reap_err.clone().unwrap_or_else(|| "private desktop exited unexpectedly".into()),
+                        )
                     });
-                    State::Failed { dir, error: err, done_rx: Some(done_rx), worker }
+                    State::Failed { dir, error: err, cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                 }
             }
             other => other,
@@ -1443,7 +1607,7 @@ fn run_worker(
     }
 
     cmd.env_clear();
-    cmd.env("PATH", build_controlled_path());
+    cmd.env("PATH", build_controlled_path(uid));
     for key in ["USER", "LOGNAME", "LANG", "LC_ALL", "TZ"] {
         if let Some(val) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
             if !val.is_empty() && !val.chars().any(|c| c.is_control()) {
@@ -1701,14 +1865,28 @@ fn run_worker(
                 let msg = format!("poll private desktop failed: {e}");
                 *exit_reason.lock().unwrap() = Some(msg.clone());
                 alive_flag.store(false, Ordering::Release);
-                let _ = shutdown_and_reap_child(
+                let reap_res = shutdown_and_reap_child(
                     &mut child,
                     stdin_writer,
                     cfg.shutdown_budget,
                     &stderr_lines,
                     stderr_thread.take(),
                 );
-                finish_worker_state(&weak_inner, gen_id, Some((Some(committed_dir), msg)), None, &done_tx);
+                let reap_err = match reap_res {
+                    Ok(st) if st.success() => None,
+                    Ok(st) => Some(format!("shutdown exited with {st}")),
+                    Err(re) => {
+                        detach_background_reaper(child, stderr_thread.take());
+                        Some(re)
+                    }
+                };
+                finish_worker_state(
+                    &weak_inner,
+                    gen_id,
+                    Some((Some(committed_dir), msg)),
+                    reap_err,
+                    &done_tx,
+                );
                 return;
             }
         }
@@ -2092,5 +2270,117 @@ mod tests {
         std::fs::create_dir_all(tricky_ov.join(".deps")).unwrap();
         std::os::unix::fs::symlink(&bad_usr, tricky_ov.join(".deps/usr")).unwrap();
         assert!(resolve_helper_dir_with(Some(tricky_ov.as_os_str()), &custom_cua, uid, false).is_err());
+
+        // World-writable file or broken symlink *inside* `.deps/usr/lib` must also be rejected!
+        std::fs::set_permissions(&bad_usr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let usr_lib = bad_usr.join("lib");
+        std::fs::create_dir_all(&usr_lib).unwrap();
+        std::fs::set_permissions(&usr_lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let evil_so = usr_lib.join("libevil.so.1");
+        std::fs::write(&evil_so, b"ELF").unwrap();
+        std::fs::set_permissions(&evil_so, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(resolve_helper_dir_with(Some(tricky_ov.as_os_str()), &custom_cua, uid, false).is_err());
+        std::fs::set_permissions(&evil_so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&evil_so, usr_lib.join("libevil.so")).unwrap();
+        assert!(resolve_helper_dir_with(Some(tricky_ov.as_os_str()), &custom_cua, uid, false).is_ok());
+        std::os::unix::fs::symlink(bad_usr.join("missing.so"), usr_lib.join("libbroken.so")).unwrap();
+        assert!(resolve_helper_dir_with(Some(tricky_ov.as_os_str()), &custom_cua, uid, false).is_err());
+    }
+
+    #[test]
+    fn controlled_path_and_trusted_python_reject_writable_dirs_and_shadowing() {
+        let uid = std::fs::metadata("/proc/self").unwrap().uid();
+        let root = TempDir0700::new("path");
+        let writable_dir = root.path().join("writable-bin");
+        std::fs::create_dir_all(&writable_dir).unwrap();
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let safe_user_dir = root.path().join("safe-bin");
+        std::fs::create_dir_all(&safe_user_dir).unwrap();
+        std::fs::set_permissions(&safe_user_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let raw = std::env::join_paths([Path::new("/tmp"), writable_dir.as_path(), safe_user_dir.as_path()])
+            .unwrap();
+        let controlled = build_controlled_path_with(uid, Some(&raw));
+        let entries: Vec<&str> = controlled.split(':').collect();
+        assert!(!entries.contains(&"/tmp"), "controlled PATH included /tmp: {controlled}");
+        assert!(
+            !entries.contains(&writable_dir.to_str().unwrap()),
+            "controlled PATH included world-writable dir: {controlled}"
+        );
+        let safe_idx = entries
+            .iter()
+            .position(|e| *e == safe_user_dir.to_str().unwrap())
+            .expect("safe user dir should be retained");
+        assert!(safe_idx >= 1, "system dirs must precede caller PATH entries: {controlled}");
+
+        // Fake `python3` inside a writable directory (simulating `/tmp/python3`) must be rejected
+        // when `/usr/bin/python3` is not used:
+        let fake_py = writable_dir.join("python3");
+        std::fs::write(&fake_py, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_dir_components(&writable_dir, uid, true, "python3 parent").is_err());
+    }
+
+    #[tokio::test]
+    async fn sticky_failure_cleanup_error_surfaces_in_finish_shutdown_and_clean_failure_returns_ok() {
+        let root = TempDir0700::new("cleanup-err");
+
+        // Case 1: Fast preflight failure (missing helper dir) stores/joins worker handle and
+        // returns Ok(()) from finish_shutdown() because no child cleanup failed.
+        let mut cfg_fast = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+        cfg_fast.libdir_override = Some(root.path().join("nonexistent-helpers").into_os_string());
+        let backend_fast = LazyPrivateBackend::new(cfg_fast);
+        let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let res_fast = backend_fast
+            .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+            .await;
+        assert!(res_fast.is_err());
+        backend_fast.finish_shutdown().await.expect("clean preflight failure has no cleanup error");
+
+        // Case 2: Startup fails (invalid READY JSON) AND child ignores stdin EOF past shutdown_budget ->
+        // transitions to sticky State::Failed while connected, AND finish_shutdown() surfaces the
+        // cleanup overrun error!
+        let hang_helpers = root.path().join("hang-helpers");
+        populate_valid_helper_tree(&hang_helpers, false);
+        std::fs::write(
+            hang_helpers.join("start"),
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import os, time\n",
+                "os.write(1, b'not-json\\n')\n",
+                "os.close(1)\n",
+                "time.sleep(0.6)\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(hang_helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg_hang = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+        cfg_hang.libdir_override = Some(hang_helpers.into_os_string());
+        cfg_hang.launch_timeout = Duration::from_secs(3);
+        cfg_hang.shutdown_budget = Duration::from_millis(120);
+        let backend_hang = LazyPrivateBackend::new(cfg_hang);
+        let err1 = backend_hang
+            .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+            .await
+            .err()
+            .expect("bad READY JSON must fail");
+        assert!(err1.message.contains("exceeded"), "turn error missing overrun: {}", err1.message);
+
+        let shut_err = backend_hang
+            .finish_shutdown()
+            .await
+            .expect_err("finish_shutdown must surface sticky State::Failed cleanup_error")
+            .to_string();
+        assert!(shut_err.contains("exceeded"), "unexpected finish_shutdown error: {shut_err}");
+    }
+
+    #[tokio::test]
+    async fn wait_worker_done_resolves_immediately_when_sender_drops_without_true() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        tokio::time::timeout(Duration::from_millis(100), wait_worker_done(&mut rx))
+            .await
+            .expect("wait_worker_done hung on dropped watch sender");
     }
 }

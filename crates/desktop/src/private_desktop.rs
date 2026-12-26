@@ -410,7 +410,8 @@ impl PrivateDesktop {
             match conn.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.first() == Some(&b'-') {
+                    let is_err = buf.first().or_else(|| chunk[..n].first()) == Some(&b'-');
+                    if is_err {
                         let keep = err_cap.saturating_sub(buf.len());
                         buf.extend_from_slice(&chunk[..n.min(keep)]);
                         if buf.len() >= err_cap {
@@ -1072,6 +1073,41 @@ mod tests {
             }))?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_read_oversized_error_reply_truncates_instead_of_corrupting() -> Result<()> {
+        let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+        let listener = UnixListener::bind(dir.path().join("control.sock"))?;
+        let handle = thread::spawn(move || -> Result<()> {
+            for stream in listener.incoming() {
+                let mut stream = stream?;
+                let mut body = Vec::new();
+                if stream.read_to_end(&mut body)? == 0 {
+                    break;
+                }
+                let args: Vec<String> = serde_json::from_slice(&body)?;
+                match args[0].as_str() {
+                    "info" => {
+                        write!(stream, "+{}", json!({"backend":"sway","width":320,"height":200}))?;
+                    }
+                    _ => {
+                        let big_err = format!("-long error detail {}", "x".repeat(1200));
+                        let _ = stream.write_all(big_err.as_bytes());
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        });
+        let desk = PrivateDesktop::open(dir.path())?;
+        let err = desk.call(&Request::PointerMove { x: 1, y: 1 }).unwrap_err().to_string();
+        assert!(
+            err.contains("private desktop refused request: long error detail"),
+            "oversized single-read '-' error was corrupted: {err}"
+        );
+        let _ = handle.join().unwrap();
         Ok(())
     }
 }

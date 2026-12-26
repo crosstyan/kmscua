@@ -520,9 +520,11 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
             f"refusing existing entry at {full_path}; choose a fresh session directory"
         )
     listener = socket.socket(socket.AF_UNIX)
+    bound = False
     try:
         try:
             listener.bind(str(full_path))
+            bound = True
         except OSError as error:
             if error.errno == errno.EADDRINUSE:
                 raise RuntimeError(
@@ -548,6 +550,13 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
         )
         return listener, pin
     except BaseException:
+        if bound and owner_dir.fd >= 0:
+            try:
+                cur = os.stat(name, dir_fd=owner_dir.fd, follow_symlinks=False)
+                if stat.S_ISSOCK(cur.st_mode) and cur.st_uid == uid:
+                    os.unlink(name, dir_fd=owner_dir.fd)
+            except OSError:
+                pass
         listener.close()
         raise
 
@@ -719,6 +728,56 @@ def check_geometry(
         raise RuntimeError("unexpected private output geometry")
 
 
+def _validate_deps_subtree_entries(sub_path: Path, *, my_uid: int, require_root: bool) -> None:
+    def _check_uid(st_obj: os.stat_result, p: Path) -> None:
+        if require_root:
+            if st_obj.st_uid != 0:
+                raise ValueError(f"root-owned helper tree requires root-owned {p}")
+        elif st_obj.st_uid not in (0, my_uid):
+            raise ValueError(f"untrusted ownership on {p}")
+
+    stack = [sub_path]
+    while stack:
+        cur_dir = stack.pop()
+        try:
+            entries = list(os.scandir(cur_dir))
+        except OSError as err:
+            raise ValueError(f"cannot inspect {cur_dir}: {err}") from err
+        for entry in entries:
+            entry_path = Path(entry.path)
+            try:
+                est = os.lstat(entry_path)
+            except OSError as err:
+                raise ValueError(f"cannot stat {entry_path}: {err}") from err
+            _check_uid(est, entry_path)
+            if stat.S_ISLNK(est.st_mode):
+                target = Path(os.path.realpath(entry_path))
+                try:
+                    tst = os.lstat(target)
+                except FileNotFoundError as err:
+                    raise ValueError(f"broken symlink in helper .deps tree: {entry_path}") from err
+                except OSError as err:
+                    raise ValueError(f"cannot inspect symlink target {target}: {err}") from err
+                if stat.S_ISLNK(tst.st_mode) or not (
+                    stat.S_ISREG(tst.st_mode) or stat.S_ISDIR(tst.st_mode)
+                ):
+                    raise ValueError(f"unsafe symlink target in helper .deps tree: {entry_path}")
+                if target.parent != Path("/"):
+                    validate_ancestors(target.parent, my_uid, allow_missing_leaf=False)
+                _check_uid(tst, target)
+                if tst.st_mode & 0o022:
+                    raise ValueError(f"writable symlink target refused in .deps: {target}")
+            elif stat.S_ISDIR(est.st_mode):
+                if est.st_mode & 0o022:
+                    raise ValueError(f"writable directory refused in .deps: {entry_path}")
+                stack.append(entry_path)
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_mode & 0o022:
+                    raise ValueError(f"writable file refused in .deps: {entry_path}")
+            else:
+                raise ValueError(f"unexpected special file in .deps: {entry_path}")
+
+
 def validate_local_deps_usr(local_deps: Path | None, *, uid: int | None = None) -> Path | None:
     """Validate optional development `.deps/usr` directory or symlink and its canonical target.
     Returns the validated canonical `usr` directory if present, or None if absent; raises
@@ -733,26 +792,34 @@ def validate_local_deps_usr(local_deps: Path | None, *, uid: int | None = None) 
         return None
     if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
         raise ValueError(f"unsafe .deps directory entry: {deps_parent}")
+    validate_ancestors(deps_parent, my_uid, allow_missing_leaf=False)
     if pst.st_uid not in (0, my_uid) or (pst.st_mode & 0o022):
         raise ValueError(f"untrusted ownership or writable mode on {deps_parent}")
+    require_root = pst.st_uid == 0 and my_uid != 0
 
     try:
         ust = os.lstat(local_deps)
     except FileNotFoundError:
         return None
-    if ust.st_uid not in (0, my_uid):
+    if ust.st_uid not in (0, my_uid) or (require_root and ust.st_uid != 0):
         raise ValueError(f"untrusted owner on {local_deps}")
     if not stat.S_ISLNK(ust.st_mode) and not stat.S_ISDIR(ust.st_mode):
         raise ValueError(f"expected directory or symlink at {local_deps}")
 
     real_usr = Path(os.path.realpath(local_deps))
-    validate_ancestors(real_usr, my_uid, allow_missing_leaf=False)
-    rst = os.lstat(real_usr)
+    real_text = str(real_usr)
+    if ":" in real_text or any(ord(ch) < 32 or ord(ch) == 127 for ch in real_text):
+        raise ValueError(f"unsafe characters in canonical .deps/usr path: {real_usr}")
+    try:
+        validate_ancestors(real_usr, my_uid, allow_missing_leaf=False)
+        rst = os.lstat(real_usr)
+    except FileNotFoundError as err:
+        raise ValueError(f"broken .deps/usr target: {local_deps}") from err
     if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
         raise ValueError(f"canonical .deps/usr target is not a directory: {real_usr}")
     if rst.st_uid not in (0, my_uid) or (rst.st_mode & 0o022):
         raise ValueError(f"untrusted ownership or writable mode on {real_usr}")
-    if pst.st_uid == 0 and my_uid != 0 and rst.st_uid != 0:
+    if require_root and rst.st_uid != 0:
         raise ValueError(f"root-owned helper tree cannot reference non-root .deps/usr: {real_usr}")
 
     for sub in ("bin", "lib"):
@@ -765,8 +832,9 @@ def validate_local_deps_usr(local_deps: Path | None, *, uid: int | None = None) 
             raise ValueError(f"unsafe .deps/usr/{sub} entry: {sub_path}")
         if sst.st_uid not in (0, my_uid) or (sst.st_mode & 0o022):
             raise ValueError(f"untrusted ownership or writable mode on {sub_path}")
-        if pst.st_uid == 0 and my_uid != 0 and sst.st_uid != 0:
+        if require_root and sst.st_uid != 0:
             raise ValueError(f"root-owned helper tree requires root-owned {sub_path}")
+        _validate_deps_subtree_entries(sub_path, my_uid=my_uid, require_root=require_root)
     return real_usr
 
 
@@ -779,9 +847,9 @@ def validate_tablet_preload(helper: Path, *, uid: int | None = None) -> Path:
         raise ValueError("run private-desktop/build-tablet before using --tablet") from err
     if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
         raise ValueError(f"unsafe .deps directory entry: {deps_parent}")
+    validate_ancestors(deps_parent, my_uid, allow_missing_leaf=False)
     if pst.st_uid not in (0, my_uid) or (pst.st_mode & 0o022):
         raise ValueError(f"untrusted ownership or writable mode on {deps_parent}")
-    validate_ancestors(Path(os.path.realpath(deps_parent)), my_uid, allow_missing_leaf=False)
     try:
         hst = os.lstat(helper)
     except FileNotFoundError as err:
@@ -1033,10 +1101,11 @@ def verify_scope_limits(
     want_max: int,
     want_swap: int | None,
     *,
+    pid: int | str = "self",
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> tuple[str, int, int | None]:
-    rel = read_unified_cgroup("self", proc_root=proc_root)
+    rel = read_unified_cgroup(pid, proc_root=proc_root)
     if Path(rel).name != unit:
         raise RuntimeError(f"process is not inside expected scope {unit} (got {rel})")
     cg_dir = cgroup_root / rel.lstrip("/")
@@ -1619,6 +1688,20 @@ def parse_stat_state_and_starttime(stat_bytes: bytes) -> tuple[bytes, bytes, int
     return state, ticks, int(sid_raw)
 
 
+def parse_stat_pgrp_and_starttime(stat_bytes: bytes) -> tuple[int, bytes] | None:
+    idx = stat_bytes.rfind(b")")
+    if idx < 0:
+        return None
+    fields = stat_bytes[idx + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    pgrp_raw = fields[2]
+    ticks = fields[19]
+    if not ticks.isdigit() or not pgrp_raw.lstrip(b"-").isdigit():
+        return None
+    return int(pgrp_raw), ticks
+
+
 def parse_stat_starttime(stat_bytes: bytes) -> bytes | None:
     parsed = parse_stat_state_and_starttime(stat_bytes)
     return parsed[1] if parsed is not None else None
@@ -1664,6 +1747,7 @@ def match_session_orphan(
     uid: int,
     want_id: bytes,
     want_rt: bytes,
+    exclude_pgids: set[int] | None = None,
     proc_root: Path = Path("/proc"),
 ) -> bytes | None:
     pdir = proc_root / str(pid)
@@ -1682,7 +1766,13 @@ def match_session_orphan(
     raw_stat = _read_bounded(pdir / "stat", limit=16384)
     if not raw_stat:
         return None
-    return parse_stat_starttime(raw_stat)
+    parsed = parse_stat_pgrp_and_starttime(raw_stat)
+    if parsed is None:
+        return None
+    pgrp, ticks = parsed
+    if exclude_pgids and pgrp in exclude_pgids:
+        return None
+    return ticks
 
 
 def scan_session_orphans(
@@ -1691,6 +1781,7 @@ def scan_session_orphans(
     *,
     uid: int | None = None,
     exclude_pids: set[int] | None = None,
+    exclude_pgids: set[int] | None = None,
     proc_root: Path = Path("/proc"),
     strict_proc: bool = False,
 ) -> dict[int, bytes]:
@@ -1712,7 +1803,12 @@ def scan_session_orphans(
         if pid in skip:
             continue
         ticks = match_session_orphan(
-            pid, uid=my_uid, want_id=want_id, want_rt=want_rt, proc_root=proc_root
+            pid,
+            uid=my_uid,
+            want_id=want_id,
+            want_rt=want_rt,
+            exclude_pgids=exclude_pgids,
+            proc_root=proc_root,
         )
         if ticks is not None:
             found[pid] = ticks
@@ -1777,6 +1873,7 @@ def sweep_session_orphans(
     runtime: Path,
     *,
     exclude_pids: set[int] | None = None,
+    exclude_pgids: set[int] | None = None,
     grace_s: float = 1.0,
     deadline: float | None = None,
     proc_root: Path = Path("/proc"),
@@ -1799,6 +1896,7 @@ def sweep_session_orphans(
             app_id,
             runtime,
             exclude_pids=exclude_pids,
+            exclude_pgids=exclude_pgids,
             proc_root=proc_root,
             strict_proc=require_pidfd,
         )
@@ -1807,7 +1905,8 @@ def sweep_session_orphans(
 
     now = time.monotonic()
     hard_deadline = (now + 3.0) if deadline is None else deadline
-    term_deadline = min(now + grace_s, hard_deadline)
+    kill_reserve = min(0.25, max(0.05, max(0.0, hard_deadline - now) * 0.25))
+    term_deadline = min(now + grace_s, max(now, hard_deadline - kill_reserve))
     warned_blocked = False
     termed: dict[int, bytes] = {}
     consecutive_empty = 0
@@ -1861,7 +1960,7 @@ def sweep_session_orphans(
 
         consecutive_empty = 0
         for attempt in range(2):
-            if time.monotonic() >= hard_deadline:
+            if attempt > 0 and time.monotonic() >= hard_deadline:
                 break
             procs = do_scan()
             if not procs:
@@ -1889,7 +1988,7 @@ def sweep_session_orphans(
                 time.sleep(min(0.05, max(0.01, hard_deadline - time.monotonic())))
 
         # Allow freshly SIGKILLed processes time within budget to finish exiting and leave /proc.
-        wait_until = min(hard_deadline, time.monotonic() + 0.35)
+        wait_until = max(time.monotonic() + 0.05, min(hard_deadline, time.monotonic() + 0.35))
         consecutive_empty = 0
         remaining: dict[int, bytes] = {}
         while True:
