@@ -2872,28 +2872,20 @@ fn finish_worker_state(
                         State::Closed { cleanup_error: cleanup_err, done_rx: Some(done_rx), worker }
                     }
                     StopReason::RollbackToIdle => {
+                        let has_actual_failure =
+                            detail.as_ref().is_some_and(|d| d.status_head.is_some()) || cleanup_err.is_some();
                         if closing {
                             State::Closed { cleanup_error: cleanup_err, done_rx: Some(done_rx), worker }
-                        } else if let Some(det) = detail {
-                            let full_err = format_sticky_error_parts(
-                                "",
-                                det.status_head.as_deref(),
-                                reap_head.as_deref(),
-                                &det.latest_tail,
-                                det.reconnect_suffix,
-                            );
+                        } else if has_actual_failure {
+                            let status_h = detail.as_ref().and_then(|d| d.status_head.as_deref());
+                            let tail_s = detail.as_ref().map_or("", |d| d.latest_tail.as_str());
+                            let reconn = detail.as_ref().is_some_and(|d| d.reconnect_suffix);
+                            let full_err =
+                                format_sticky_error_parts("", status_h, reap_head.as_deref(), tail_s, reconn);
                             State::Failed {
-                                dir: det.dir,
+                                dir: detail.and_then(|d| d.dir),
                                 error: full_err,
                                 cleanup_error: cleanup_err,
-                                done_rx: Some(done_rx),
-                                worker,
-                            }
-                        } else if let Some(ce) = cleanup_err {
-                            State::Failed {
-                                dir: None,
-                                error: ce.clone(),
-                                cleanup_error: Some(ce),
                                 done_rx: Some(done_rx),
                                 worker,
                             }
@@ -2901,7 +2893,7 @@ fn finish_worker_state(
                             State::Idle { next_gen: gen_id, prev_worker: worker }
                         } else {
                             State::Failed {
-                                dir: None,
+                                dir: detail.and_then(|d| d.dir),
                                 error: "lazy private desktop startup did not complete cleanly".into(),
                                 cleanup_error: None,
                                 done_rx: Some(done_rx),
@@ -3522,17 +3514,28 @@ fn run_worker(
                 let _ = child_guard.child.take();
                 drop(child_guard.stdin_writer.take());
                 let status_head = format!("private desktop exited unexpectedly ({status}) before commit");
-                let snap_tail = collector.format_tail();
-                let prov_msg = format_sticky_error_parts(&status_head, None, None, &snap_tail, false);
-                *exit_reason.lock().unwrap() = Some(prov_msg);
+                // Publish death + bare status BEFORE taking the stderr collector ring mutex!
                 alive_flag.store(false, Ordering::SeqCst);
+                *exit_reason.lock().unwrap() = Some(status_head.clone());
                 record_worker_primary_failure_parts(
                     &weak_inner,
                     gen_id,
                     Some(committed_dir.clone()),
                     status_head.clone(),
-                    snap_tail,
+                    String::new(),
                 );
+                let snap_tail = collector.format_tail();
+                if !snap_tail.is_empty() {
+                    let prov_msg = format_sticky_error_parts(&status_head, None, None, &snap_tail, false);
+                    *exit_reason.lock().unwrap() = Some(prov_msg);
+                    record_worker_primary_failure_parts(
+                        &weak_inner,
+                        gen_id,
+                        Some(committed_dir.clone()),
+                        status_head.clone(),
+                        snap_tail,
+                    );
+                }
                 #[cfg(test)]
                 {
                     if let Some(inner_b) = weak_inner.upgrade() {
@@ -3624,17 +3627,29 @@ fn run_worker(
                 let _ = child_guard.child.take();
                 drop(child_guard.stdin_writer.take());
                 let status_head = format!("private desktop exited unexpectedly ({status})");
-                let snap_tail = collector.format_tail();
-                let prov_msg = format_sticky_error_parts(&status_head, None, None, &snap_tail, true);
-                *exit_reason.lock().unwrap() = Some(prov_msg);
+                // Publish death + bare status BEFORE taking the stderr collector ring mutex!
                 alive_flag.store(false, Ordering::SeqCst);
+                let bare_msg = format_sticky_error_parts(&status_head, None, None, "", true);
+                *exit_reason.lock().unwrap() = Some(bare_msg);
                 record_worker_primary_failure_parts(
                     &weak_inner,
                     gen_id,
                     Some(committed_dir.clone()),
                     status_head.clone(),
-                    snap_tail,
+                    String::new(),
                 );
+                let snap_tail = collector.format_tail();
+                if !snap_tail.is_empty() {
+                    let prov_msg = format_sticky_error_parts(&status_head, None, None, &snap_tail, true);
+                    *exit_reason.lock().unwrap() = Some(prov_msg);
+                    record_worker_primary_failure_parts(
+                        &weak_inner,
+                        gen_id,
+                        Some(committed_dir.clone()),
+                        status_head.clone(),
+                        snap_tail,
+                    );
+                }
                 #[cfg(test)]
                 {
                     if let Some(inner_b) = weak_inner.upgrade() {
@@ -4490,6 +4505,8 @@ mod tests {
                     "    (ST / 'turn1_started').write_text('1')\n",
                     "    sys.stdin.read()\n",
                     "    sys.exit(0)\n",
+                    "sys.stderr.write('private desktop: scope cua-test.scope verified (memory.max=536870912)\\n')\n",
+                    "sys.stderr.flush()\n",
                     "sdir = ST / f's-{{os.getpid()}}'\n",
                     "os.mkdir(sdir, 0o700)\n",
                     "(ST / 'latest_sdir').write_text(str(sdir))\n",
@@ -4889,6 +4906,8 @@ mod tests {
             populate_valid_helper_tree(&helpers_sf3, false);
             let crash_now = root.path().join("crash-now");
             let precommit_crash = root.path().join("precommit-crash");
+            let drain_write_gate = root.path().join("drain-write.gate");
+            let drain_write_ack = root.path().join("drain-write.ack");
             std::fs::write(
                 helpers_sf3.join("start"),
                 format!(
@@ -4918,13 +4937,26 @@ mod tests {
                         "        c.close()\n",
                         "        if served_info and pathlib.Path({pcr:?}).exists():\n",
                         "            break\n",
-                        "# Keep control.sock intact on disk and spawn a short-lived stderr writer!\n",
-                        "subprocess.Popen([sys.executable, '-c', 'import os, time; time.sleep(0.02); os.write(2, b\"DISTINCT_TERMINAL_STDERR_TAIL\\\\n\")'])\n",
+                        "# Keep control.sock intact on disk and spawn a gated stderr writer!\n",
+                        "w_code = (\n",
+                        "    'import os, pathlib, time\\n'\n",
+                        "    f'g = pathlib.Path({dwg:?})\\n'\n",
+                        "    f'a = pathlib.Path({dwa:?})\\n'\n",
+                        "    'dl = time.monotonic() + 2.0\\n'\n",
+                        "    'while not g.exists() and time.monotonic() < dl:\\n'\n",
+                        "    '    time.sleep(0.005)\\n'\n",
+                        "    'os.write(2, b\"DISTINCT_TERMINAL_STDERR_TAIL\\\\n\")\\n'\n",
+                        "    'os.close(2)\\n'\n",
+                        "    'a.write_text(\"1\")\\n'\n",
+                        ")\n",
+                        "subprocess.Popen([sys.executable, '-c', w_code])\n",
                         "sys.exit(7)\n",
                     ),
                     st = state_dir.display().to_string(),
                     cr = crash_now.display().to_string(),
                     pcr = precommit_crash.display().to_string(),
+                    dwg = drain_write_gate.display().to_string(),
+                    dwa = drain_write_ack.display().to_string(),
                 ),
             )
             .unwrap();
@@ -4972,9 +5004,16 @@ mod tests {
                 .err()
                 .expect("reaped launcher with intact control.sock was committed during stderr drain!");
             assert!(pre_err.message.contains("exited"), "{}", pre_err.message);
+            std::fs::write(&drain_write_gate, "1").unwrap();
+            let ack1_dl = Instant::now() + Duration::from_secs(2);
+            while !drain_write_ack.is_file() && Instant::now() < ack1_dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let _ = dr_res_tx.send(());
             let _ = backend_pre_b4.finish_shutdown().await;
             std::fs::remove_file(&precommit_crash).unwrap();
+            let _ = std::fs::remove_file(&drain_write_gate);
+            let _ = std::fs::remove_file(&drain_write_ack);
 
             // (a2) Post-commit Running exit: pause worker inside `stderr_drain_barrier` with
             // `control.sock` intact on disk, prove BOTH `is_committed_pin_still_live_fast` AND
@@ -5019,6 +5058,17 @@ mod tests {
                 matches!(backend_sf3.observe_committed_pin(pin_id), CommittedPinObservation::Exited(_)),
                 "observe_committed_pin allowed stale publication during stderr drain!"
             );
+            let prov_doc = backend_sf3.current_failed_doctor(None);
+            assert!(
+                !prov_doc.contains("DISTINCT_TERMINAL_STDERR_TAIL"),
+                "terminal marker was already in provisional snapshot before gate release: {prov_doc}"
+            );
+            std::fs::write(&drain_write_gate, "1").unwrap();
+            let ack2_dl = Instant::now() + Duration::from_secs(2);
+            while !drain_write_ack.is_file() {
+                assert!(Instant::now() < ack2_dl, "gated stderr writer never wrote ack!");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             let _ = rdr_res_tx.send(());
 
             let wait_sf3 = Instant::now() + Duration::from_secs(2);

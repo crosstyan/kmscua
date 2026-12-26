@@ -1950,7 +1950,7 @@ def check_memory_scope(base_env):
         )
         assert rel_un == f"/user.slice/{uncapped_unit}" and max_un is None and swap_un is None
         with _mock_sf8.patch.object(_sess_sf8, "raise_oom_score_adj") as oom_mock:
-            join_verified_scope(
+            _sess_sf8.join_verified_scope(
                 uncapped_unit,
                 124,
                 _DummyPin(),
@@ -1980,6 +1980,57 @@ def check_memory_scope(base_env):
             proc_root=fake_proc,
             cgroup_root=Path(parent) / "ro-cg",
         ) == (f"/user.slice/{uncapped_unit}", None, None)
+
+        # R5 SF2: Legacy registered lazy peer omitting `memory_capped` (`memory_capped=None`)
+        # infers capped vs uncapped strictly from the verified peer cgroup leaf (`memory.max`),
+        # preserving OOM priority on `"max"` / absent controller while raising `oom_score_adj`
+        # on positive numeric caps and failing closed on malformed values!
+        (un_cg / "memory.max").unlink()
+        with _mock_sf8.patch.object(_sess_sf8, "raise_oom_score_adj") as oom_leg_abs:
+            _sess_sf8.join_verified_scope(
+                uncapped_unit,
+                124,
+                _DummyPin(),
+                memory_capped=None,
+                proc_root=fake_proc,
+                cgroup_root=Path(parent) / "ro-cg",
+            )
+            assert oom_leg_abs.call_count == 0
+        (un_cg / "memory.max").write_text("max\n")
+        with _mock_sf8.patch.object(_sess_sf8, "raise_oom_score_adj") as oom_leg_max:
+            _sess_sf8.join_verified_scope(
+                uncapped_unit,
+                124,
+                _DummyPin(),
+                memory_capped=None,
+                proc_root=fake_proc,
+                cgroup_root=Path(parent) / "ro-cg",
+            )
+            assert oom_leg_max.call_count == 0
+        (un_cg / "memory.max").write_text("134217728\n")
+        with _mock_sf8.patch.object(_sess_sf8, "raise_oom_score_adj") as oom_leg_cap:
+            _sess_sf8.join_verified_scope(
+                uncapped_unit,
+                124,
+                _DummyPin(),
+                memory_capped=None,
+                proc_root=fake_proc,
+                cgroup_root=Path(parent) / "ro-cg",
+            )
+            oom_leg_cap.assert_called_once_with(300)
+        (un_cg / "memory.max").write_text("bogus\n")
+        try:
+            _sess_sf8.join_verified_scope(
+                uncapped_unit,
+                124,
+                _DummyPin(),
+                memory_capped=None,
+                proc_root=fake_proc,
+                cgroup_root=Path(parent) / "ro-cg",
+            )
+            raise AssertionError("accepted malformed peer memory.max under legacy inference!")
+        except RuntimeError:
+            pass
 
     print("Passed: stubbed --memory-max validation, atomic FD-pinned scope handshake, SIGSTOP escalation and cgroup.events checks")
 
@@ -2760,10 +2811,21 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
         items = set(xdg_dir.glob("cua-*")) | set(Path("/tmp").glob("cua-home-*")) | set(Path("/tmp").glob("cua-rt-*")) | set(Path("/tmp").glob("cua-s-*"))
         return items
 
+    def _link_host_user_systemd(xdg_dir: Path, env_out: dict[str, str]) -> None:
+        raw_real_xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+        if raw_real_xdg:
+            real_xdg = Path(raw_real_xdg)
+            for sub_name in ("systemd", "bus"):
+                if (real_xdg / sub_name).exists() and not (xdg_dir / sub_name).exists():
+                    (xdg_dir / sub_name).symlink_to(real_xdg / sub_name)
+        if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+            env_out["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+
     with tempfile.TemporaryDirectory() as xdg_td, tempfile.TemporaryDirectory() as b_td:
         os.chmod(xdg_td, 0o700)
         xdg_path = Path(xdg_td)
         barrier_env = dict(base_env, XDG_RUNTIME_DIR=xdg_td, _KMSCUA_TEST_BARRIER_DIR=b_td)
+        _link_host_user_systemd(xdg_path, barrier_env)
         lazy_flags = ["--lazy-session", "--exit-on-stdin-eof", "--size", "640x480"]
         if xwayland:
             lazy_flags.append("--xwayland")
@@ -2850,6 +2912,7 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
         with tempfile.TemporaryDirectory() as xdg_td:
             os.chmod(xdg_td, 0o700)
             env_live = dict(base_env, XDG_RUNTIME_DIR=xdg_td)
+            _link_host_user_systemd(Path(xdg_td), env_live)
             lazy_flags = ["--lazy-session", "--exit-on-stdin-eof", "--size", "640x480"]
             if xwayland:
                 lazy_flags.append("--xwayland")
@@ -2892,10 +2955,15 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                 late_exec_code = (
                     "import json, pathlib, socket, sys, time\n"
                     f"sys.path.insert(0, {str(HERE)!r})\n"
-                    "from session import open_session_dir, open_pinned_socket\n"
+                    "from session import join_verified_scope, open_session_dir, open_pinned_socket\n"
                     "sd = open_session_dir(pathlib.Path(sys.argv[1]), create=False, lock=False)\n"
                     "pin = open_pinned_socket(sd, 'control.sock')\n"
                     "app_id = sys.argv[3]\n"
+                    "scope_u = sys.argv[4] or None\n"
+                    "if scope_u is not None:\n"
+                    "    c0, peer_pid = pin.connect(timeout=5.0)\n"
+                    "    c0.close()\n"
+                    "    join_verified_scope(scope_u, peer_pid, pin, memory_capped=False)\n"
                     "def _readline(sock):\n"
                     "    b = bytearray()\n"
                     "    while len(b) < 128:\n"
@@ -2950,6 +3018,7 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                         str(sdir),
                         str(reg_ready_file),
                         app_env["id"],
+                        app_env["scope"] or "",
                     ],
                     start_new_session=True,
                 )
@@ -4359,11 +4428,13 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                     if w_rem >= 0:
                         os.close(w_rem)
 
-            # R4 Blocker #1: Once multiple targets (931 & 932) are pinned in Pass 1 and ignore
-            # SIGTERM, a subsequent procfs `EIO` (in `/proc/<pid>/stat` read OR `os.listdir(proc_root)`)
-            # MUST NOT abort servicing retained `pidfd`s — BOTH 931 and 932 MUST still receive
-            # Pass 2 `SIGKILL`, AND `sweep_session_orphans(..., require_pidfd=True)` MUST return `False`!
-            for fault_kind in ("stat_eio", "listdir_eio"):
+            # R4 Blocker #1 + R5 SF1: Once multiple targets (931 & 932) are pinned in Pass 1 and
+            # ignore SIGTERM, a subsequent procfs `EIO` (in `/proc/<pid>/stat` read,
+            # `os.listdir(proc_root)`, OR a single one-shot directory `os.stat` `EIO` inside
+            # `_safe_same_incarnation` followed by clean rescans) MUST NOT abort servicing retained
+            # `pidfd`s — BOTH 931 and 932 MUST still receive Pass 2 `SIGKILL`, AND
+            # `sweep_session_orphans(..., require_pidfd=True)` MUST return `False`!
+            for fault_kind in ("stat_eio", "listdir_eio", "dir_stat_eio"):
                 fake_proc_b1 = td_p / f"fake-proc-r4-b1-{fault_kind}"
                 fake_proc_b1.mkdir(parents=True, mode=0o700)
                 for pid_b1 in (931, 932):
@@ -4377,6 +4448,7 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                 b1_sigs: list[tuple[int, int]] = []
                 b1_pipes: dict[int, tuple[int, int]] = {}
                 inject_now = False
+                dir_stat_fired = False
 
                 def _open_b1(pid_v: int, _fl: int) -> int:
                     r_fd, w_fd = os.pipe()
@@ -4405,6 +4477,7 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
 
                 real_read_strict = u_session._read_bounded_strict
                 real_listdir = u_session.os.listdir
+                real_stat = u_session.os.stat
 
                 def _faulty_read_strict(path_v: Path, limit: int = 16384):
                     if (
@@ -4425,6 +4498,20 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                         raise OSError(errno.EIO, "injected post-Pass-1 listdir EIO")
                     return real_listdir(path_v)
 
+                def _faulty_stat(*args, **kwargs):
+                    nonlocal dir_stat_fired
+                    if (
+                        fault_kind == "dir_stat_eio"
+                        and inject_now
+                        and not dir_stat_fired
+                        and args
+                        and not kwargs
+                        and Path(str(args[0])) == (fake_proc_b1 / "931")
+                    ):
+                        dir_stat_fired = True
+                        raise OSError(errno.EIO, "injected one-shot incarnation dir stat EIO")
+                    return real_stat(*args, **kwargs)
+
                 try:
                     with (
                         _mock.patch.object(
@@ -4432,6 +4519,9 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                         ),
                         _mock.patch.object(
                             u_session.os, "listdir", side_effect=_faulty_listdir
+                        ),
+                        _mock.patch.object(
+                            u_session.os, "stat", side_effect=_faulty_stat
                         ),
                     ):
                         ok_b1 = u_session.sweep_session_orphans(
@@ -5608,6 +5698,23 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             ]
             assert leftovers == [], f"broken_stderr_after_cua leaked {leftovers} in {check_d}"
 
+        # R5 Nit #5: Closed FD 2 (`sys.stderr is None` at Python startup!) still completes full
+        # rollback and `.install.lock` cleanup without `AttributeError`!
+        r_closed_err = subprocess.run(
+            rb_cmd,
+            env=dict(inst_env, _KMSCUA_TEST_INSTALL_FAIL_AT="after_cua"),
+            stdout=subprocess.PIPE,
+            preexec_fn=lambda: os.close(2),
+            timeout=20,
+            check=False,
+        )
+        assert r_closed_err.returncode != 0, r_closed_err.returncode
+        assert (rb_pref / "bin" / "cua").read_bytes() == old_cua_bytes
+        assert (
+            rb_pref / "lib" / "kmscua" / "private-desktop" / "session.py"
+        ).read_bytes() == old_sess_bytes
+        assert not (rb_pref / "lib" / "kmscua" / ".install.lock").exists()
+
         # R4 SF7: External `SIGTERM` delivered to the outer `install.sh` PID during publication
         # (with `exec` handoff so the Python publisher owns the exact outer PID!) rolls back
         # deterministically with exit `143` and zero leaked staging/lock entries!
@@ -5711,10 +5818,40 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
 
             fake_sys_bin = priv_root / "sys-bin"
             fake_sys_bin.mkdir(mode=0o755)
-            for stub_tool in ("git", "cargo", "getent", "groupadd", "usermod", "systemctl"):
+            for stub_tool in ("git", "cargo", "getent", "groupadd", "usermod"):
                 sp = fake_sys_bin / stub_tool
                 sp.write_text("#!/bin/sh\nexit 0\n")
                 sp.chmod(0o755)
+            systemctl_stub = fake_sys_bin / "systemctl"
+            systemctl_stub.write_text(
+                "#!/bin/sh\n"
+                'if [ "${_TEST_FAIL_SYSTEMCTL_ENABLE:-0}" = "1" ] && [ "${1:-}" = "enable" ]; then\n'
+                "  echo 'injected systemctl enable failure' >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            systemctl_stub.chmod(0o755)
+
+            fake_etc = priv_root / "etc-mount"
+            (fake_etc / "systemd" / "system" / "cuad.service.d").mkdir(parents=True, mode=0o755)
+            for etc_f in ("passwd", "group", "ld.so.cache"):
+                src_ef = Path("/etc") / etc_f
+                if src_ef.is_file():
+                    shutil.copy2(src_ef, fake_etc / etc_f)
+            old_priv_unit = b"[Unit]\nDescription=OLD_PRIV_UNIT\n"
+            old_priv_owner = b"[Service]\nEnvironment=KMSCUA_OWNER=olduser\n"
+            old_priv_stream = b"[Service]\nEnvironment=KMSCUA_STREAM_USER=keepme\n"
+            (fake_etc / "systemd" / "system" / "cuad.service").write_bytes(old_priv_unit)
+            (fake_etc / "systemd" / "system" / "cuad.service").chmod(0o644)
+            (fake_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf").write_bytes(
+                old_priv_owner
+            )
+            (fake_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf").chmod(0o644)
+            (fake_etc / "systemd" / "system" / "cuad.service.d" / "stream.conf").write_bytes(
+                old_priv_stream
+            )
+            (fake_etc / "systemd" / "system" / "cuad.service.d" / "stream.conf").chmod(0o644)
 
             fake_usr = priv_root / "usr-mount"
             fake_usr.mkdir(mode=0o755)
@@ -5744,10 +5881,51 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 "  fi\n"
                 "done\n"
                 'mount --bind "$2" "$1/local"\n'
+                'mount --bind "$4" /etc\n'
                 'mount --rbind "$1" /usr\n'
                 'exec /bin/sh "$3"\n'
             )
-            for priv_stage in ("after_cuad", "sigterm_before_cuad"):
+
+            def _assert_priv_restored(ctx_label: str) -> None:
+                assert (fake_local / "bin" / "cua").read_bytes() == old_priv_cua, ctx_label
+                assert (fake_local / "bin" / "cuad").read_bytes() == old_priv_cuad, ctx_label
+                assert (
+                    fake_local / "lib" / "kmscua" / "private-desktop" / "session.py"
+                ).read_bytes() == old_priv_sess, ctx_label
+                assert (
+                    fake_etc / "systemd" / "system" / "cuad.service"
+                ).read_bytes() == old_priv_unit, ctx_label
+                assert (
+                    fake_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf"
+                ).read_bytes() == old_priv_owner, ctx_label
+                assert (
+                    fake_etc / "systemd" / "system" / "cuad.service.d" / "stream.conf"
+                ).read_bytes() == old_priv_stream, ctx_label
+                for check_pd in (
+                    fake_local,
+                    fake_local / "bin",
+                    fake_local / "lib" / "kmscua",
+                    fake_etc / "systemd" / "system",
+                    fake_etc / "systemd" / "system" / "cuad.service.d",
+                ):
+                    left_p = [
+                        p.name
+                        for p in check_pd.iterdir()
+                        if any(
+                            tok in p.name
+                            for tok in (
+                                ".stage",
+                                ".bak",
+                                ".lock",
+                                ".kmscua-bin-stage",
+                                ".kmscua-unit-stage",
+                                ".kmscua-dropin-stage",
+                            )
+                        )
+                    ]
+                    assert left_p == [], f"privileged rollback ({ctx_label}) leaked {left_p} in {check_pd}"
+
+            for priv_stage in ("after_cuad", "sigterm_before_cuad", "after_systemd_files"):
                 priv_env = dict(
                     os.environ,
                     PATH=f"{fake_sys_bin}:{os.environ.get('PATH', '')}",
@@ -5766,6 +5944,7 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                         str(fake_usr),
                         str(fake_local),
                         str(fake_repo / "packaging" / "install.sh"),
+                        str(fake_etc),
                     ],
                     env=priv_env,
                     capture_output=True,
@@ -5783,21 +5962,99 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                         r_priv.returncode != 0
                         and f"injected test failure {priv_stage}" in r_priv.stderr
                     ), (priv_stage, r_priv.returncode, r_priv.stderr)
-                assert (fake_local / "bin" / "cua").read_bytes() == old_priv_cua
-                assert (fake_local / "bin" / "cuad").read_bytes() == old_priv_cuad
-                assert (
-                    fake_local / "lib" / "kmscua" / "private-desktop" / "session.py"
-                ).read_bytes() == old_priv_sess
-                for check_pd in (fake_local, fake_local / "bin", fake_local / "lib" / "kmscua"):
-                    left_p = [
-                        p.name
-                        for p in check_pd.iterdir()
-                        if any(
-                            tok in p.name
-                            for tok in (".stage", ".bak", ".lock", ".kmscua-bin-stage")
-                        )
-                    ]
-                    assert left_p == [], f"privileged rollback leaked {left_p} in {check_pd}"
+                _assert_priv_restored(priv_stage)
+
+            # R5 Blocker #1a: Failing `systemctl enable --now cuad.service` rolls back binaries,
+            # helpers, `cuad.service`, AND `owner.conf` together!
+            en_env = dict(
+                os.environ,
+                PATH=f"{fake_sys_bin}:{os.environ.get('PATH', '')}",
+                _TEST_FAIL_SYSTEMCTL_ENABLE="1",
+            )
+            en_env.pop("KMSCUA_PREBUILT_CUA", None)
+            en_env.pop("SUDO_USER", None)
+            r_en_fail = subprocess.run(
+                [
+                    unshare_bin,
+                    "-rm",
+                    "sh",
+                    "-c",
+                    ns_script,
+                    "sh",
+                    str(fake_usr),
+                    str(fake_local),
+                    str(fake_repo / "packaging" / "install.sh"),
+                    str(fake_etc),
+                ],
+                env=en_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert r_en_fail.returncode != 0, (r_en_fail.returncode, r_en_fail.stderr)
+            _assert_priv_restored("systemctl_enable_failure")
+
+            # R5 Blocker #1b: Symlinked `cuad.service` OR symlinked `owner.conf` pointing to a
+            # mode-0666 sentinel (simulating `/dev/null` mask or linked unit) is refused BEFORE
+            # mutation: sentinel bytes AND mode 0666 survive untouched, and old binaries/helpers
+            # remain installed!
+            for sym_rel, orig_bytes in (
+                (Path("systemd/system/cuad.service"), old_priv_unit),
+                (Path("systemd/system/cuad.service.d/owner.conf"), old_priv_owner),
+            ):
+                sentinel_p = priv_root / f"sentinel-{sym_rel.name}"
+                sentinel_bytes = b"HARMLESS_SENTINEL_KEEP_BYTES_AND_0666\n"
+                sentinel_p.write_bytes(sentinel_bytes)
+                os.chmod(sentinel_p, 0o666)
+                leaf_p = fake_etc / sym_rel
+                leaf_p.unlink()
+                leaf_p.symlink_to(sentinel_p)
+                try:
+                    sym_env = dict(
+                        os.environ,
+                        PATH=f"{fake_sys_bin}:{os.environ.get('PATH', '')}",
+                    )
+                    sym_env.pop("KMSCUA_PREBUILT_CUA", None)
+                    sym_env.pop("SUDO_USER", None)
+                    r_sym = subprocess.run(
+                        [
+                            unshare_bin,
+                            "-rm",
+                            "sh",
+                            "-c",
+                            ns_script,
+                            "sh",
+                            str(fake_usr),
+                            str(fake_local),
+                            str(fake_repo / "packaging" / "install.sh"),
+                            str(fake_etc),
+                        ],
+                        env=sym_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    assert r_sym.returncode != 0 and "symlink" in r_sym.stderr, (
+                        sym_rel,
+                        r_sym.returncode,
+                        r_sym.stderr,
+                    )
+                    assert sentinel_p.read_bytes() == sentinel_bytes, (
+                        f"symlinked {sym_rel} corrupted target bytes!"
+                    )
+                    assert (sentinel_p.stat().st_mode & 0o777) == 0o666, (
+                        f"symlinked {sym_rel} mutated target permissions (0666 -> {oct(sentinel_p.stat().st_mode & 0o777)})!"
+                    )
+                    assert (fake_local / "bin" / "cua").read_bytes() == old_priv_cua
+                    assert (fake_local / "bin" / "cuad").read_bytes() == old_priv_cuad
+                    assert (
+                        fake_local / "lib" / "kmscua" / "private-desktop" / "session.py"
+                    ).read_bytes() == old_priv_sess
+                finally:
+                    leaf_p.unlink(missing_ok=True)
+                    leaf_p.write_bytes(orig_bytes)
+                    leaf_p.chmod(0o644)
+            _assert_priv_restored("post_symlink_sentinel_checks")
         else:
             print("Skipped: unshare -rm privileged full-install rollback test (unshare unavailable)")
 

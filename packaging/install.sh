@@ -338,8 +338,7 @@ class _InstallAbort(Exception):
 
 def _err_log(msg: str) -> None:
     try:
-        sys.stderr.write(msg + "\n")
-        sys.stderr.flush()
+        os.write(2, (msg + "\n").encode("utf-8", errors="replace"))
     except OSError:
         pass
 
@@ -400,6 +399,78 @@ def _validate_destinations() -> None:
             )
 
 
+systemd_dir = "/etc/systemd/system"
+systemd_unit_dst = "/etc/systemd/system/cuad.service"
+systemd_dropin_dir = "/etc/systemd/system/cuad.service.d"
+systemd_owner_dst = "/etc/systemd/system/cuad.service.d/owner.conf"
+
+
+def _validate_systemd_destinations() -> None:
+    if private_only:
+        return
+    for sys_anc in ("/etc", "/etc/systemd", systemd_dir, systemd_dropin_dir):
+        st = _lstat_or_none(sys_anc)
+        if st is None:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise _InstallAbort(
+                f"install.sh: refusing symlink component in systemd path: {sys_anc}", 1
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise _InstallAbort(
+                f"install.sh: systemd path component is not a directory: {sys_anc}", 1
+            )
+        if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+            raise _InstallAbort(
+                f"install.sh: untrusted owner or writable mode on systemd directory: {sys_anc}", 1
+            )
+
+    for sys_leaf in (systemd_unit_dst, systemd_owner_dst):
+        lst = _lstat_or_none(sys_leaf)
+        if lst is None:
+            continue
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                link_tgt = os.readlink(sys_leaf)
+            except OSError:
+                link_tgt = ""
+            if link_tgt == "/dev/null":
+                raise _InstallAbort(
+                    f"install.sh: refusing masked systemd unit/config ({sys_leaf} -> /dev/null); unmask it first",
+                    1,
+                )
+            raise _InstallAbort(
+                f"install.sh: refusing symlinked systemd unit/config target: {sys_leaf}", 1
+            )
+        if not stat.S_ISREG(lst.st_mode):
+            raise _InstallAbort(
+                f"install.sh: existing systemd target is not a regular file: {sys_leaf}", 1
+            )
+        if lst.st_uid != 0 or (lst.st_mode & 0o022) != 0:
+            raise _InstallAbort(
+                f"install.sh: untrusted owner or writable mode on existing systemd target: {sys_leaf}",
+                1,
+            )
+
+
+def _stage_exclusive_regular_bytes(dst: str, data: bytes, mode: int) -> None:
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        off = 0
+        while off < len(view):
+            off += os.write(fd, view[off:])
+    finally:
+        os.close(fd)
+
+
+def _stage_exclusive_copy(src: str, dst: str, mode: int) -> None:
+    with open(src, "rb") as sf:
+        data = sf.read()
+    _stage_exclusive_regular_bytes(dst, data, mode)
+
+
 def _ensure_dir_preserve_existing(target: str) -> None:
     st = _lstat_or_none(target)
     if st is not None:
@@ -418,11 +489,15 @@ def _install_file(src: str, dst: str, mode: int) -> None:
     os.chmod(dst, mode)
 
 
-def _atomic_replace_regular(src: str, dst: str) -> None:
+def _atomic_replace_regular(src: str, dst: str, *, allowed_owners=want_owners) -> None:
     st = _lstat_or_none(dst)
     if st is not None:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise _InstallAbort(f"install.sh: refusing to replace non-regular target: {dst}", 1)
+        if st.st_uid not in allowed_owners or (st.st_mode & 0o022) != 0:
+            raise _InstallAbort(
+                f"install.sh: refusing to replace untrusted or writable target: {dst}", 1
+            )
     os.replace(src, dst)
 
 
@@ -449,6 +524,8 @@ stage_lib_path: str | None = None
 stage_lib_ready = False
 lib_backup_dir: str | None = None
 bin_work_dir: str | None = None
+systemd_unit_work_dir: str | None = None
+systemd_dropin_work_dir: str | None = None
 publish_committed = False
 had_old_lib = False
 confirmed_absent_lib = False
@@ -461,10 +538,19 @@ confirmed_absent_cuad = False
 moved_cuad = False
 cua_new_staged = False
 cuad_new_staged = False
+had_old_unit = False
+confirmed_absent_unit = False
+moved_unit = False
+unit_new_staged = False
+had_old_owner = False
+confirmed_absent_owner = False
+moved_owner = False
+owner_new_staged = False
 
 try:
     try:
         _validate_destinations()
+        _validate_systemd_destinations()
 
         fixture_st = _lstat_or_none(os.path.join(prefix, ".kmscua-test-fixture"))
         allow_test_hook = (not privileged and prefix.startswith("/tmp/")) or (
@@ -509,6 +595,14 @@ try:
         _ensure_dir_preserve_existing(bindir)
         _ensure_dir_preserve_existing(kmscua_libdir)
         _validate_destinations()
+        if not private_only:
+            _validate_systemd_destinations()
+            _ensure_dir_preserve_existing(systemd_dir)
+            _ensure_dir_preserve_existing(systemd_dropin_dir)
+            _validate_systemd_destinations()
+            if subprocess.run(["getent", "group", "kmscua"], stdout=subprocess.DEVNULL).returncode != 0:
+                subprocess.run(["groupadd", "--system", "kmscua"], check=True)
+            subprocess.run(["usermod", "-aG", "kmscua", target_user], check=True)
 
         cand_lock = os.path.join(kmscua_libdir, ".install.lock")
         try:
@@ -566,9 +660,35 @@ try:
         cuad_new = os.path.join(bin_work_dir, "cuad.new")
         cuad_bak = os.path.join(bin_work_dir, "cuad.bak")
         cuad_dst = os.path.join(bindir, "cuad")
+        unit_new = ""
+        unit_bak = ""
+        owner_new = ""
+        owner_bak = ""
         if not private_only:
             _install_file(cuad_src, cuad_new, 0o755)
             cuad_new_staged = True
+            systemd_unit_work_dir = tempfile.mkdtemp(
+                prefix=".kmscua-unit-stage.", dir=systemd_dir
+            )
+            os.chmod(systemd_unit_work_dir, 0o700)
+            systemd_dropin_work_dir = tempfile.mkdtemp(
+                prefix=".kmscua-dropin-stage.", dir=systemd_dropin_dir
+            )
+            os.chmod(systemd_dropin_work_dir, 0o700)
+            unit_new = os.path.join(systemd_unit_work_dir, "cuad.service.new")
+            unit_bak = os.path.join(systemd_unit_work_dir, "cuad.service.bak")
+            owner_new = os.path.join(systemd_dropin_work_dir, "owner.conf.new")
+            owner_bak = os.path.join(systemd_dropin_work_dir, "owner.conf.bak")
+            _stage_exclusive_copy(
+                os.path.join(here, "packaging", "cuad.service"), unit_new, 0o644
+            )
+            unit_new_staged = True
+            _stage_exclusive_regular_bytes(
+                owner_new,
+                f"[Service]\nEnvironment=KMSCUA_OWNER={target_user}\n".encode("utf-8"),
+                0o644,
+            )
+            owner_new_staged = True
 
         if test_hook == "eio_cua_backup_lookup":
             raise OSError(errno.EIO, "injected EIO on cua backup lookup")
@@ -600,6 +720,27 @@ try:
                 if st_db is None or not stat.S_ISREG(st_db.st_mode):
                     raise _InstallAbort(f"install.sh: failed to verify backup at {cuad_bak}", 1)
                 had_old_cuad = True
+
+            _validate_systemd_destinations()
+            st_u = _lstat_or_none(systemd_unit_dst)
+            if st_u is None:
+                confirmed_absent_unit = True
+            else:
+                _stage_exclusive_copy(systemd_unit_dst, unit_bak, st_u.st_mode & 0o777)
+                st_ub = _lstat_or_none(unit_bak)
+                if st_ub is None or not stat.S_ISREG(st_ub.st_mode):
+                    raise _InstallAbort(f"install.sh: failed to verify backup at {unit_bak}", 1)
+                had_old_unit = True
+
+            st_o = _lstat_or_none(systemd_owner_dst)
+            if st_o is None:
+                confirmed_absent_owner = True
+            else:
+                _stage_exclusive_copy(systemd_owner_dst, owner_bak, st_o.st_mode & 0o777)
+                st_ob = _lstat_or_none(owner_bak)
+                if st_ob is None or not stat.S_ISREG(st_ob.st_mode):
+                    raise _InstallAbort(f"install.sh: failed to verify backup at {owner_bak}", 1)
+                had_old_owner = True
 
         _checkpoint("before_old_lib_backup")
 
@@ -642,6 +783,21 @@ try:
             moved_cuad = True
             _checkpoint("after_cuad")
 
+            _validate_systemd_destinations()
+            if not (had_old_unit or confirmed_absent_unit):
+                raise _InstallAbort("install.sh: cuad.service backup state unconfirmed", 1)
+            _atomic_replace_regular(unit_new, systemd_unit_dst, allowed_owners=(0,))
+            moved_unit = True
+
+            if not (had_old_owner or confirmed_absent_owner):
+                raise _InstallAbort("install.sh: owner.conf backup state unconfirmed", 1)
+            _atomic_replace_regular(owner_new, systemd_owner_dst, allowed_owners=(0,))
+            moved_owner = True
+            _checkpoint("after_systemd_files")
+
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "enable", "--now", "cuad.service"], check=True)
+
         publish_committed = True
     except BaseException as exc:
         exit_code = exc.exit_code if isinstance(exc, _InstallAbort) else 1
@@ -651,6 +807,8 @@ try:
         # Preserve backups by default unless restoration (or confirmed non-existence) succeeds!
         can_delete_lib_backup = False
         can_delete_bin_backup = False
+        can_delete_unit_backup = False
+        can_delete_owner_backup = False
         if not publish_committed and lock_dir is not None:
             cua_dst = os.path.join(bindir, "cua")
             cuad_dst = os.path.join(bindir, "cuad")
@@ -658,9 +816,96 @@ try:
             cuad_bak = os.path.join(bin_work_dir, "cuad.bak") if bin_work_dir else ""
             cua_new = os.path.join(bin_work_dir, "cua.new") if bin_work_dir else ""
             cuad_new = os.path.join(bin_work_dir, "cuad.new") if bin_work_dir else ""
+            unit_bak = (
+                os.path.join(systemd_unit_work_dir, "cuad.service.bak")
+                if systemd_unit_work_dir
+                else ""
+            )
+            unit_new = (
+                os.path.join(systemd_unit_work_dir, "cuad.service.new")
+                if systemd_unit_work_dir
+                else ""
+            )
+            owner_bak = (
+                os.path.join(systemd_dropin_work_dir, "owner.conf.bak")
+                if systemd_dropin_work_dir
+                else ""
+            )
+            owner_new = (
+                os.path.join(systemd_dropin_work_dir, "owner.conf.new")
+                if systemd_dropin_work_dir
+                else ""
+            )
             lib_bak_path = (
                 os.path.join(lib_backup_dir, "private-desktop") if lib_backup_dir else ""
             )
+
+            if private_only:
+                can_delete_unit_backup = True
+                can_delete_owner_backup = True
+            else:
+                need_daemon_reload = False
+                try:
+                    st_owner_new = _lstat_or_none(owner_new) if owner_new else None
+                    st_owner_bak = _lstat_or_none(owner_bak) if owner_bak else None
+                    eff_moved_owner = moved_owner or (owner_new_staged and st_owner_new is None)
+                    eff_had_owner = had_old_owner or (st_owner_bak is not None)
+                    if not eff_moved_owner:
+                        can_delete_owner_backup = True
+                    elif eff_had_owner:
+                        if st_owner_bak is None or not stat.S_ISREG(st_owner_bak.st_mode):
+                            raise OSError(errno.ENOENT, "missing owner.conf backup")
+                        _atomic_replace_regular(owner_bak, systemd_owner_dst, allowed_owners=(0,))
+                        can_delete_owner_backup = True
+                        need_daemon_reload = True
+                    elif confirmed_absent_owner:
+                        st_cur_o = _lstat_or_none(systemd_owner_dst)
+                        if st_cur_o is not None:
+                            if stat.S_ISLNK(st_cur_o.st_mode) or not stat.S_ISREG(st_cur_o.st_mode):
+                                raise RuntimeError("refusing to unlink non-regular owner.conf")
+                            os.unlink(systemd_owner_dst)
+                            need_daemon_reload = True
+                        can_delete_owner_backup = True
+                    else:
+                        raise RuntimeError("unconfirmed prior owner.conf state")
+                except BaseException as rerr:
+                    _err_log(
+                        f"install.sh: failed to restore {systemd_owner_dst} ({rerr}); retaining backup at {systemd_dropin_work_dir}"
+                    )
+
+                try:
+                    st_unit_new = _lstat_or_none(unit_new) if unit_new else None
+                    st_unit_bak = _lstat_or_none(unit_bak) if unit_bak else None
+                    eff_moved_unit = moved_unit or (unit_new_staged and st_unit_new is None)
+                    eff_had_unit = had_old_unit or (st_unit_bak is not None)
+                    if not eff_moved_unit:
+                        can_delete_unit_backup = True
+                    elif eff_had_unit:
+                        if st_unit_bak is None or not stat.S_ISREG(st_unit_bak.st_mode):
+                            raise OSError(errno.ENOENT, "missing cuad.service backup")
+                        _atomic_replace_regular(unit_bak, systemd_unit_dst, allowed_owners=(0,))
+                        can_delete_unit_backup = True
+                        need_daemon_reload = True
+                    elif confirmed_absent_unit:
+                        st_cur_u = _lstat_or_none(systemd_unit_dst)
+                        if st_cur_u is not None:
+                            if stat.S_ISLNK(st_cur_u.st_mode) or not stat.S_ISREG(st_cur_u.st_mode):
+                                raise RuntimeError("refusing to unlink non-regular cuad.service")
+                            os.unlink(systemd_unit_dst)
+                            need_daemon_reload = True
+                        can_delete_unit_backup = True
+                    else:
+                        raise RuntimeError("unconfirmed prior cuad.service state")
+                except BaseException as rerr:
+                    _err_log(
+                        f"install.sh: failed to restore {systemd_unit_dst} ({rerr}); retaining backup at {systemd_unit_work_dir}"
+                    )
+
+                if need_daemon_reload:
+                    try:
+                        subprocess.run(["systemctl", "daemon-reload"], check=False)
+                    except OSError:
+                        pass
 
             cuad_ok = private_only
             if not private_only:
@@ -763,6 +1008,10 @@ try:
             shutil.rmtree(lib_backup_dir, ignore_errors=True)
         if bin_work_dir is not None and can_delete_bin_backup:
             shutil.rmtree(bin_work_dir, ignore_errors=True)
+        if systemd_unit_work_dir is not None and can_delete_unit_backup:
+            shutil.rmtree(systemd_unit_work_dir, ignore_errors=True)
+        if systemd_dropin_work_dir is not None and can_delete_owner_backup:
+            shutil.rmtree(systemd_dropin_work_dir, ignore_errors=True)
     else:
         if stage_parent is not None:
             shutil.rmtree(stage_parent, ignore_errors=True)
@@ -770,6 +1019,10 @@ try:
             shutil.rmtree(lib_backup_dir, ignore_errors=True)
         if bin_work_dir is not None:
             shutil.rmtree(bin_work_dir, ignore_errors=True)
+        if systemd_unit_work_dir is not None:
+            shutil.rmtree(systemd_unit_work_dir, ignore_errors=True)
+        if systemd_dropin_work_dir is not None:
+            shutil.rmtree(systemd_dropin_work_dir, ignore_errors=True)
 finally:
     if tablet_tmp:
         shutil.rmtree(tablet_tmp, ignore_errors=True)
@@ -791,18 +1044,8 @@ if private_only:
     print(f"codex mcp add kmscua-private -- {quoted_cua} --private-lazy mcp")
     sys.exit(0)
 
-if subprocess.run(["getent", "group", "kmscua"], stdout=subprocess.DEVNULL).returncode != 0:
-    subprocess.run(["groupadd", "--system", "kmscua"], check=True)
-subprocess.run(["usermod", "-aG", "kmscua", target_user], check=True)
-_ensure_dir_preserve_existing("/etc/systemd/system")
-_install_file(os.path.join(here, "packaging", "cuad.service"), "/etc/systemd/system/cuad.service", 0o644)
-_ensure_dir_preserve_existing("/etc/systemd/system/cuad.service.d")
-with open("/etc/systemd/system/cuad.service.d/owner.conf", "w", encoding="utf-8") as oc:
-    oc.write(f"[Service]\nEnvironment=KMSCUA_OWNER={target_user}\n")
-os.chmod("/etc/systemd/system/cuad.service.d/owner.conf", 0o644)
-subprocess.run(["systemctl", "daemon-reload"], check=True)
-subprocess.run(["systemctl", "enable", "--now", "cuad.service"], check=True)
-time.sleep(2.0)
+if not raw_test_hook:
+    time.sleep(2.0)
 subprocess.run(["systemctl", "--no-pager", "--lines=5", "status", "cuad.service"], check=False)
 
 print(f"Installed for {target_user}. Restart an existing daemon with sudo systemctl restart cuad.")

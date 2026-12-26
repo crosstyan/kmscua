@@ -2291,8 +2291,145 @@ finally:
     db.mode(0o700);
     db.create(&ren_sdir).unwrap();
     let fake_rep_listener = UnixListener::bind(ren_sdir.join("control.sock")).unwrap();
-    let pinned_rep =
-        kmscua_desktop::private_desktop::PinnedReplacementDir::open(&ren_sdir, "control.sock").unwrap();
+
+    struct PinnedReplacementDir {
+        parent_fd: std::fs::File,
+        dir_leaf: String,
+        dir_fd: std::fs::File,
+        dir_id: (u64, u64),
+        sock_name: String,
+        sock_pin: std::fs::File,
+        sock_id: (u64, u64),
+    }
+    impl PinnedReplacementDir {
+        #[cfg(target_arch = "aarch64")]
+        const O_DIRECTORY: i32 = 0o40000;
+        #[cfg(target_arch = "aarch64")]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(not(target_arch = "aarch64"))]
+        const O_DIRECTORY: i32 = 0o200000;
+        #[cfg(not(target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_RDONLY: i32 = 0;
+        const O_CLOEXEC: i32 = 0o2000000;
+        const O_PATH: i32 = 0o10000000;
+        const AT_FDCWD: i32 = -100;
+        const AT_REMOVEDIR: i32 = 0x200;
+
+        fn sys_openat(dirfd: i32, rel: &str, flags: i32) -> std::io::Result<std::fs::File> {
+            use std::os::fd::FromRawFd;
+            unsafe extern "C" {
+                fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+            }
+            let cstr = std::ffi::CString::new(rel).unwrap();
+            let fd = unsafe { openat(dirfd, cstr.as_ptr(), flags, 0u32) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+
+        fn sys_unlinkat(dirfd: i32, rel: &str, flags: i32) -> std::io::Result<()> {
+            unsafe extern "C" {
+                fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+            }
+            let cstr = std::ffi::CString::new(rel).unwrap();
+            let rc = unsafe { unlinkat(dirfd, cstr.as_ptr(), flags) };
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn stat_entry_no_follow(dir: &std::fs::File, leaf: &str) -> std::io::Result<std::fs::Metadata> {
+            use std::os::fd::AsRawFd;
+            let pin =
+                Self::sys_openat(dir.as_raw_fd(), leaf, Self::O_PATH | Self::O_NOFOLLOW | Self::O_CLOEXEC)?;
+            pin.metadata()
+        }
+
+        fn open(dir: &std::path::Path, sock_name: &str) -> anyhow::Result<Self> {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let parent = dir.parent().expect("replacement directory missing parent");
+            let dir_leaf = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            let parent_fd = Self::sys_openat(
+                Self::AT_FDCWD,
+                parent.to_str().unwrap(),
+                Self::O_RDONLY | Self::O_DIRECTORY | Self::O_NOFOLLOW | Self::O_CLOEXEC,
+            )?;
+            let dir_fd = Self::sys_openat(
+                parent_fd.as_raw_fd(),
+                &dir_leaf,
+                Self::O_RDONLY | Self::O_DIRECTORY | Self::O_NOFOLLOW | Self::O_CLOEXEC,
+            )?;
+            let dm = dir_fd.metadata()?;
+            let dir_id = (dm.dev(), dm.ino());
+            let p_entry = Self::stat_entry_no_follow(&parent_fd, &dir_leaf)?;
+            anyhow::ensure!((p_entry.dev(), p_entry.ino()) == dir_id, "replacement dir replaced during open");
+
+            let sock_pin = Self::sys_openat(
+                dir_fd.as_raw_fd(),
+                sock_name,
+                Self::O_PATH | Self::O_NOFOLLOW | Self::O_CLOEXEC,
+            )?;
+            let sm = sock_pin.metadata()?;
+            anyhow::ensure!(sm.file_type().is_socket(), "replacement leaf is not a Unix socket");
+            let sock_id = (sm.dev(), sm.ino());
+            let s_entry = Self::stat_entry_no_follow(&dir_fd, sock_name)?;
+            anyhow::ensure!(
+                (s_entry.dev(), s_entry.ino()) == sock_id,
+                "replacement socket replaced during open"
+            );
+            Ok(Self {
+                parent_fd,
+                dir_leaf,
+                dir_fd,
+                dir_id,
+                sock_name: sock_name.to_owned(),
+                sock_pin,
+                sock_id,
+            })
+        }
+
+        fn verify_intact(&self) -> anyhow::Result<()> {
+            use std::os::unix::fs::MetadataExt;
+            let p_entry = Self::stat_entry_no_follow(&self.parent_fd, &self.dir_leaf)?;
+            anyhow::ensure!(
+                (p_entry.dev(), p_entry.ino()) == self.dir_id,
+                "replacement directory identity changed"
+            );
+            let pin_meta = self.sock_pin.metadata()?;
+            anyhow::ensure!(
+                (pin_meta.dev(), pin_meta.ino()) == self.sock_id,
+                "pinned replacement socket fd identity changed"
+            );
+            let s_entry = Self::stat_entry_no_follow(&self.dir_fd, &self.sock_name)?;
+            anyhow::ensure!(
+                (s_entry.dev(), s_entry.ino()) == self.sock_id,
+                "replacement socket entry changed identity"
+            );
+            Ok(())
+        }
+
+        fn unlink_and_rmdir_verified(self) -> anyhow::Result<()> {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            self.verify_intact()?;
+            Self::sys_unlinkat(self.dir_fd.as_raw_fd(), &self.sock_name, 0)?;
+            let p_entry = Self::stat_entry_no_follow(&self.parent_fd, &self.dir_leaf)?;
+            anyhow::ensure!(
+                (p_entry.dev(), p_entry.ino()) == self.dir_id,
+                "replacement directory changed identity before rmdir"
+            );
+            // Keep `self.sock_pin` and `self.dir_fd` open through `AT_REMOVEDIR` so the directory
+            // inode stays pinned against reuse until removal completes!
+            Self::sys_unlinkat(self.parent_fd.as_raw_fd(), &self.dir_leaf, Self::AT_REMOVEDIR)?;
+            Ok(())
+        }
+    }
+
+    let pinned_rep = PinnedReplacementDir::open(&ren_sdir, "control.sock").unwrap();
 
     // Cancelled turn observing replacement MUST NOT drain the one-shot replacement notice!
     let (s_rc, _o_rc) = tokio::io::duplex(64);

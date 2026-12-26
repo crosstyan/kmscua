@@ -258,9 +258,12 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
             raise ValueError(f"malformed info response: {error}") from error
         if not isinstance(srv_info, dict):
             raise ValueError("invalid info response")
-        raw_mem_capped = srv_info.get("memory_capped", True)
-        if not isinstance(raw_mem_capped, bool):
-            raise ValueError("invalid info memory_capped flag")
+        if "memory_capped" in srv_info:
+            raw_mem_capped = srv_info["memory_capped"]
+            if not isinstance(raw_mem_capped, bool):
+                raise ValueError("invalid info memory_capped flag")
+        else:
+            raw_mem_capped = None if srv_info.get("register_run") is True else True
         if info["scope"] is not None:
             join_verified_scope(
                 info["scope"],

@@ -1916,7 +1916,7 @@ def join_verified_scope(
     peer_pid: int,
     pin: PinnedSocket,
     *,
-    memory_capped: bool = True,
+    memory_capped: bool | None = True,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> None:
@@ -1938,7 +1938,7 @@ def join_verified_scope(
     if not cg_dir.is_dir() or not procs_file.is_file():
         raise RuntimeError(f"delegated scope cgroup unavailable at {cg_dir}")
     mem_max_path = cg_dir / "memory.max"
-    if memory_capped:
+    if memory_capped is True:
         try:
             raw_limit = mem_max_path.read_text().strip()
         except OSError as error:
@@ -1947,7 +1947,8 @@ def join_verified_scope(
             raise RuntimeError(
                 f"expected numeric memory.max on capped scope {expected_scope}, got {raw_limit!r}"
             )
-    else:
+        effective_capped = True
+    elif memory_capped is False:
         try:
             raw_uncapped = mem_max_path.read_text().strip()
         except FileNotFoundError:
@@ -1958,6 +1959,25 @@ def join_verified_scope(
             raise RuntimeError(
                 f"expected memory.max='max' on uncapped scope {expected_scope}, got {raw_uncapped!r}"
             )
+        effective_capped = False
+    else:
+        # Legacy registered lazy peer lacking `memory_capped` in `["info"]`: infer capped vs
+        # uncapped strictly from the verified peer cgroup leaf (`memory.max`).
+        try:
+            raw_inferred = mem_max_path.read_text().strip()
+        except FileNotFoundError:
+            effective_capped = False
+        except OSError as error:
+            raise RuntimeError(f"cannot inspect peer scope memory.max: {error}") from error
+        else:
+            if raw_inferred == "max":
+                effective_capped = False
+            elif raw_inferred.isdigit() and int(raw_inferred) > 0:
+                effective_capped = True
+            else:
+                raise RuntimeError(
+                    f"invalid peer scope memory.max on {expected_scope}: {raw_inferred!r}"
+                )
 
     pin.require_match()
     self_rel = read_unified_cgroup("self", proc_root=proc_root)
@@ -1969,7 +1989,7 @@ def join_verified_scope(
             finally:
                 os.close(fd)
         except OSError as error:
-            scope_kind = "memory scope" if memory_capped else "scope"
+            scope_kind = "memory scope" if effective_capped else "scope"
             raise RuntimeError(
                 f"cannot join private desktop {scope_kind} {expected_scope} ({error}); "
                 "run from the same user session or launch directly via private-desktop/start -- PROGRAM"
@@ -1977,7 +1997,7 @@ def join_verified_scope(
         joined_rel = read_unified_cgroup("self", proc_root=proc_root)
         if joined_rel != peer_rel:
             raise RuntimeError(f"scope migration into {expected_scope} was not applied")
-    if memory_capped:
+    if effective_capped:
         raise_oom_score_adj(300)
 
 
@@ -2716,7 +2736,7 @@ def sweep_session_orphans(
         try:
             return (
                 _verify_pid_incarnation(
-                    pid_k, ticks_k, uid=my_uid, proc_root=proc_root, strict=False
+                    pid_k, ticks_k, uid=my_uid, proc_root=proc_root, strict=require_pidfd
                 )
                 is True
             )
@@ -2970,9 +2990,10 @@ def sweep_session_orphans(
             if attempt == 0 and time.monotonic() + 0.03 < hard_deadline:
                 time.sleep(min(0.05, max(0.01, hard_deadline - time.monotonic())))
 
-        # Allow freshly SIGKILLed processes time within budget to report `POLLIN` on retained
-        # `pidfd`s and leave `/proc`.
-        wait_until = max(time.monotonic() + 0.05, min(hard_deadline, time.monotonic() + 0.35))
+        # Allow freshly SIGKILLed processes time within the caller's hard deadline budget to
+        # report `POLLIN` on retained `pidfd`s and leave `/proc` (always performing an immediate
+        # exit poll even if `hard_deadline` has already elapsed).
+        wait_until = min(hard_deadline, time.monotonic() + 0.35)
         consecutive_empty = 0
         remaining: dict[int, bytes] = {}
         while True:
