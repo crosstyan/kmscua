@@ -13,7 +13,12 @@ use serde::Deserialize;
 
 #[cfg(feature = "atspi")]
 use kmscua_desktop::atspi;
-use kmscua_desktop::{handedness::Handedness, session::SessionPolicy, Backend};
+use kmscua_desktop::{
+    backend::{check_private_socket_pin, open_cuad_socket_pin, Endpoint},
+    handedness::Handedness,
+    session::SessionPolicy,
+    Backend,
+};
 
 mod pen;
 mod sky;
@@ -95,20 +100,68 @@ impl Screen {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingNotice {
+    CuadReplaced,
+    PrivateReplaced,
+}
+
+struct EndpointState {
+    endpoint: Endpoint,
+    pin: Option<(Arc<std::fs::File>, (u64, u64))>,
+    private_notified: bool,
+    pending_notice: Option<PendingNotice>,
+    needs_frame_after_turnover: bool,
+}
+
+impl EndpointState {
+    fn new(endpoint: Endpoint) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let pin = match &endpoint {
+            Endpoint::Untracked => None,
+            Endpoint::Private { original_pin, .. } => {
+                original_pin.metadata().ok().map(|m| (original_pin.clone(), (m.dev(), m.ino())))
+            }
+            Endpoint::Cuad { path } => open_cuad_socket_pin(path).ok(),
+        };
+        Self {
+            endpoint,
+            pin,
+            private_notified: false,
+            pending_notice: None,
+            needs_frame_after_turnover: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HeldButton {
+    button: Button,
+    backend: Arc<dyn Backend>,
+    pin_id: Option<(u64, u64)>,
+}
+
 #[derive(Default)]
 struct LeftButtonState {
     closing: bool,
-    held: Option<Button>,
+    held: Option<HeldButton>,
+    stale_after_turnover: bool,
 }
 
 const BUTTON_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const CLEANUP_BUTTON_TIMEOUT: Duration = Duration::from_millis(500);
+const PRIVATE_REPLACED_NOTICE: &str = "Private desktop replaced. Reconnect MCP to the intended session.";
+const CUAD_REPLACED_NEEDS_SHOT_NOTICE: &str = "cuad socket replaced. Use a fresh screenshot before input.";
+const CUAD_REPLACED_NEW_SHOT_NOTICE: &str = "cuad socket replaced. Use the new screenshot for input.";
 
 #[derive(Clone)]
 pub struct CuaServer {
     backend: Arc<dyn Backend>,
     policy: Arc<Mutex<SessionPolicy>>,
     screen: Arc<Mutex<Screen>>,
+    endpoint_state: Arc<Mutex<EndpointState>>,
+    active_pin_id: Option<(u64, u64)>,
+    missing_cuad_error: Option<String>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
@@ -273,6 +326,199 @@ impl CuaServer {
             .map_err(err)
     }
 
+    fn check_cuad_available(&self) -> Result<(), ErrorData> {
+        if let Some(msg) = &self.missing_cuad_error {
+            return Err(ErrorData::internal_error(msg.clone(), None));
+        }
+        Ok(())
+    }
+
+    fn mark_frame_ready(&self, target: DisplayTarget, region: Option<Rect>, view: View) {
+        *self.screen.lock().unwrap() = Screen::Ready { target, region, view };
+        self.endpoint_state.lock().unwrap().needs_frame_after_turnover = false;
+    }
+
+    fn invalidate_screen(&self) {
+        let mut scr = self.screen.lock().unwrap();
+        let t = scr.target();
+        *scr = Screen::AwaitingFrame(t);
+    }
+
+    async fn reset_after_cuad_turnover(&self, new_pin_id: (u64, u64)) {
+        self.invalidate_screen();
+        *self.policy.lock().unwrap() = SessionPolicy::from_status(None);
+        *self.hand.lock().await = None;
+        #[cfg(feature = "atspi")]
+        {
+            *self.ui.lock().await = None;
+        }
+        let mut lb = self.left_button.lock().await;
+        if let Some(held) = &lb.held {
+            if held.pin_id != Some(new_pin_id) {
+                log::warn!(
+                    "cuad socket replaced while {:?} mouse button was held; release on previous daemon unconfirmed",
+                    held.button
+                );
+                lb.held = None;
+                lb.stale_after_turnover = true;
+            }
+        }
+    }
+
+    async fn prepare_turn(&self, tool_name: &str) -> (Self, Option<(u64, u64)>) {
+        let mut turn = self.clone();
+        turn.active_pin_id = None;
+        turn.missing_cuad_error = None;
+        let endpoint = self.endpoint_state.lock().unwrap().endpoint.clone();
+        match endpoint {
+            Endpoint::Untracked => (turn, None),
+            Endpoint::Private { dir, dir_pin, .. } => {
+                let orig_id = self.endpoint_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
+                match check_private_socket_pin(&dir, &dir_pin) {
+                    Ok(cur_id) if orig_id == Some(cur_id) => {
+                        turn.active_pin_id = Some(cur_id);
+                        (turn, Some(cur_id))
+                    }
+                    Ok(_) => {
+                        self.invalidate_screen();
+                        let mut ep = self.endpoint_state.lock().unwrap();
+                        if !ep.private_notified {
+                            ep.private_notified = true;
+                            ep.pending_notice = Some(PendingNotice::PrivateReplaced);
+                        }
+                        (turn, orig_id)
+                    }
+                    Err(_) => {
+                        self.invalidate_screen();
+                        (turn, orig_id)
+                    }
+                }
+            }
+            Endpoint::Cuad { path } => match open_cuad_socket_pin(&path) {
+                Ok((new_file, new_id)) => {
+                    let turned_over = {
+                        let mut ep = self.endpoint_state.lock().unwrap();
+                        match &ep.pin {
+                            None => {
+                                ep.pin = Some((new_file.clone(), new_id));
+                                false
+                            }
+                            Some((_, old_id)) if *old_id == new_id => false,
+                            Some(_) => {
+                                ep.pin = Some((new_file.clone(), new_id));
+                                ep.pending_notice = Some(PendingNotice::CuadReplaced);
+                                ep.needs_frame_after_turnover = true;
+                                true
+                            }
+                        }
+                    };
+                    if turned_over {
+                        self.reset_after_cuad_turnover(new_id).await;
+                    }
+                    if let Some(pinned) = self.backend.pinned_for_tool(&new_file) {
+                        turn.backend = pinned;
+                    }
+                    turn.active_pin_id = Some(new_id);
+                    (turn, Some(new_id))
+                }
+                Err(open_err) => {
+                    self.invalidate_screen();
+                    let prev_pin = self.endpoint_state.lock().unwrap().pin.clone();
+                    if tool_name != "doctor" {
+                        if let Some((old_file, old_id)) = &prev_pin {
+                            if let Some(pinned) = self.backend.pinned_for_tool(old_file) {
+                                turn.backend = pinned;
+                            }
+                            turn.active_pin_id = Some(*old_id);
+                        } else {
+                            turn.missing_cuad_error = Some(format!("{open_err:#}"));
+                        }
+                    }
+                    (turn, prev_pin.map(|(_, id)| id))
+                }
+            },
+        }
+    }
+
+    async fn finish_turn_observation(&self, entry_pin_id: Option<(u64, u64)>) {
+        let endpoint = self.endpoint_state.lock().unwrap().endpoint.clone();
+        match endpoint {
+            Endpoint::Untracked => {}
+            Endpoint::Private { dir, dir_pin, .. } => {
+                let orig_id = self.endpoint_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
+                match check_private_socket_pin(&dir, &dir_pin) {
+                    Ok(cur_id) if orig_id == Some(cur_id) => {}
+                    Ok(_) => {
+                        self.invalidate_screen();
+                        let mut ep = self.endpoint_state.lock().unwrap();
+                        if !ep.private_notified {
+                            ep.private_notified = true;
+                            ep.pending_notice = Some(PendingNotice::PrivateReplaced);
+                        }
+                    }
+                    Err(_) => {
+                        self.invalidate_screen();
+                    }
+                }
+            }
+            Endpoint::Cuad { path } => match open_cuad_socket_pin(&path) {
+                Ok((post_file, post_id)) => {
+                    if entry_pin_id != Some(post_id) {
+                        // Socket materialized or changed mid-call: never publish an unpinned/old frame!
+                        self.invalidate_screen();
+                        let turned_over = {
+                            let mut ep = self.endpoint_state.lock().unwrap();
+                            match &ep.pin {
+                                None => {
+                                    ep.pin = Some((post_file, post_id));
+                                    false
+                                }
+                                Some((_, old_id)) if *old_id == post_id => false,
+                                Some(_) => {
+                                    ep.pin = Some((post_file, post_id));
+                                    ep.pending_notice = Some(PendingNotice::CuadReplaced);
+                                    ep.needs_frame_after_turnover = true;
+                                    true
+                                }
+                            }
+                        };
+                        if turned_over {
+                            self.reset_after_cuad_turnover(post_id).await;
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.invalidate_screen();
+                }
+            },
+        }
+    }
+
+    fn drain_notice_into(&self, res: Result<CallToolResult, ErrorData>) -> Result<CallToolResult, ErrorData> {
+        let notice_kind = self.endpoint_state.lock().unwrap().pending_notice.take();
+        let Some(kind) = notice_kind else {
+            return res;
+        };
+        let screen_ready = matches!(&*self.screen.lock().unwrap(), Screen::Ready { .. });
+        let text = match kind {
+            PendingNotice::PrivateReplaced => PRIVATE_REPLACED_NOTICE,
+            PendingNotice::CuadReplaced => match &res {
+                Ok(ok_res) if ok_res.is_error != Some(true) && screen_ready => CUAD_REPLACED_NEW_SHOT_NOTICE,
+                _ => CUAD_REPLACED_NEEDS_SHOT_NOTICE,
+            },
+        };
+        match res {
+            Ok(mut call_res) => {
+                call_res.content.push(Content::text(text));
+                Ok(call_res)
+            }
+            Err(mut err_data) => {
+                err_data.message = format!("{}\n{text}", err_data.message).into();
+                Err(err_data)
+            }
+        }
+    }
+
     async fn cursor_scanout(&self) -> Result<(i32, i32), ErrorData> {
         let reply = self.blocking(|c| c.call(&Request::Cursor)).await?;
         let c: CursorInfo = reply.data().map_err(err)?;
@@ -280,6 +526,7 @@ impl CuaServer {
     }
 
     async fn resolve_display_region(&self, target: &DisplayTarget) -> Result<(Option<Rect>, u64), ErrorData> {
+        self.check_cuad_available()?;
         if *target == DisplayTarget::All {
             return Ok((None, 0));
         }
@@ -326,7 +573,7 @@ impl CuaServer {
                 if view.layout_rev != 0 && next_view.layout_rev != view.layout_rev {
                     return self.refresh_target(target, side).await;
                 }
-                *self.screen.lock().unwrap() = Screen::Ready { target, region, view: next_view };
+                self.mark_frame_ready(target, region, next_view);
                 Ok(image)
             }
         }
@@ -352,11 +599,12 @@ impl CuaServer {
                 None,
             ));
         }
-        *self.screen.lock().unwrap() = Screen::Ready { target, region, view };
+        self.mark_frame_ready(target, region, view);
         Ok(image)
     }
 
     async fn capture(&self, region: Option<Rect>, side: u32) -> Result<(Content, View), ErrorData> {
+        self.check_cuad_available()?;
         let max_side = side.clamp(16, MAX_IMAGE_SIDE);
         let reply = self
             .blocking(move |c| {
@@ -572,7 +820,11 @@ impl CuaServer {
     }
 
     async fn do_button(&self, button: Button, down: bool) -> Result<(), ErrorData> {
+        self.check_cuad_available()?;
         if button != Button::Left {
+            if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
+                return Err(bad("take a screenshot before sending input"));
+            }
             let physical = self.physical(button).await;
             return self
                 .blocking(move |c| c.call(&Request::PointerButton { button: physical, down }))
@@ -580,6 +832,9 @@ impl CuaServer {
                 .map(|_| ());
         }
         if down {
+            if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
+                return Err(bad("take a screenshot before sending input"));
+            }
             {
                 let st = self.left_button.lock().await;
                 if st.closing {
@@ -593,6 +848,7 @@ impl CuaServer {
             let state = self.left_button.clone();
             let shutdown_signaled = self.shutdown_signaled.clone();
             let backend = self.backend.clone();
+            let pin_id = self.active_pin_id;
             // Spawn so cancelling `serve()` on SIGTERM/EOF cannot abort the press mid-flight
             // and skip `cleanup_left_button` serialization.
             tokio::spawn(async move {
@@ -603,7 +859,7 @@ impl CuaServer {
                 if st.held.is_some() {
                     return Err(bad("left mouse button is already held; call left_mouse_up first"));
                 }
-                st.held = Some(p);
+                st.held = Some(HeldButton { button: p, backend: backend.clone(), pin_id });
                 let b = backend.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     b.call_timeout(&Request::PointerButton { button: p, down: true }, BUTTON_CALL_TIMEOUT)
@@ -612,16 +868,18 @@ impl CuaServer {
                 .map_err(|e| anyhow::anyhow!("join button down: {e}"))
                 .and_then(|r| r);
                 match res {
-                    Ok(_) => Ok(()),
+                    Ok(_) => {
+                        st.stale_after_turnover = false;
+                        Ok(())
+                    }
                     Err(e) => {
-                        // If shutdown has already been signaled, leave `st.held = Some(p)` and hand
+                        // If shutdown has already been signaled, leave `st.held` and hand
                         // off immediately so `cleanup_left_button` performs one bounded release.
                         if shutdown_signaled.load(std::sync::atomic::Ordering::Acquire) {
                             return Err(err(e));
                         }
                         // Transport/reply failure is ambiguous: the backend may have applied `down`
-                        // before dropping the reply. Attempt matching `up`, retaining `st.held` if
-                        // that fails.
+                        // before dropping the reply. Attempt matching `up` on the SAME pinned backend!
                         let b2 = backend.clone();
                         let up_res = tokio::task::spawn_blocking(move || {
                             b2.call_timeout(
@@ -652,21 +910,38 @@ impl CuaServer {
                 if st.closing {
                     return Err(ErrorData::internal_error("server shutting down", None));
                 }
-                st.held
+                if st.held.is_none() && st.stale_after_turnover {
+                    return Err(bad(
+                        "left mouse button from previous daemon session cannot be released after socket replacement; take a fresh screenshot first",
+                    ));
+                }
+                st.held.clone()
             };
-            let fallback = match saved {
+            let fallback = match &saved {
                 Some(_) => None,
-                None => Some(self.physical(Button::Left).await),
+                None => {
+                    if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
+                        return Err(bad("take a screenshot before sending input"));
+                    }
+                    Some(self.physical(Button::Left).await)
+                }
             };
             let state = self.left_button.clone();
-            let backend = self.backend.clone();
+            let turn_backend = self.backend.clone();
             tokio::spawn(async move {
                 let mut st = state.lock().await;
                 if st.closing {
                     return Err(ErrorData::internal_error("server shutting down", None));
                 }
-                let p = st.held.or(fallback).unwrap_or(Button::Left);
-                let b = backend.clone();
+                if st.held.is_none() && st.stale_after_turnover {
+                    return Err(bad(
+                        "left mouse button from previous daemon session cannot be released after socket replacement; take a fresh screenshot first",
+                    ));
+                }
+                let (p, b) = match &st.held {
+                    Some(held) => (held.button, held.backend.clone()),
+                    None => (fallback.unwrap_or(Button::Left), turn_backend),
+                };
                 let res = tokio::task::spawn_blocking(move || {
                     b.call_timeout(&Request::PointerButton { button: p, down: false }, BUTTON_CALL_TIMEOUT)
                 })
@@ -689,7 +964,7 @@ impl CuaServer {
     #[cfg(test)]
     pub(crate) async fn shutdown_cleanup(&self) -> anyhow::Result<()> {
         self.shutdown_signaled.store(true, std::sync::atomic::Ordering::Release);
-        cleanup_left_button(&self.left_button, &self.backend).await
+        cleanup_left_button(&self.left_button).await
     }
 
     async fn do_cursor_position(&self) -> Result<String, ErrorData> {
@@ -769,10 +1044,14 @@ impl CuaServer {
                 tool_router.remove_route(name);
             }
         }
+        let endpoint_state = Arc::new(Mutex::new(EndpointState::new(backend.endpoint())));
         Self {
             backend,
             policy: Arc::new(Mutex::new(policy)),
             screen: Arc::new(Mutex::new(Screen::AwaitingFrame(DisplayTarget::All))),
+            endpoint_state,
+            active_pin_id: None,
+            missing_cuad_error: None,
             dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
@@ -965,8 +1244,30 @@ impl ServerHandler for CuaServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let _turn = self.dispatch.lock().await;
-        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(call).await
+        struct TurnCancelGuard<'a> {
+            server: &'a CuaServer,
+            completed: bool,
+        }
+        impl Drop for TurnCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut ep = self.server.endpoint_state.lock().unwrap();
+                    if ep.pending_notice.is_some() {
+                        ep.needs_frame_after_turnover = true;
+                        drop(ep);
+                        self.server.invalidate_screen();
+                    }
+                }
+            }
+        }
+        let mut guard = TurnCancelGuard { server: self, completed: false };
+        let (turn_server, entry_pin_id) = self.prepare_turn(request.name.as_ref()).await;
+        let call = rmcp::handler::server::tool::ToolCallContext::new(&turn_server, request, context);
+        let raw_result = turn_server.tool_router.call(call).await;
+        self.finish_turn_observation(entry_pin_id).await;
+        let final_result = self.drain_notice_into(raw_result);
+        guard.completed = true;
+        final_result
     }
 
     fn get_info(&self) -> ServerInfo {
@@ -976,10 +1277,7 @@ impl ServerHandler for CuaServer {
     }
 }
 
-async fn cleanup_left_button(
-    left_button: &Arc<tokio::sync::Mutex<LeftButtonState>>,
-    backend: &Arc<dyn Backend>,
-) -> anyhow::Result<()> {
+async fn cleanup_left_button(left_button: &Arc<tokio::sync::Mutex<LeftButtonState>>) -> anyhow::Result<()> {
     let mut st =
         tokio::time::timeout(BUTTON_CALL_TIMEOUT + Duration::from_millis(500), left_button.lock())
             .await
@@ -989,10 +1287,11 @@ async fn cleanup_left_button(
                 )
             })?;
     st.closing = true;
-    let Some(button) = st.held else {
+    let Some(held) = st.held.clone() else {
         return Ok(());
     };
-    let b = backend.clone();
+    let button = held.button;
+    let b = held.backend;
     let res = tokio::time::timeout(
         CLEANUP_BUTTON_TIMEOUT + Duration::from_millis(250),
         tokio::task::spawn_blocking(move || {
@@ -1031,7 +1330,7 @@ pub async fn serve_stdio(
     };
     shutdown_signaled.store(true, std::sync::atomic::Ordering::Release);
     backend.interrupt_active();
-    let cleanup = cleanup_left_button(&left_button, &backend).await;
+    let cleanup = cleanup_left_button(&left_button).await;
     backend.shutdown();
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),

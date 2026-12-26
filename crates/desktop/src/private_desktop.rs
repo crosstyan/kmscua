@@ -532,6 +532,14 @@ impl Backend for PrivateDesktop {
         Some(Handedness::normal("private sway desktop"))
     }
 
+    fn endpoint(&self) -> crate::backend::Endpoint {
+        crate::backend::Endpoint::Private {
+            dir: self.dir.clone(),
+            dir_pin: self.dir_pin.clone(),
+            original_pin: self.sock_pin.clone(),
+        }
+    }
+
     fn focused(&self) -> Option<Result<String>> {
         Some(self.focus_json().map(|v| Self::format_focus(&v)))
     }

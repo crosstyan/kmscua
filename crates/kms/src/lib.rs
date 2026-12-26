@@ -699,6 +699,21 @@ pub struct Client {
     timeout: Duration,
     custom_timeout: bool,
     control: Arc<ClientControl>,
+    expected_socket: Option<Arc<std::fs::File>>,
+}
+
+fn verify_expected_socket(path: &Path, pin: &std::fs::File) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let want = pin.metadata().context("stat pinned cuad socket")?;
+    anyhow::ensure!(want.file_type().is_socket(), "pinned cuad endpoint is not a Unix socket");
+    let cur = std::fs::metadata(path).with_context(|| format!("connect to cuad at {}", path.display()))?;
+    anyhow::ensure!(
+        cur.file_type().is_socket() && (cur.dev(), cur.ino()) == (want.dev(), want.ino()),
+        "cuad socket at {} was replaced",
+        path.display()
+    );
+    Ok(())
 }
 
 impl Client {
@@ -708,6 +723,7 @@ impl Client {
             timeout: Duration::from_secs(20),
             custom_timeout: false,
             control: Arc::default(),
+            expected_socket: None,
         }
     }
 
@@ -721,7 +737,23 @@ impl Client {
     }
 
     pub fn with_timeout(&self, timeout: Duration) -> Self {
-        Self { socket: self.socket.clone(), timeout, custom_timeout: true, control: self.control.clone() }
+        Self {
+            socket: self.socket.clone(),
+            timeout,
+            custom_timeout: true,
+            control: self.control.clone(),
+            expected_socket: self.expected_socket.clone(),
+        }
+    }
+
+    pub fn with_expected_socket(&self, pin: Arc<std::fs::File>) -> Self {
+        Self {
+            socket: self.socket.clone(),
+            timeout: self.timeout,
+            custom_timeout: self.custom_timeout,
+            control: self.control.clone(),
+            expected_socket: Some(pin),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -771,7 +803,16 @@ impl Client {
         }
         let _unreg = Unreg(&self.control, call_id);
         let deadline = Instant::now() + timeout;
+        if let Some(pin) = &self.expected_socket {
+            verify_expected_socket(&self.socket, pin)?;
+        }
         let stream = connect_cancellable(&self.socket, deadline, cancel)?;
+        if let Some(pin) = &self.expected_socket {
+            if let Err(e) = verify_expected_socket(&self.socket, pin) {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(e);
+            }
+        }
         call_stream_until_reserved(stream, req, deadline, cancel)
     }
 
@@ -793,8 +834,17 @@ impl Client {
     }
 
     fn connect(&self) -> Result<UnixStream> {
+        if let Some(pin) = &self.expected_socket {
+            verify_expected_socket(&self.socket, pin)?;
+        }
         let stream = UnixStream::connect(&self.socket)
             .with_context(|| format!("connect to cuad at {}", self.socket.display()))?;
+        if let Some(pin) = &self.expected_socket {
+            if let Err(e) = verify_expected_socket(&self.socket, pin) {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(e);
+            }
+        }
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
         Ok(stream)

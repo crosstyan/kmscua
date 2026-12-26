@@ -924,3 +924,291 @@ async fn left_mouse_down_interrupted_by_shutdown_and_dropped_reply_always_releas
         "{calls:?}"
     );
 }
+
+#[tokio::test]
+async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_generation_input() {
+    use kmscua::{read_json_frame, write_frame, Client, Header};
+    use kmscua_desktop::private_desktop::PrivateDesktop;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct TempDir0700(std::path::PathBuf);
+    impl TempDir0700 {
+        fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let base = std::path::Path::new("/tmp");
+            for _ in 0..256 {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let p = base.join(format!("cua-t-{}-{n}", std::process::id()));
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                if b.create(&p).is_ok() {
+                    return Self(p);
+                }
+            }
+            panic!("could not allocate 0700 test directory");
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir0700 {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MockCuad {
+        stop: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<Request>>>,
+        swap_after_first_click: Option<(std::path::PathBuf, Arc<Mutex<Option<MockCuad>>>)>,
+        seat: &'static str,
+        rev: u64,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockCuad {
+        fn bind(path: &std::path::Path, seat: &'static str, rev: u64) -> Self {
+            Self::bind_with_hook(path, seat, rev, None)
+        }
+
+        fn bind_with_hook(
+            path: &std::path::Path,
+            seat: &'static str,
+            rev: u64,
+            swap_after_first_click: Option<(std::path::PathBuf, Arc<Mutex<Option<MockCuad>>>)>,
+        ) -> Self {
+            let _ = std::fs::remove_file(path);
+            let listener = UnixListener::bind(path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let stop_bg = stop.clone();
+            let calls_bg = calls.clone();
+            let handle = std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut stream) = conn else { break };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(raw) = read_json_frame(&mut stream) else { continue };
+                    let req: Request = serde_json::from_slice(&raw).unwrap();
+                    calls_bg.lock().unwrap().push(req.clone());
+                    let inner = match &req {
+                        Request::Guarded { action, .. } => action.as_ref(),
+                        other => other,
+                    };
+                    let mut payload = Vec::new();
+                    let data = match inner {
+                        Request::Status => json!({
+                            "layout_rev": rev,
+                            "seat": seat,
+                            "version": "test",
+                            "build_id": "same-build",
+                            "build": "test (same-build)",
+                            "uptime_s": 0,
+                            "requests_served": 0,
+                            "pointer_device": if seat == "seat0" { "kmscua absolute pointer" } else { "kmscua@seat-kmscua absolute pointer" },
+                            "keyboard_device": "keyboard",
+                            "pen_device": "stylus",
+                            "cursor_supported": true,
+                            "desktop": {"x":0,"y":0,"width":416,"height":160},
+                            "displays": [{
+                                "name":"HDMI-A-1", "crtc_id":1, "connector_id":2, "active":true, "primary":true,
+                                "x":0, "y":0, "width":320, "height":192, "refresh_hz":60,
+                                "desktop":SIDE, "scale":2.0
+                            }]
+                        }),
+                        Request::Screenshot { region, max_side, .. } => {
+                            let r = region.unwrap_or(Rect { x: 0, y: 0, width: 416, height: 160 });
+                            let scale = r.width.div_ceil(max_side.unwrap_or(r.width));
+                            let (w, h) = (r.width / scale, r.height / scale);
+                            image::RgbaImage::new(w, h)
+                                .write_to(&mut std::io::Cursor::new(&mut payload), image::ImageFormat::Png)
+                                .unwrap();
+                            json!({
+                                "origin_x":r.x, "origin_y":r.y, "width":w, "height":h,
+                                "source_width":r.width, "source_height":r.height, "scale":scale,
+                                "mime":"image/png", "grab_ms":0, "encode_ms":0, "layout_rev":rev
+                            })
+                        }
+                        _ => json!({}),
+                    };
+                    let header = Header { ok: true, error: None, data, bytes: payload.len() as u64 };
+                    let _ = write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &payload);
+                    if matches!(inner, Request::Click { .. }) {
+                        if let Some((ref sock_p, ref slot)) = swap_after_first_click {
+                            let mut g = slot.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(MockCuad::bind(sock_p, seat, rev));
+                            }
+                        }
+                    }
+                }
+            });
+            Self { stop, calls, swap_after_first_click: None, seat, rev, handle: Some(handle) }
+        }
+
+        fn take(&self) -> Vec<Request> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    impl Drop for MockCuad {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.seat;
+            let _ = self.rev;
+            let _ = &self.swap_after_first_click;
+            if let Some(h) = self.handle.take() {
+                // Best-effort nonblocking wake if still bound; otherwise detached accept exits when closed.
+                let _ = h;
+            }
+        }
+    }
+
+    // 1. Start CuaServer BEFORE cuad socket exists: doctor works while down, raw button fails closed,
+    // and first live screenshot after daemon starts is completely silent (no false restart notice!).
+    let dir = TempDir0700::new();
+    let sock = dir.path().join("cuad.sock");
+    let client = Arc::new(Client::new(&sock));
+    let policy = SessionPolicy::from_status_with_sway(None, false);
+    let server = CuaServer::new_with_policy(client.clone(), policy, 80);
+
+    let down_doc = call(&server, "doctor", json!({})).await.unwrap();
+    assert_eq!(down_doc.content.len(), 1);
+    let doc_json: Value = serde_json::from_str(&down_doc.content[0].as_text().unwrap().text).unwrap();
+    assert!(doc_json["daemon"].is_null());
+    assert!(call(&server, "left_mouse_down", json!({})).await.is_err());
+
+    let gen1 = MockCuad::bind(&sock, "seat-kmscua", 42);
+    let first_shot =
+        call(&server, "switch_display", json!({"display":"HDMI-A-1", "max_side":80})).await.unwrap();
+    assert_eq!(first_shot.content.len(), 1, "first live observation must not emit restart notice");
+    assert!(first_shot.content[0].as_image().is_some());
+    gen1.take();
+
+    // Same-generation left_mouse_down + failed zoom (clearing View) + left_mouse_up still releases!
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    assert!(call(&server, "zoom", json!({"region":[0,0,999,999]})).await.is_err());
+    call(&server, "left_mouse_up", json!({})).await.unwrap();
+    assert_eq!(gen1.take().len(), 3); // Status (handedness) + down + up
+
+    // 2. Mere disappearance (unlink without rebind) invalidates View and emits NO restart notice.
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    gen1.take();
+    std::fs::remove_file(&sock).unwrap();
+    let missing_err = call(&server, "click", json!({"x":5, "y":6})).await.unwrap_err();
+    assert!(
+        !missing_err.message.contains("replaced"),
+        "mere disappearance must not claim replacement: {}",
+        missing_err.message
+    );
+
+    // 3. Rebind with IDENTICAL build_id, uptime_s=0, and IDENTICAL layout_rev=42:
+    //    - Held button from gen1 MUST NOT be released onto gen2 by left_mouse_up OR shutdown_cleanup!
+    //    - Stale coordinates/keys/down are rejected with one-shot notice once!
+    let gen2 = MockCuad::bind(&sock, "seat-kmscua", 42);
+    let up_err = call(&server, "left_mouse_up", json!({})).await.unwrap_err();
+    assert!(
+        up_err.message.contains("cuad socket replaced. Use a fresh screenshot before input."),
+        "{}",
+        up_err.message
+    );
+    assert!(gen2.take().is_empty(), "replacement cuad must receive ZERO stale button releases!");
+
+    // Notice was one-shot: follow-up rejected down before screenshot has NO duplicate notice,
+    // and shutdown_cleanup sends ZERO releases to gen2!
+    let down_before_shot = call(&server, "left_mouse_down", json!({})).await.unwrap_err();
+    assert!(!down_before_shot.message.contains("cuad socket replaced"), "{}", down_before_shot.message);
+    assert!(down_before_shot.message.contains("screenshot"), "{}", down_before_shot.message);
+    assert!(gen2.take().is_empty());
+
+    // 4. Rebind gen3 -> recovery via fresh `screenshot` on selected monitor HDMI-A-1 appends
+    //    "cuad socket replaced. Use the new screenshot for input." AFTER the image at index 0!
+    let gen3 = MockCuad::bind(&sock, "seat-kmscua", 42);
+    let rec_shot = call(&server, "screenshot", json!({"max_side":80})).await.unwrap();
+    assert_eq!(rec_shot.content.len(), 2);
+    assert!(rec_shot.content[0].as_image().is_some(), "image must remain at content[0]");
+    assert_eq!(
+        rec_shot.content[1].as_text().unwrap().text,
+        "cuad socket replaced. Use the new screenshot for input."
+    );
+    // Selected monitor HDMI-A-1 (SIDE) was preserved across turnover!
+    let gen3_calls = gen3.take();
+    assert!(
+        gen3_calls.iter().any(|r| matches!(r, Request::Screenshot { region: Some(r), .. } if *r == SIDE)),
+        "expected selected monitor crop to re-resolve on new cuad: {gen3_calls:?}"
+    );
+    // Subsequent click works and has no second notice.
+    let ok_click = call(&server, "click", json!({"x":5, "y":6})).await.unwrap();
+    assert_eq!(ok_click.content.len(), 1);
+    assert_eq!(ok_click.content[0].as_text().unwrap().text, "OK");
+
+    // 5. Mid-batch socket swap after actions[0]: actions[1] is blocked by Client::with_expected_socket
+    //    with ZERO requests reaching the replacement daemon, and outer batch appends one-shot notice!
+    let next_slot: Arc<Mutex<Option<MockCuad>>> = Arc::new(Mutex::new(None));
+    let gen4 = MockCuad::bind_with_hook(&sock, "seat-kmscua", 42, Some((sock.clone(), next_slot.clone())));
+    let refresh = call(&server, "screenshot", json!({"max_side":80})).await.unwrap();
+    assert_eq!(refresh.content.len(), 2); // consumes gen3->gen4 notice
+    gen4.take();
+
+    let batch_res = call(
+        &server,
+        "computer_batch",
+        json!({"actions":[
+            {"action":"click", "x":5, "y":6},
+            {"action":"click", "x":10, "y":12}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_res.is_error, Some(true));
+    assert!(batch_res.content[0].as_text().unwrap().text.contains("actions[1] failed"));
+    assert_eq!(
+        batch_res.content.last().unwrap().as_text().unwrap().text,
+        "cuad socket replaced. Use a fresh screenshot before input."
+    );
+    let gen5 = next_slot.lock().unwrap().take().expect("hook bound gen5");
+    assert!(gen5.take().is_empty(), "mid-batch swap must send zero input to gen5");
+
+    // 6. Attached PrivateDesktop replacement emits one-shot private replacement notice once.
+    let pdir = TempDir0700::new();
+    let psock = pdir.path().join("control.sock");
+    let plistener = UnixListener::bind(&psock).unwrap();
+    let phandle = std::thread::spawn(move || {
+        for stream in plistener.incoming() {
+            let Ok(mut s) = stream else { break };
+            let mut body = Vec::new();
+            if s.read_to_end(&mut body).unwrap_or(0) == 0 {
+                break;
+            }
+            let args: Vec<String> = serde_json::from_slice(&body).unwrap();
+            if args[0] == "info" {
+                write!(s, "+{}", json!({"backend":"sway","width":320,"height":200})).unwrap();
+            } else {
+                write!(s, "+OK\n").unwrap();
+            }
+        }
+    });
+    let pdesk = Arc::new(PrivateDesktop::open(pdir.path()).unwrap());
+    let pserver = CuaServer::new(pdesk, 80);
+    drop(UnixStream::connect(&psock).unwrap());
+    phandle.join().unwrap();
+    std::fs::remove_file(&psock).unwrap();
+    let _preplaced = UnixListener::bind(&psock).unwrap();
+
+    let perr1 = call(&pserver, "get_focused", json!({})).await.unwrap_err();
+    assert!(
+        perr1.message.contains("Private desktop replaced. Reconnect MCP to the intended session."),
+        "{}",
+        perr1.message
+    );
+    let perr2 = call(&pserver, "get_focused", json!({})).await.unwrap_err();
+    assert!(
+        !perr2.message.contains("Reconnect MCP to the intended session."),
+        "private notice must fire only once: {}",
+        perr2.message
+    );
+}
