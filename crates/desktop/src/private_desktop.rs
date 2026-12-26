@@ -1,11 +1,12 @@
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::{SocketAddr, UnixStream};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::screencopy::{self, Frame};
@@ -14,6 +15,7 @@ use kmscua::{
     sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply, Request, Status,
 };
 use kmscua_pixels::{finish, Shot};
+use rustix::fs::{open, openat, statat, AtFlags, FileType, Mode, OFlags};
 use serde_json::json;
 
 use crate::backend::Backend;
@@ -21,9 +23,53 @@ use crate::handedness::Handedness;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn validate_private_dir_ancestors(raw: &Path, uid: u32) -> Result<PathBuf> {
+    ensure!(!raw.as_os_str().is_empty(), "empty private session directory");
+    for comp in raw.components() {
+        ensure!(!matches!(comp, Component::ParentDir), "dot-dot traversal refused in {}", raw.display());
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir().context("resolve current directory")?.join(raw)
+    };
+    let mut cleaned = PathBuf::from("/");
+    let comps: Vec<_> =
+        abs.components().filter(|c| !matches!(c, Component::RootDir | Component::CurDir)).collect();
+    for (i, comp) in comps.iter().enumerate() {
+        cleaned.push(comp.as_os_str());
+        let is_leaf = i + 1 == comps.len();
+        let meta = cleaned
+            .symlink_metadata()
+            .with_context(|| format!("inspect private session path {}", cleaned.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "symlink component refused in private session path {}",
+            cleaned.display()
+        );
+        ensure!(meta.is_dir(), "expected a directory at {}", cleaned.display());
+        if !is_leaf {
+            ensure!(
+                meta.uid() == 0 || meta.uid() == uid,
+                "untrusted ancestor owner on {}",
+                cleaned.display()
+            );
+            ensure!(
+                (meta.mode() & 0o022) == 0 || (meta.mode() & 0o1000) != 0,
+                "writable non-sticky ancestor refused on {}",
+                cleaned.display()
+            );
+        }
+    }
+    Ok(cleaned)
+}
+
 pub struct PrivateDesktop {
     dir: PathBuf,
-    inode: u64,
+    dir_pin: Arc<File>,
+    sock_pin: Arc<File>,
+    sock_id: (u64, u64),
+    uid: u32,
     region: Rect,
     tablet: bool,
     pointer: Mutex<(i32, i32)>,
@@ -33,23 +79,55 @@ pub struct PrivateDesktop {
 
 impl PrivateDesktop {
     pub fn open(dir: &Path) -> Result<Self> {
-        let metadata = dir
-            .symlink_metadata()
-            .with_context(|| format!("inspect private session dir {}", dir.display()))?;
+        let uid = std::fs::metadata("/proc/self")?.uid();
+        let dir = validate_private_dir_ancestors(dir, uid)?;
+        let sock_path = dir.join("control.sock");
+        SocketAddr::from_pathname(&sock_path).map_err(|e| {
+            anyhow::anyhow!("invalid private control socket path {}: {e}", sock_path.display())
+        })?;
+        SocketAddr::from_pathname(dir.join("preview.sock"))
+            .map_err(|e| anyhow::anyhow!("private session directory path too long: {e}"))?;
+
+        let dir_fd = open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("open private session dir {}", dir.display()))?;
+        let dir_pin = Arc::new(File::from(dir_fd));
+        let metadata =
+            dir_pin.metadata().with_context(|| format!("inspect private session dir {}", dir.display()))?;
         ensure!(
-            metadata.is_dir()
-                && metadata.mode() & 0o077 == 0
-                && metadata.uid() == std::fs::metadata("/proc/self")?.uid(),
+            metadata.is_dir() && metadata.mode() & 0o077 == 0 && metadata.uid() == uid,
             "expected your own private session directory (mode 0700)"
         );
-        let sock_path = dir.join("control.sock");
-        let inode = sock_path
-            .symlink_metadata()
-            .with_context(|| format!("private control socket missing at {}", sock_path.display()))?
-            .ino();
+        let path_meta = dir.symlink_metadata()?;
+        ensure!(
+            (path_meta.dev(), path_meta.ino()) == (metadata.dev(), metadata.ino()),
+            "private session directory changed during open"
+        );
+
+        let sock_fd = openat(
+            &dir_pin,
+            "control.sock",
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("private control socket missing at {}", sock_path.display()))?;
+        let sock_pin = Arc::new(File::from(sock_fd));
+        let sock_meta = sock_pin.metadata()?;
+        ensure!(
+            sock_meta.file_type().is_socket() && sock_meta.uid() == uid,
+            "expected your own private control socket at {}",
+            sock_path.display()
+        );
+        let sock_id = (sock_meta.dev(), sock_meta.ino());
         let mut session = Self {
-            dir: dir.to_owned(),
-            inode,
+            dir,
+            dir_pin,
+            sock_pin,
+            sock_id,
+            uid,
             region: Rect { x: 0, y: 0, width: 0, height: 0 },
             tablet: false,
             pointer: Mutex::new((0, 0)),
@@ -81,21 +159,42 @@ impl PrivateDesktop {
         self.region
     }
 
+    fn verify_socket(&self) -> Result<()> {
+        let dir_meta = self.dir.symlink_metadata().context("private session replaced")?;
+        let pinned_dir = self.dir_pin.metadata()?;
+        ensure!(
+            dir_meta.is_dir() && (dir_meta.dev(), dir_meta.ino()) == (pinned_dir.dev(), pinned_dir.ino()),
+            "private session replaced"
+        );
+        let cur = statat(&self.dir_pin, "control.sock", AtFlags::SYMLINK_NOFOLLOW)
+            .context("private session replaced")?;
+        ensure!(
+            FileType::from_raw_mode(cur.st_mode) == FileType::Socket
+                && cur.st_uid == self.uid
+                && (cur.st_dev as u64, cur.st_ino as u64) == self.sock_id,
+            "private session replaced"
+        );
+        let _keep_open = &self.sock_pin;
+        Ok(())
+    }
+
     fn request(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         self.request_with_timeout(args, limit, DEFAULT_TIMEOUT)
     }
 
     fn request_with_timeout(&self, args: &[&str], limit: u64, timeout: Duration) -> Result<Vec<u8>> {
         let path = self.dir.join("control.sock");
-        ensure!(path.symlink_metadata()?.ino() == self.inode, "private session replaced");
+        self.verify_socket()?;
         let mut conn = UnixStream::connect(&path)
             .with_context(|| format!("connect to private desktop at {}", path.display()))?;
+        self.verify_socket()?;
         conn.set_read_timeout(Some(timeout))?;
         conn.set_write_timeout(Some(timeout))?;
         conn.write_all(&serde_json::to_vec(args)?)?;
         conn.shutdown(Shutdown::Write)?;
         let mut status = [0u8; 1];
         conn.read_exact(&mut status)?;
+        self.verify_socket()?;
         if status != *b"+" {
             let mut detail = Vec::new();
             let _ = conn.take(512).read_to_end(&mut detail);
@@ -121,7 +220,25 @@ impl PrivateDesktop {
         let path = self.request(&["screencopy"], 108)?;
         let path = Path::new(std::ffi::OsStr::from_bytes(&path));
         ensure!(path.is_absolute(), "expected a private Wayland socket");
+        SocketAddr::from_pathname(path)
+            .map_err(|e| anyhow::anyhow!("invalid private Wayland socket {}: {e}", path.display()))?;
+        let wl_pin = File::from(
+            open(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+                .with_context(|| format!("inspect private Wayland socket {}", path.display()))?,
+        );
+        let wl_meta = wl_pin.metadata()?;
+        ensure!(
+            wl_meta.file_type().is_socket() && wl_meta.uid() == self.uid,
+            "expected an owned private Wayland socket at {}",
+            path.display()
+        );
         let socket = UnixStream::connect(path)?;
+        let after = path.symlink_metadata()?;
+        ensure!(
+            after.file_type().is_socket() && (after.dev(), after.ino()) == (wl_meta.dev(), wl_meta.ino()),
+            "private Wayland socket changed during connect"
+        );
+        self.verify_socket()?;
         screencopy::capture(socket, r, cursor, Instant::now() + DEFAULT_TIMEOUT)
     }
 
@@ -293,7 +410,10 @@ impl Backend for PrivateDesktop {
     fn call(&self, req: &Request) -> Result<Reply> {
         self.requests_served.fetch_add(1, Ordering::Relaxed);
         match req {
-            Request::Ping => Ok(Reply::ok(json!({}), Vec::new())),
+            Request::Ping => {
+                self.verify_socket()?;
+                Ok(Reply::ok(json!({}), Vec::new()))
+            }
             Request::Status => Ok(Reply::ok(serde_json::to_value(self.status())?, Vec::new())),
             Request::Displays => Ok(Reply::ok(serde_json::to_value(vec![self.display_info()])?, Vec::new())),
             Request::Cursor => {
@@ -589,6 +709,41 @@ mod tests {
             commands,
             ["info", "move 50 30", "click 60 40 right 2", "type plain", "type héllo", "key ctrl+s", "focus"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_socket_rejects_symlinks_long_paths_and_replacement() -> Result<()> {
+        let mock = MockPrivate::start(false)?;
+        let desk = PrivateDesktop::open(mock.dir.path())?;
+
+        // Symlinked directory must be rejected.
+        let link_parent = tempfile::tempdir()?;
+        let sym = link_parent.path().join("sym");
+        std::os::unix::fs::symlink(mock.dir.path(), &sym)?;
+        let sym_err = PrivateDesktop::open(&sym).err().expect("symlink must fail").to_string();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+
+        // Overlong (>107B socket) directory must be rejected.
+        let long_parent =
+            tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+        let long_dir = long_parent.path().join("d".repeat(105));
+        std::fs::create_dir(&long_dir)?;
+        std::fs::set_permissions(&long_dir, std::fs::Permissions::from_mode(0o700))?;
+        assert!(PrivateDesktop::open(&long_dir).is_err());
+
+        // Stop MockPrivate's background listener with an empty wakeup before unlinking control.sock
+        // so MockPrivate::drop's join() does not block after the socket path is rebound.
+        drop(UnixStream::connect(&mock.dir.path().join("control.sock"))?);
+
+        // Replacing control.sock invalidates the held pin immediately before sending bytes.
+        let sock_path = mock.dir.path().join("control.sock");
+        std::fs::remove_file(&sock_path)?;
+        let _replacement = UnixListener::bind(&sock_path)?;
+        let err = desk.call(&Request::Ping).unwrap_err().to_string();
+        assert!(err.contains("private session replaced"), "{err}");
+        let move_err = desk.call(&Request::PointerMove { x: 1, y: 1 }).unwrap_err().to_string();
+        assert!(move_err.contains("private session replaced"), "{move_err}");
         Ok(())
     }
 }

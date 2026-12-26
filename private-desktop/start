@@ -18,6 +18,12 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from pointer import Pointer
+from session import (
+    allocate_runtime_and_home,
+    bind_pinned_socket,
+    build_guest_env,
+    open_session_dir,
+)
 from tablet import Tablet
 
 BUS = """<busconfig>
@@ -136,39 +142,43 @@ def serve_preview(listener, env):
             except (OSError, subprocess.SubprocessError):
                 pass
 
-def serve(server, preview, env, sway, bus, app, width, height, tablet):
+def query_sway(swaysock, kind):
+    opcode = {"get_outputs": 3, "get_tree": 4}[kind]
+    header = struct.Struct("=6sII")
+    with socket.socket(socket.AF_UNIX) as ipc:
+        ipc.settimeout(2)
+        ipc.connect(swaysock)
+        ipc.sendall(header.pack(b"i3-ipc", 0, opcode))
+        with ipc.makefile("rb") as stream:
+            magic, size, reply = header.unpack(stream.read(header.size))
+            if magic != b"i3-ipc" or reply != opcode or size > 8 << 20:
+                raise RuntimeError("invalid Sway reply")
+            return json.loads(stream.read(size))
+
+def check_geometry(swaysock, width, height):
+    outputs = query_sway(swaysock, "get_outputs")
+    rect = {"x": 0, "y": 0, "width": width, "height": height}
+    if (
+        len(outputs) != 1
+        or outputs[0].get("name") != "HEADLESS-1"
+        or not outputs[0].get("active", True)
+        or outputs[0].get("rect") != rect
+        or outputs[0].get("scale") != 1
+        or outputs[0].get("transform") != "normal"
+    ):
+        raise RuntimeError("unexpected private output geometry")
+
+def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer):
     def run(*cmd, data=None):
         return subprocess.run(
             cmd, input=data, capture_output=True, env=env, timeout=5, check=True
         ).stdout
 
     def query(kind):
-        opcode = {"get_outputs": 3, "get_tree": 4}[kind]
-        header = struct.Struct("=6sII")
-        with socket.socket(socket.AF_UNIX) as ipc:
-            ipc.settimeout(2)
-            ipc.connect(env["SWAYSOCK"])
-            ipc.sendall(header.pack(b"i3-ipc", 0, opcode))
-            with ipc.makefile("rb") as stream:
-                magic, size, reply = header.unpack(stream.read(header.size))
-                if magic != b"i3-ipc" or reply != opcode or size > 8 << 20:
-                    raise RuntimeError("invalid Sway reply")
-                return json.loads(stream.read(size))
+        return query_sway(env["SWAYSOCK"], kind)
 
     def geometry():
-        outputs = query("get_outputs")
-        rect = {"x": 0, "y": 0, "width": width, "height": height}
-        if (
-            len(outputs) != 1
-            or outputs[0]["name"] != "HEADLESS-1"
-            or outputs[0]["rect"] != rect
-            or outputs[0]["scale"] != 1
-            or outputs[0]["transform"] != "normal"
-        ):
-            raise RuntimeError("unexpected private output geometry")
-
-    geometry()
-    pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
+        check_geometry(env["SWAYSOCK"], width, height)
 
     def x11_focused():
         if "DISPLAY" not in env:
@@ -265,42 +275,25 @@ def main():
     if not (160 <= width <= 4096 and 120 <= height <= 4096):
         parser.error("size outside 160x120..4096x4096")
     os.umask(0o077)
-    directory = args.directory.absolute()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    mode = directory.lstat()
-    if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.getuid() or mode.st_mode & 0o077:
-        parser.error("session directory must be owned by you with mode 0700")
-    sock = directory / "control.sock"
+    try:
+        session_dir = open_session_dir(args.directory, create=True, lock=True)
+    except ValueError as error:
+        parser.error(str(error))
 
     with ExitStack() as resources:
-        server = resources.enter_context(socket.socket(socket.AF_UNIX))
-        server.bind(str(sock))
-        resources.callback(sock.unlink, missing_ok=True)
-        preview_path = directory / "preview.sock"
-        preview = resources.enter_context(socket.socket(socket.AF_UNIX))
-        preview.bind(str(preview_path))
-        resources.callback(preview_path.unlink, missing_ok=True)
-        runtime = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cua-", dir="/tmp")))
-        env = {k: os.environ[k] for k in ("PATH", "USER", "LANG", "LC_ALL", "TZ") if k in os.environ}
-        env.update(
-            HOME=str(runtime),
-            XDG_RUNTIME_DIR=str(runtime),
-            XDG_SESSION_TYPE="wayland",
-            XDG_CURRENT_DESKTOP="sway",
-            DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus",
-            GDK_BACKEND="wayland",
-            QT_QPA_PLATFORM="wayland",
-            MOZ_ENABLE_WAYLAND="1",
-            GSK_RENDERER="cairo",
-            GTK_A11Y="none",
-            WLR_BACKENDS="headless",
-            WLR_RENDERER="pixman",
-            WLR_HEADLESS_OUTPUTS="1",
-            WLR_LIBINPUT_NO_DEVICES="1",
-        )
+        resources.callback(session_dir.remove_empty_if_created)
+        server, control_pin = bind_pinned_socket(session_dir, "control.sock")
+        resources.enter_context(server)
+        resources.callback(control_pin.unlink_if_same)
+        preview, preview_pin = bind_pinned_socket(session_dir, "preview.sock")
+        resources.enter_context(preview)
+        resources.callback(preview_pin.unlink_if_same)
+        runtime_dir, home_dir = allocate_runtime_and_home()
+        resources.callback(runtime_dir.remove_tree_if_same)
+        resources.callback(home_dir.remove_tree_if_same)
+        runtime = runtime_dir.path
         local = Path(__file__).resolve().parent / ".deps/usr"
-        if local.is_dir():
-            env.update(PATH=f"{local}/bin:{env['PATH']}", LD_LIBRARY_PATH=str(local / "lib"))
+        env = build_guest_env(runtime=runtime, home=home_dir.path, local_deps=local)
         for tool in ("sway", "swaymsg", "grim", "wtype", "dbus-daemon"):
             if not shutil.which(tool, path=env["PATH"]):
                 parser.error(f"missing {tool} in PATH")
@@ -345,11 +338,16 @@ def main():
                 raise RuntimeError("private compositor or session bus failed at startup")
             displays = [p for p in runtime.glob("wayland-*") if p.is_socket()]
             if len(displays) == 1 and ipc.is_socket() and (runtime / "bus").is_socket():
-                break
+                try:
+                    check_geometry(str(ipc), width, height)
+                    break
+                except (OSError, RuntimeError, ValueError, struct.error):
+                    pass
             time.sleep(0.02)
         else:
             raise RuntimeError("private compositor startup timeout")
         env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
+        pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
         if args.xwayland:
             env["DISPLAY"] = xwayland_display(env, runtime)
             if shutil.which("xdotool", path=env["PATH"]):
@@ -357,7 +355,7 @@ def main():
             for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
                 del env[key]
         app = launch(*sys.argv[split + 1 :])
-        return serve(server, preview, env, sway, bus, app, width, height, tablet)
+        return serve(server, preview, env, sway, bus, app, width, height, tablet, pointer)
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

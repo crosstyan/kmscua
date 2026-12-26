@@ -202,9 +202,17 @@ def test(directory, tablet, xwayland):
         guest = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         env = dict(s.split(b"=", 1) for s in guest if b"=" in s)
         runtime = Path(os.fsdecode(env[b"XDG_RUNTIME_DIR"]))
-        assert runtime.parent == Path("/tmp") and runtime.name.startswith("cua-")
+        home = Path(os.fsdecode(env[b"HOME"]))
+        valid_runtime_parents = {Path("/tmp")}
+        xdg_env = os.environ.get("XDG_RUNTIME_DIR")
+        if xdg_env and Path(xdg_env).is_dir():
+            valid_runtime_parents.add(Path(xdg_env))
+        assert runtime.parent in valid_runtime_parents and runtime.name.startswith("cua-")
+        assert home.parent == Path("/tmp") and home.name.startswith("cua-home-") and home != runtime
         assert Path(os.fsdecode(env[b"WAYLAND_DISPLAY"])).parent == runtime
         assert env[b"DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={runtime}/bus".encode()
+        assert env[b"GTK_USE_PORTAL"] == b"0"
+        assert b"XDG_CURRENT_DESKTOP" not in env
         assert b"WAYLAND_SOCKET" not in env and b"XAUTHORITY" not in env
         assert b"KMSCUA_TABLET_FD" not in env and b"LD_PRELOAD" not in env
         if xwayland:
@@ -258,9 +266,12 @@ def test(directory, tablet, xwayland):
     assert not (directory / "control.sock").exists()
     assert not (directory / "preview.sock").exists()
     assert not runtime.exists()
+    assert not home.exists()
     assert not Path(f"/proc/{pid}").exists()
     control("info", fail=True)
     print("Passed: private sockets, focus guard, PNG, typing, pointer, bounds and teardown")
+
+    check_path_and_pin_safety(cmd, launch_env)
 
     if tablet and cua and find_spec("PyQt6"):
         probe = subprocess.Popen([*cmd, sys.executable, HERE / "tablet_probe.py"], env=launch_env)
@@ -280,6 +291,91 @@ def test(directory, tablet, xwayland):
             probe.terminate()
             probe.wait(timeout=6)
         print("Passed: scaled MCP pen pressure, tilt, release and eraser in Qt")
+
+def check_path_and_pin_safety(base_cmd, base_env):
+    # 1. Overlong >107B socket path is rejected upfront without publishing anything.
+    with tempfile.TemporaryDirectory(prefix="cua-long-") as parent:
+        deep = Path(parent) / ("d" * 105)
+        r = subprocess.run(
+            [HERE / "start", deep, "--", "true"],
+            env=base_env,
+            capture_output=True,
+            timeout=5,
+        )
+        assert r.returncode != 0 and b"107" in r.stderr, r.stderr
+        assert not deep.exists()
+
+    # 2. Foreign regular file at control.sock is never overwritten or deleted.
+    with tempfile.TemporaryDirectory() as foreign_dir:
+        fdir = Path(foreign_dir)
+        keep = fdir / "control.sock"
+        keep.write_bytes(b"do-not-delete")
+        r = subprocess.run(
+            [HERE / "start", fdir, "--", "true"],
+            env=base_env,
+            capture_output=True,
+            timeout=5,
+        )
+        assert r.returncode != 0, r
+        assert keep.read_bytes() == b"do-not-delete"
+
+    # 3. Symlink session directory is rejected.
+    with tempfile.TemporaryDirectory() as real_dir, tempfile.TemporaryDirectory() as link_parent:
+        link = Path(link_parent) / "sym"
+        link.symlink_to(real_dir)
+        r = subprocess.run(
+            [HERE / "start", link, "--", "true"],
+            env=base_env,
+            capture_output=True,
+            timeout=5,
+        )
+        assert r.returncode != 0 and b"symlink" in r.stderr, r.stderr
+
+    # 4. Unusable XDG_RUNTIME_DIR (bad mode, missing, overlong) falls back cleanly to /tmp/cua-rt-*.
+    with tempfile.TemporaryDirectory() as bad_xdg, tempfile.TemporaryDirectory() as sdir:
+        os.chmod(bad_xdg, 0o755)
+        env = dict(base_env, XDG_RUNTIME_DIR=bad_xdg, TMUX="/tmp/tmux-1000/default,1,0", XDG_CURRENT_DESKTOP="GNOME")
+        p = subprocess.Popen([HERE / "start", sdir, "--size", "640x480", "--", HERE / "demo"], env=env)
+        try:
+            subprocess.run([HERE / "control", sdir, "wait"], check=True, capture_output=True, timeout=10)
+            # Duplicate start on the locked directory fails without unlinking live sockets.
+            dup = subprocess.run(
+                [HERE / "start", sdir, "--", "true"],
+                env=env,
+                capture_output=True,
+                timeout=5,
+            )
+            assert dup.returncode != 0 and b"already in use" in dup.stderr, dup.stderr
+            focus = None
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                row = json.loads(subprocess.check_output([HERE / "control", sdir, "focus"], timeout=5))
+                if row.get("pid"):
+                    focus = row
+                    break
+                time.sleep(0.02)
+            assert focus is not None
+            guest_raw = Path(f"/proc/{focus['pid']}/environ").read_bytes().split(b"\0")
+            guest_env = dict(s.split(b"=", 1) for s in guest_raw if b"=" in s)
+            rt = Path(os.fsdecode(guest_env[b"XDG_RUNTIME_DIR"]))
+            assert rt.parent == Path("/tmp") and rt.name.startswith("cua-rt-"), rt
+            assert b"TMUX" not in guest_env and b"XDG_CURRENT_DESKTOP" not in guest_env
+
+            # Replace control.sock externally before teardown: exiting start must NOT delete replacement!
+            sock_path = Path(sdir) / "control.sock"
+            sock_path.unlink()
+            replacement = socket.socket(socket.AF_UNIX)
+            replacement.bind(str(sock_path))
+            rep_ino = sock_path.lstat().st_ino
+        finally:
+            p.terminate()
+            p.wait(timeout=6)
+        try:
+            assert sock_path.exists() and sock_path.lstat().st_ino == rep_ino
+        finally:
+            replacement.close()
+            sock_path.unlink(missing_ok=True)
+    print("Passed: directory flock, SUN_LEN check, XDG fallback and pinned socket preservation")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")
