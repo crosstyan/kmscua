@@ -3,6 +3,7 @@
 | Owner | Event | Transition |
 |---|---|---|
 | [MCP](../crates/cua/src/mcp.rs) | Connect, select display, refresh | Awaiting frame → ready only after valid capture. Failure leaves coordinates unavailable |
+| [MCP](../crates/cua/src/mcp.rs) | Endpoint socket replacement (`O_PATH` pin) | Invalidate view → reset `SessionPolicy` and handedness → retire prior raw button hold without cross-daemon release → append one-shot turnover notice |
 | [MCP](../crates/cua/src/mcp.rs) | Zoom or wait region | Read current view. Zoom preserves it. A full result replaces it |
 | [Batch](../crates/cua/src/mcp/sky.rs) | Next action | Run in order under one tool dispatch lock. First error ends batch |
 | [X11](../crates/desktop/src/x11.rs) | Attach | One explicit server and fixed MIT-SHM mapping per session. Connection loss is terminal |
@@ -31,6 +32,7 @@
 |---|---|
 | Read and write access to `/dev/udmabuf` | `cargo test --locked -p kmscua --features linear -- --ignored` |
 | Wayland keyboard | `cargo test --locked -p kmscua-desktop --features wayland-keymap -- --ignored` |
+| Headed Chrome/Chromium zero-port CDP pipe | `KMSCUA_TEST_CUA=target/debug/cua private-desktop/smoke --chrome` |
 
 ```sh
 cargo test --locked --workspace --all-features

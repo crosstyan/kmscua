@@ -996,10 +996,37 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
                 p3.wait()
     print("Passed: --mcp owner mode, discover preflight, clean stdout, concurrent isolation and crash cleanup")
 
+def check_chrome_pipe_probe(xwayland):
+    subprocess.run([sys.executable, HERE / "chrome_probe.py", "--self-test"], check=True, timeout=15)
+    cua = os.environ.get("KMSCUA_TEST_CUA")
+    launch_env = dict(
+        os.environ,
+        WAYLAND_DISPLAY="/invalid/display",
+        DISPLAY=":999",
+        WAYLAND_SOCKET="123",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus",
+    )
+    with tempfile.TemporaryDirectory() as sdir:
+        cmd = [HERE / "start", sdir, "--size", "960x720"]
+        if xwayland:
+            cmd.append("--xwayland")
+        cmd.extend(["--", sys.executable, HERE / "chrome_probe.py", "--session", sdir])
+        if cua:
+            cmd.extend(["--cua", str(Path(cua).resolve())])
+        out = subprocess.run(cmd, env=launch_env, capture_output=True, text=True, timeout=40)
+        assert out.returncode == 0, f"chrome_probe failed ({out.returncode}):\nstdout={out.stdout}\nstderr={out.stderr}"
+        summary = json.loads(out.stdout.strip().splitlines()[-1])
+        assert summary["ok"] is True and summary["clicked"]["isTrusted"] is True, summary
+        assert summary["clicked"]["count"] == 1, summary
+    print("Passed: zero-port Chrome CDP-pipe 2x rAF pacing and real private-desktop isTrusted click")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")
     parser.add_argument("--tablet", action="store_true", help="test the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="run the GTK fixture on private X11")
+    parser.add_argument("--chrome", action="store_true", help="run the opt-in zero-port Chrome CDP-pipe click probe")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         test(Path(directory), args.tablet, args.xwayland)
+    if args.chrome:
+        check_chrome_pipe_probe(args.xwayland)

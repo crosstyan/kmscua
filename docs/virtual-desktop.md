@@ -13,7 +13,7 @@ Use this for DRM capture, udev input routing and long-running compositor tests. 
 
 ## Setup
 
-[Install the physical daemon](../README.md#physical-kms) first. The [virtual installer](../packaging/virtual/install.sh) loads vkms at boot, installs udev rules and enables two services. Without a packaged module it builds an out-of-tree module targeting [Jetson L4T](../kernel/vkms/fetch.sh). Check kernel and DRM header compatibility first.
+[Install the physical daemon](../README.md#physical-kms) first. Pin `--device /dev/dri/by-path/...` on physical `cuad.service` when `vkms` is loaded at boot (default `cuad` auto-detect also prefers active non-`vkms` cards when `--device` and `--seat` are both unset). The [virtual installer](../packaging/virtual/install.sh) loads vkms at boot, installs udev rules and enables two services. Without a packaged module it builds an out-of-tree module targeting [Jetson L4T](../kernel/vkms/fetch.sh). Check kernel and DRM header compatibility first.
 
 ```sh
 packaging/virtual/install.sh
@@ -27,16 +27,32 @@ On Jetson L4T 5.15.148 with the DRM 5.18 backport, use `packaging/virtual/instal
 Keep the user's `XDG_RUNTIME_DIR`. Set both sockets explicitly for the client and harness.
 
 ```sh
-unset KMSCUA_PRIVATE DISPLAY SWAYSOCK
+unset KMSCUA_PRIVATE DISPLAY XAUTHORITY WAYLAND_SOCKET SWAYSOCK
 export WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0
 export KMSCUA_SOCKET=/run/kmscua-virtual/cuad/cuad.sock
 weston-terminal &
+cua status
 cua displays
 cua screenshot -o virtual.png
 codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" --env KMSCUA_SOCKET="$KMSCUA_SOCKET" -- /usr/local/bin/cua mcp
 ```
 
-**Verify `Virtual-1` and the terminal before sending input.** Session D-Bus and AT-SPI can still report GNOME focus. The tested NVIDIA Weston build lacks Xwayland. The vkms cursor plane and pen delivery are unverified here.
+**Verify `seat-kmscua` and `Virtual-1` before sending input.** `SessionPolicy` automatically isolates `cua` on non-`seat0` daemons from ambient `seat0` GNOME D-Bus, handedness and AT-SPI. The tested NVIDIA Weston build lacks Xwayland. The vkms cursor plane and pen delivery are unverified here.
+
+### Browser profiles on a shared account
+
+Because `seat-kmscua` shares the Unix user's `$HOME`, launching Chrome or Chromium without a dedicated `--user-data-dir` forwards URLs to an existing `seat0` browser via `SingletonSocket` (and over SSH `XDG_SESSION_TYPE=tty` prevents automatic Wayland selection). Allocate one `0700` profile directory per independent browser session and isolate its session bus with `dbus-run-session --`:
+
+```sh
+profile=$(umask 077 && mktemp -d)
+env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u CHROME_USER_DATA_DIR \
+    WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0 \
+    dbus-run-session -- google-chrome-stable --ozone-platform=wayland \
+    --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+    --start-maximized about:blank </dev/null >&2 &
+```
+
+Remove `"$profile"` only after its browser process tree has exited. On Ubuntu 24.04+ with AppArmor unprivileged user-namespace restrictions, inspect kernel audit denials for the packaged browser executable and review a package-scoped AppArmor profile granting `userns` rather than disabling AppArmor globally or passing `--no-sandbox`.
 
 ## Stop
 

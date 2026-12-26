@@ -1,0 +1,4 @@
+interface:
+  display_name: "kmscua"
+  short_description: "Inspect and control a local or remote Linux desktop"
+  default_prompt: "Use $kmscua to check the requested desktop and verify a visible action."

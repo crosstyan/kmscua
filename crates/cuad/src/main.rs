@@ -71,8 +71,9 @@ fn main() -> Result<()> {
     let args = Args::parse();
     log::info!("cuad {}", env!("KMSCUA_BUILD"));
 
-    let mut capture = capture::Capturer::open(args.device.clone(), args.crtc, args.helper.clone())
-        .context("open DRM capture")?;
+    let mut capture =
+        capture::Capturer::open(args.device.clone(), args.crtc, args.helper.clone(), args.seat.as_deref())
+            .context("open DRM capture")?;
     match server::load_layout(&args.layout_file) {
         Ok(Some(monitors)) => match capture.set_layout(monitors) {
             Ok(_) => log::info!("layout restored from {}", args.layout_file.display()),

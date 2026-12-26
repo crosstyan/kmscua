@@ -16,10 +16,11 @@ kmscua = { path = "../kmscua/crates/kms" }
 
 | Operation | Client API |
 |---|---|
-| Connect | `Client::from_env()` reads `KMSCUA_SOCKET`, default `/run/kmscua/cuad.sock` |
-| Geometry | `client.status()?` |
+| Connect | `Client::from_env()` reads `KMSCUA_SOCKET`, default `/run/kmscua/cuad.sock`; `client.with_expected_socket(pin)` pins `(dev, ino)` |
+| Geometry | `client.status()?` (includes `layout_rev` and `seat`) |
 | Single image | `client.call(&Request::Screenshot { … })?` → PNG or JPEG |
-| Input | `client.call(&Request::…)?` |
+| Guarded input | `client.call(&Request::Guarded { layout_rev, action })?`, `Request::InputIdle`, `Request::ReleaseAll` |
+| Cancellable call | `client.call_cancellable(&req, &cancel)?` via `CancelHandle` |
 | Human activity | `client.activity_watch()?` → dedicated connection |
 | Recorder or video source | `client.stream(fps)?` → primary scanout only |
 
@@ -33,7 +34,7 @@ cargo run --locked -p kmscua --example frames
 
 | Step | Contract |
 |---|---|
-| Grant | Socket access and `cuad --stream-user USER` or `KMSCUA_STREAM_USER=USER`. Disabled by default. Trust this UID with the full primary buffer, including other windows |
+| Grant | Socket access plus either least-privilege `cuad --stream-only-user USER` (`KMSCUA_STREAM_ONLY_USER=USER`, restricted to `Ping`, `Status`, `Displays`, `Cursor` and `Stream` via `SO_PEERCRED`) or full `cuad --stream-user USER` (`KMSCUA_STREAM_USER=USER`). Disabled by default. Trust this UID with the full primary buffer, including other windows |
 | Start | Up to four independent clients, 1–60 fps each. First successful export completes the handshake |
 | Receive | `let frame = stream.next_frame()?;` One fresh `SCM_RIGHTS` descriptor per frame, even for a reused framebuffer ID |
 | Inspect | `frame.header` carries sequence, capture time in µs since daemon start, layout revision, region, render node, fourcc, modifier, planes, offsets and pitches |

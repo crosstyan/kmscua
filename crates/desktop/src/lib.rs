@@ -374,8 +374,8 @@ pub fn doctor(c: &Client) -> Doctor {
         if !d.cursor_supported {
             notes.push("cursor plane not readable: screenshots will not show the pointer".into());
         }
-        if d.displays.iter().all(|d| !d.active) {
-            notes.push("no active display: outputs are blanked, try `cua wake`".into());
+        if d.displays.iter().all(|d| !d.active) || d.layout_rev == 0 {
+            notes.push("display unverified or blanked (layout_rev=0): try `cua wake`".into());
         }
         let active = d.displays.iter().filter(|d| d.active).count();
         if active > 1 && d.layout.is_none() {
@@ -408,4 +408,54 @@ fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
         .unwrap_or(false)
+}
+
+#[test]
+fn doctor_flags_zero_layout_rev_when_dpms_blanking_leaves_cached_display_active() {
+    use kmscua::{read_json_frame, write_frame, DisplayInfo, Header, Rect};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("cuad.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_json_frame(&mut stream).unwrap();
+        let status = Status {
+            layout_rev: 0,
+            seat: Some("seat0".into()),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build_id: env!("KMSCUA_BUILD_ID").into(),
+            build: env!("KMSCUA_BUILD").into(),
+            uptime_s: 12,
+            gpu_driver: Some("nvidia-drm".into()),
+            displays: vec![DisplayInfo {
+                name: "DP-1".into(),
+                crtc_id: 1,
+                connector_id: 1,
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 60,
+                active: true,
+                primary: true,
+                desktop: Some(Rect { x: 0, y: 0, width: 2560, height: 1440 }),
+                scale: 1.0,
+            }],
+            desktop: Rect { x: 0, y: 0, width: 2560, height: 1440 },
+            layout: None,
+            pointer_device: "kmscua absolute pointer".into(),
+            keyboard_device: "kmscua keyboard".into(),
+            pen_device: String::new(),
+            cursor_supported: true,
+            requests_served: 1,
+        };
+        let header = Header { ok: true, error: None, data: serde_json::to_value(status).unwrap(), bytes: 0 };
+        write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &[]).unwrap();
+    });
+
+    let doc = doctor(&Client::new(&sock));
+    handle.join().unwrap();
+    assert!(doc.notes.iter().any(|n| n.contains("cua wake")), "{:?}", doc.notes);
 }

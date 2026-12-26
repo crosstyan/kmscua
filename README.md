@@ -66,11 +66,22 @@ rmdir "$session"
 
 ### Xvfb
 
-Requires Xvfb with MIT-SHM 1.2 and XTEST, `xvfb-run` and `xauth`. The wrapper owns the server. Replace `xterm` with the app to run. Keep its output off MCP stdout.
+Requires Xvfb with MIT-SHM 1.2 and XTEST, `xvfb-run` and `xauth`. The wrapper owns the server. Replace `xterm` with the app to run. Keep its output off MCP stdout. Clear Wayland and backend selector variables so toolkits and Chromium do not escape onto a live Wayland session.
 
 ```sh
-codex mcp add x11 -- xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
-    sh -c 'unset WAYLAND_DISPLAY; xterm </dev/null >&2 & exec "$1" --x11 env mcp' sh "$PWD/target/release/cua"
+codex mcp add x11 -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET \
+    xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
+    sh -c 'xterm </dev/null >&2 & exec "$1" --x11 env mcp' sh "$PWD/target/release/cua"
+```
+
+When running Chrome or Chromium under Xvfb while sharing an account with a personal session, allocate a fresh `0700` `--user-data-dir`, clear `CHROME_USER_DATA_DIR`, wrap the browser in `dbus-run-session --`, and force `--ozone-platform=x11`:
+
+```sh
+profile=$(umask 077 && mktemp -d)
+env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u CHROME_USER_DATA_DIR \
+    dbus-run-session -- google-chrome-stable --ozone-platform=x11 \
+    --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+    --window-position=0,0 --window-size=1280,720 about:blank </dev/null >&2 &
 ```
 
 | Target | Lifetime |
@@ -142,6 +153,7 @@ git submodule update --init
 cargo test --workspace --locked
 cargo build --locked -p cua
 KMSCUA_TEST_CUA=target/debug/cua private-desktop/smoke
+KMSCUA_TEST_CUA=target/debug/cua private-desktop/smoke --chrome
 ```
 
 [State transitions](docs/states.md) · [Tool comparisons](docs/vendor-tool-shapes.md) · [Capture measurements](docs/prior-art.md) · [MIT](LICENSE) · [libdrmtap](LICENSE.libdrmtap)

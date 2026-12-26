@@ -56,10 +56,70 @@ pub struct Capturer {
     motion: MotionTracker,
 }
 
+fn pick_preferred_card<T>(
+    candidates: impl IntoIterator<Item = T>,
+    mut inspect: impl FnMut(&T) -> Option<(bool, Option<String>)>,
+) -> Option<T> {
+    let mut fallback = None;
+    for candidate in candidates {
+        let Some((active, driver)) = inspect(&candidate) else {
+            continue;
+        };
+        if !active {
+            continue;
+        }
+        if driver.as_deref() != Some("vkms") {
+            return Some(candidate);
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate);
+        }
+    }
+    fallback
+}
+
+fn auto_select_physical_card(only_crtc: u32, helper: &Option<String>) -> Option<String> {
+    let entries = std::fs::read_dir("/dev/dri").ok()?;
+    let mut cards: Vec<(u32, String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let idx: u32 = s.strip_prefix("card")?.parse().ok()?;
+            Some((idx, e.path().to_string_lossy().into_owned()))
+        })
+        .collect();
+    cards.sort_by_key(|(idx, _)| *idx);
+    pick_preferred_card(cards.into_iter().map(|(_, path)| path), |path| {
+        let cfg = Config {
+            device_path: Some(path.clone()),
+            crtc_id: only_crtc,
+            helper_path: helper.clone(),
+            debug: false,
+        };
+        let mut tap = DrmTap::open(Some(cfg)).ok()?;
+        let driver = tap.gpu_driver();
+        let listed = tap.list_displays().ok()?;
+        let active =
+            listed.iter().any(|d| d.active && d.crtc_id != 0 && (only_crtc == 0 || d.crtc_id == only_crtc));
+        Some((active, driver))
+    })
+}
+
 impl Capturer {
-    pub fn open(device: Option<String>, crtc_id: u32, helper: Option<String>) -> Result<Self> {
+    pub fn open(
+        device: Option<String>,
+        crtc_id: u32,
+        helper: Option<String>,
+        seat: Option<&str>,
+    ) -> Result<Self> {
+        let resolved_device = match device {
+            Some(dev) => Some(dev),
+            None if seat.is_none() => auto_select_physical_card(crtc_id, &helper),
+            None => None,
+        };
         let mut s = Self {
-            device,
+            device: resolved_device,
             helper,
             only_crtc: crtc_id,
             retry_hotplug: false,
@@ -714,5 +774,24 @@ mod tests {
         assert_eq!(out.get_pixel(2, 1).0, [4, 5, 6, 255]);
         assert_eq!(out.get_pixel(3, 2).0, [28, 29, 30, 255]);
         assert_eq!(out.get_pixel(2, 0).0, [0; 4]);
+    }
+
+    #[test]
+    fn default_card_selection_prefers_active_physical_gpu_over_vkms() {
+        let cards = vec![
+            ("/dev/dri/card0", Some((true, Some("vkms".to_string())))),
+            ("/dev/dri/card1", Some((false, Some("nvidia-drm".to_string())))),
+            ("/dev/dri/card2", Some((true, Some("nvidia-drm".to_string())))),
+        ];
+        let chosen = pick_preferred_card(0..cards.len(), |&i| cards[i].1.clone());
+        assert_eq!(cards[chosen.unwrap()].0, "/dev/dri/card2");
+
+        // Falls back to vkms when vkms is the only active DRM card on the host.
+        let vkms_only = vec![
+            ("/dev/dri/card0", Some((true, Some("vkms".to_string())))),
+            ("/dev/dri/card1", Some((false, Some("i915".to_string())))),
+        ];
+        let fallback = pick_preferred_card(0..vkms_only.len(), |&i| vkms_only[i].1.clone());
+        assert_eq!(vkms_only[fallback.unwrap()].0, "/dev/dri/card0");
     }
 }

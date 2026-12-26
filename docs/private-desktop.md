@@ -4,13 +4,15 @@
 
 | Resource | Scope |
 |---|---|
-| `--private DIR` or `KMSCUA_PRIVATE` | One headless Sway output, 1280×720 by default. Use an owned directory with mode 0700 |
-| `DIR/control.sock` | Capture and input. Anyone with access can control the app |
-| MCP and Rust capture | `zwlr_screencopy_manager_v1`, region-sized `wl_shm`. Restart the private launcher when upgrading from PNG-only sessions |
+| `--private DIR` or `KMSCUA_PRIVATE` | Attach `cua` to one headless Sway output, 1280×720 by default. Requires an owned directory with mode 0700 and no symlinks (`<=107` byte socket paths) |
+| `private-desktop/start DIR --mcp /ABS/CUA` | Ephemeral stdio MCP owner: locks `DIR`, binds pinned sockets, supervises `cua --private DIR mcp`, routes helper output to stderr, and tears down on stdin EOF or signal |
+| `--memory-max SIZE [--memory-swap-max SIZE]` | Optional transient `systemd-run --user --scope` cgroup v2 cap (e.g. `4G` / `0`), verified via `memory.max` before launch; `control DIR run` joins via `SO_PEERCRED`-verified leaf |
+| `DIR/control.sock` | Capture, input and read-only metadata (`info`, `app-env`, `windows`, `focus`, `screencopy`, `frame`). Held `O_PATH` pins reject replaced sockets |
+| MCP and Rust capture | `zwlr_screencopy_manager_v1`, region-sized `wl_shm`. Explicit `screenshot` appends an empty-screen hint when `windows` reports `0` |
 | `DIR/preview.sock` | Read-only frames. Anyone with access can see the app |
-| `HOME`, `XDG_RUNTIME_DIR`, session bus | Temporary (`XDG_RUNTIME_DIR` in `$XDG_RUNTIME_DIR/cua-*` or `/tmp/cua-rt-*`; `HOME` in `/tmp/cua-home-*`). Save outside the temporary home before quitting |
+| `HOME`, `XDG_RUNTIME_DIR`, session bus | Temporary and `flock`-locked (`XDG_RUNTIME_DIR` in `$XDG_RUNTIME_DIR/cua-*` or `/tmp/cua-rt-*`; `HOME` in `/tmp/cua-home-*` to avoid `/run/user/<uid>` tmpfs pressure). Save outside `HOME` before quitting |
 | Working directory, Unix account, files and network | Shared. Proxy variables omitted. Use a separate account, container or VM for untrusted apps |
-| `private-desktop/control DIR run -- PROGRAM [ARG...]` | Validate `DIR/control.sock`, fetch read-only `app-env` v1, and `exec` locally in the caller's working directory with sanitized guest environment |
+| `private-desktop/control DIR run -- PROGRAM [ARG...]` | Validate `DIR/control.sock`, fetch read-only `app-env` v1, join active memory scope if set, and `exec` locally in the caller's working directory with sanitized guest environment |
 | `--xwayland` | Private Xwayland. X11 keys via `xdotool`, Wayland via `wtype` |
 | `private-desktop/.deps/usr` | Optional local `bin` and `lib` search paths |
 
@@ -61,9 +63,14 @@ codex mcp add studio -- "$PWD/target/release/cua" --private "$session" mcp
 ```sh
 private-desktop/control "$session" info
 private-desktop/control "$session" app-env
+private-desktop/control "$session" windows
 private-desktop/control "$session" focus
 private-desktop/control "$session" frame > screen.png
 private-desktop/control "$session" run -- private-desktop/demo &
 ```
 
 `["guard","5","key","Return"]` requires Sway container 5 to have focus. Ordinary CLI and MCP actions target the seat directly. A full disconnect during a stroke cancels it and lifts the pen.
+
+## Opt-in browser pipe smoke
+
+`private-desktop/smoke --chrome` runs [`chrome_probe.py`](../private-desktop/chrome_probe.py) inside a fresh private Sway desktop using Chromium's zero-port `--remote-debugging-pipe` (FDs 3/4, fresh `--user-data-dir`, sandbox enabled), verifying two `requestAnimationFrame` ticks and a real private-desktop click (`event.isTrusted === true`).

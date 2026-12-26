@@ -6,14 +6,16 @@
 
 | Intent | MCP | Target |
 |---|---|---|
+| Preflight | `doctor` | Check capture, input, handedness, seat scope and clipboard paste |
 | Observe | `screenshot`, `switch_display` | Establish coordinates in the returned image |
-| Inspect | `zoom`, `get_focused` | Preserve the current coordinate system |
-| Click | `click {x, y, mouse_button?, click_count?}` | Current desktop |
-| Draw a straight line | `drag {from_x, from_y, to_x, to_y}` | Mouse |
+| Inspect | `zoom`, `get_focused`, `cursor_position` | Preserve the current coordinate system |
+| Point or click | `move {x, y}`, `click {x, y, mouse_button?, click_count?}` | Current desktop |
+| Draw or hold | `drag {from_x, from_y, to_x, to_y}`, `left_mouse_down`, `left_mouse_up` | Mouse (`left_mouse_*` omitted on backends without holds) |
 | Scroll | `scroll {x, y, scrollX?, scrollY?}` | Signed wheel ticks, positive right and down |
-| Edit | `press_key {key}`, `type_text {text}` | Focused application |
+| Edit | `press_key {key}`, `hold_key {text, duration}`, `type_text {text}` | Focused application (`hold_key` omitted on backends without holds) |
 | Paint | `pen_click`, [`pen_stroke`](../crates/cua/src/mcp/pen.rs) | Tablet pressure, tilt and eraser |
-| Sequence | `computer_batch {actions}` | Stop at first failure |
+| Synchronize | `wait {duration}`, `wait_for_change`, `wait_for_stable` | Wait or sample pixels, then capture a full screenshot |
+| Sequence | `computer_batch {actions}` | Stop at first failure or layout drift |
 
 `tools/list` reflects the selected backend. Selecting an output crops the screenshot. It leaves keyboard focus and seat routing unchanged.
 
