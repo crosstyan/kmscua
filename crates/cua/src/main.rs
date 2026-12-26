@@ -1,26 +1,74 @@
+mod lazy_private;
 mod mcp;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use kmscua::{Client, ImageFormat, Rect, Request, ScreenshotInfo};
 #[cfg(feature = "dbus")]
 use kmscua_desktop::layout;
 use kmscua_desktop::{private_desktop::PrivateDesktop, session::SessionPolicy, Backend};
+use lazy_private::{LazyPrivateBackend, LazyPrivateConfig};
 
 #[derive(Parser, Debug)]
 #[command(name = "cua", version = env!("KMSCUA_BUILD"), about)]
 struct Args {
-    #[arg(long, conflicts_with = "private", help = "cuad socket (or KMSCUA_SOCKET)")]
+    #[arg(
+        long,
+        conflicts_with_all = ["private", "private_lazy"],
+        help = "cuad socket (or KMSCUA_SOCKET)"
+    )]
     socket: Option<PathBuf>,
     #[cfg(feature = "x11")]
-    #[arg(long, conflicts_with_all = ["socket", "private"], value_name = "DISPLAY", help = "Attach to a single X screen by :N, or env for $DISPLAY")]
+    #[arg(
+        long,
+        conflicts_with_all = ["socket", "private", "private_lazy"],
+        value_name = "DISPLAY",
+        help = "Attach to a single X screen by :N, or env for $DISPLAY"
+    )]
     x11: Option<String>,
-    #[arg(long, env = "KMSCUA_PRIVATE", value_name = "DIR", help = "Use a private-desktop/start session")]
+    #[arg(
+        long,
+        env = "KMSCUA_PRIVATE",
+        conflicts_with = "private_lazy",
+        value_name = "DIR",
+        help = "Use a private-desktop/start session"
+    )]
     private: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with_all = ["socket", "private"],
+        help = "Launch an owned private Sway desktop lazily on the first MCP tool call"
+    )]
+    private_lazy: bool,
+    #[arg(
+        long,
+        requires = "private_lazy",
+        value_name = "WIDTHxHEIGHT",
+        help = "Lazy private desktop resolution (default 1280x720)"
+    )]
+    size: Option<String>,
+    #[arg(long, requires = "private_lazy", help = "Enable private Xwayland in --private-lazy mode")]
+    xwayland: bool,
+    #[arg(long, requires = "private_lazy", help = "Enable private wlroots tablet in --private-lazy mode")]
+    tablet: bool,
+    #[arg(
+        long,
+        requires = "private_lazy",
+        value_name = "SIZE",
+        help = "Optional cgroup v2 MemoryMax cap for --private-lazy (e.g. 512M or 4G)"
+    )]
+    memory_max: Option<String>,
+    #[arg(
+        long,
+        requires_all = ["private_lazy", "memory_max"],
+        value_name = "SIZE",
+        help = "Optional cgroup v2 MemorySwapMax cap for --private-lazy (0, MiB or GiB)"
+    )]
+    memory_swap_max: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -92,7 +140,29 @@ impl Args {
         if self.x11.is_some() {
             return false;
         }
-        self.private.is_none()
+        !self.private_lazy && self.private.is_none()
+    }
+
+    fn validate_before_runtime(&self) -> Result<Option<LazyPrivateConfig>> {
+        if let Cmd::Mcp { max_side: Some(0) } = &self.cmd {
+            bail!("--max-side must be > 0");
+        }
+        if !self.private_lazy {
+            return Ok(None);
+        }
+        ensure!(self.socket.is_none(), "--private-lazy cannot be combined with --socket");
+        ensure!(self.private.is_none(), "--private-lazy cannot be combined with --private or KMSCUA_PRIVATE");
+        #[cfg(feature = "x11")]
+        ensure!(self.x11.is_none(), "--private-lazy cannot be combined with --x11");
+        ensure!(matches!(self.cmd, Cmd::Mcp { .. }), "--private-lazy is only supported with `cua mcp`");
+        let cfg = LazyPrivateConfig::from_cli(
+            self.size.as_deref(),
+            self.xwayland,
+            self.tablet,
+            self.memory_max.as_deref(),
+            self.memory_swap_max.as_deref(),
+        )?;
+        Ok(Some(cfg))
     }
 }
 
@@ -112,6 +182,20 @@ fn main() -> Result<()> {
         .target(env_logger::Target::Stderr)
         .init();
     let args = Args::parse();
+    if let Some(lazy_cfg) = args.validate_before_runtime()? {
+        let Cmd::Mcp { max_side } = &args.cmd else {
+            unreachable!("validated --private-lazy requires Cmd::Mcp");
+        };
+        let lazy = Arc::new(LazyPrivateBackend::new(lazy_cfg));
+        let policy = SessionPolicy::resolve(&*lazy);
+        // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor or signal socketpair)
+        // so `initialize` and `tools/list` create zero sockets, zero children, and zero temp dirs.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let result = rt.block_on(mcp::serve_stdio_lazy(lazy, policy, *max_side));
+        rt.shutdown_timeout(Duration::from_secs(2));
+        return result;
+    }
+
     let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build();
     let backend = open_backend(&args)?;
     match &args.cmd {
@@ -235,5 +319,83 @@ fn crop_accepts_negative_origins_without_wrapping() {
     assert_eq!((region.x, region.y), (-2, -1));
     for bad in ["2147483648,0,1,1", "0,1,-1,1", "0,0,0,0", "0,0,1", "0,0,1,1,1"] {
         assert!(parse_rect(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn private_lazy_cli_flags_enforce_conflicts_subcommands_and_static_idle_traits() {
+    // Valid lazy MCP invocations (default and full options, works with and without x11 feature).
+    let base = Args::try_parse_from(["cua", "--private-lazy", "mcp"]).unwrap();
+    assert!(!base.is_cuad());
+    let cfg0 = base.validate_before_runtime().unwrap().unwrap();
+    assert_eq!((cfg0.size.as_str(), cfg0.width, cfg0.height), ("1280x720", 1280, 720));
+    assert!(!cfg0.xwayland && !cfg0.tablet && cfg0.memory_max.is_none());
+
+    let full = Args::try_parse_from([
+        "cua",
+        "--private-lazy",
+        "--size",
+        "960X720",
+        "--xwayland",
+        "--tablet",
+        "--memory-max",
+        "512M",
+        "--memory-swap-max",
+        "0",
+        "mcp",
+        "--max-side",
+        "1024",
+    ])
+    .unwrap();
+    assert!(!full.is_cuad());
+    let cfg_full = full.validate_before_runtime().unwrap().unwrap();
+    assert_eq!(cfg_full.size, "960x720");
+    assert!(cfg_full.xwayland && cfg_full.tablet);
+    assert_eq!(cfg_full.memory_max.as_deref(), Some("512M"));
+    assert_eq!(cfg_full.memory_swap_max.as_deref(), Some("0"));
+
+    // Static idle traits on LazyPrivateBackend require zero IPC and freeze backend-owned policy.
+    let lazy_pen = LazyPrivateBackend::new(cfg_full);
+    assert_eq!(SessionPolicy::resolve(&lazy_pen), SessionPolicy::backend_owned());
+    assert!(lazy_pen.supports_pen());
+    assert!(!lazy_pen.supports_holds());
+    assert!(lazy_pen.types_unicode());
+    assert!(lazy_pen.requires_layout_guard());
+    assert!(matches!(lazy_pen.endpoint(), kmscua_desktop::backend::Endpoint::Untracked));
+    assert_eq!(lazy_pen.window_count(), None);
+
+    // Lazy options without --private-lazy must be rejected by Clap.
+    for missing_lazy in [
+        &["cua", "--size", "800x600", "mcp"][..],
+        &["cua", "--xwayland", "mcp"][..],
+        &["cua", "--tablet", "mcp"][..],
+        &["cua", "--memory-max", "512M", "mcp"][..],
+        &["cua", "--private-lazy", "--memory-swap-max", "0", "mcp"][..],
+        &["cua", "--private-lazy", "--socket", "/tmp/cuad.sock", "mcp"][..],
+        &["cua", "--private-lazy", "--private", "/tmp/pdir", "mcp"][..],
+    ] {
+        assert!(Args::try_parse_from(missing_lazy).is_err(), "accepted {missing_lazy:?}");
+    }
+
+    #[cfg(feature = "x11")]
+    assert!(Args::try_parse_from(["cua", "--private-lazy", "--x11", ":99", "mcp"]).is_err());
+
+    // Non-mcp subcommands and --max-side 0 must be rejected before runtime creation.
+    for bad_runtime in [
+        &["cua", "--private-lazy", "doctor"][..],
+        &["cua", "--private-lazy", "status"][..],
+        &["cua", "--private-lazy", "displays"][..],
+        &["cua", "--private-lazy", "layout"][..],
+        &["cua", "--private-lazy", "screenshot"][..],
+        &["cua", "--private-lazy", "cursor"][..],
+        &["cua", "--private-lazy", "wake"][..],
+        &["cua", "--private-lazy", "focused"][..],
+        &["cua", "--private-lazy", "--size", "100x100", "mcp"][..],
+        &["cua", "--private-lazy", "--memory-max", "2048G", "mcp"][..],
+        &["cua", "--private-lazy", "mcp", "--max-side", "0"][..],
+        &["cua", "mcp", "--max-side", "0"][..],
+    ] {
+        let parsed = Args::try_parse_from(bad_runtime).unwrap();
+        assert!(parsed.validate_before_runtime().is_err(), "accepted {bad_runtime:?}");
     }
 }

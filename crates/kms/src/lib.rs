@@ -477,20 +477,24 @@ pub fn request_timeout(req: &Request) -> Duration {
 }
 
 pub fn connect_unix_until(path: &Path, deadline: Instant) -> Result<UnixStream> {
-    connect_cancellable(path, deadline, &CancelHandle::new())
+    connect_unix_cancellable(path, deadline, &|| false)
 }
 
-fn connect_cancellable(path: &Path, deadline: Instant, cancel: &CancelHandle) -> Result<UnixStream> {
+pub fn connect_unix_cancellable(
+    path: &Path,
+    deadline: Instant,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<UnixStream> {
     use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
     let addr =
         SocketAddrUnix::new(path).with_context(|| format!("invalid socket path {}", path.display()))?;
     loop {
-        if cancel.is_cancelled() {
+        if is_cancelled() {
             bail!("request cancelled");
         }
         if Instant::now() >= deadline {
-            bail!("connect to cuad at {} timed out", path.display());
+            bail!("connect to socket at {} timed out", path.display());
         }
         let fd = socket_with(
             AddressFamily::UNIX,
@@ -508,16 +512,20 @@ fn connect_cancellable(path: &Path, deadline: Instant, cancel: &CancelHandle) ->
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS | rustix::io::Errno::INTR) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    bail!("connect to cuad at {} timed out", path.display());
+                    bail!("connect to socket at {} timed out", path.display());
                 }
                 std::thread::sleep(left.min(Duration::from_millis(10)));
             }
             Err(e) => {
                 return Err(std::io::Error::from(e))
-                    .with_context(|| format!("connect to cuad at {}", path.display()));
+                    .with_context(|| format!("connect to socket at {}", path.display()));
             }
         }
     }
+}
+
+fn connect_cancellable(path: &Path, deadline: Instant, cancel: &CancelHandle) -> Result<UnixStream> {
+    connect_unix_cancellable(path, deadline, &|| cancel.is_cancelled())
 }
 
 pub fn call_stream_cancellable(

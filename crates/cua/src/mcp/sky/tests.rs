@@ -1717,3 +1717,555 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     assert!(rep_b.take().is_empty(), "replacement daemon after outage must receive zero releases");
     drop(rep_b);
 }
+
+#[tokio::test]
+async fn lazy_private_backend_gates_cancellation_rollback_sticky_failures_doctor_and_hints() {
+    use crate::lazy_private::{posix_shell_quote, LazyPrivateBackend, LazyPrivateConfig};
+    use rmcp::{
+        model::{CallToolRequestParams, NumberOrString},
+        service::{serve_directly, RequestContext},
+    };
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            for _ in 0..32 {
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p =
+                    std::path::Path::new("/tmp").join(format!("cua-lzmcp-{tag}-{}-{n}", std::process::id()));
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                if b.create(&p).is_ok() {
+                    return Self(p);
+                }
+            }
+            panic!("could not create TempDir");
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn call_lazy(server: &CuaServer, name: &str, args: Value) -> Result<CallToolResult, ErrorData> {
+        let (stream, _other) = tokio::io::duplex(64);
+        let service = serve_directly(server.clone(), stream, None);
+        let ctx = RequestContext::new(NumberOrString::Number(1), service.peer().clone());
+        let req =
+            CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone());
+        server.call_tool(req, ctx).await
+    }
+
+    // Install a controllable fake Python `private-desktop` helper directory with spaces & quotes
+    // in its path that speaks READY v1, control.sock (`info`, `focus`, `windows`, `screencopy`,
+    // input verbs), AND a minimal Wayland `zwlr_screencopy_manager_v1` SHM responder!
+    let sandbox = TempDir::new("sb");
+    let helper_dir = sandbox.path().join("lib with 'quote'");
+    let state_dir = sandbox.path().join("state");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    std::fs::set_permissions(&helper_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for m in ["session.py", "pointer.py", "tablet.py"] {
+        let p = helper_dir.join(m);
+        std::fs::write(&p, "# stub\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let ctrl_path = helper_dir.join("control");
+    std::fs::write(&ctrl_path, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&ctrl_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let deps_dir = helper_dir.join(".deps");
+    std::fs::create_dir_all(&deps_dir).unwrap();
+    std::fs::set_permissions(&deps_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(deps_dir.join("tablet.so"), b"FAKE").unwrap();
+    std::fs::set_permissions(deps_dir.join("tablet.so"), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let fake_start_py = format!(
+        r#"#!/usr/bin/env python3
+import array, json, os, pathlib, select, shutil, signal, socket, struct, sys, threading, time
+
+STATE = pathlib.Path({state_str:?})
+spawns_file = STATE / "spawns.log"
+mode = (STATE / "mode").read_text().strip() if (STATE / "mode").is_file() else "normal"
+with spawns_file.open("a") as f:
+    f.write(f"{{os.getpid()}} {{mode}}\n")
+
+in_fd = os.dup(0)
+ready_fd = os.dup(1)
+os.set_inheritable(in_fd, False)
+os.set_inheritable(ready_fd, False)
+dn = os.open(os.devnull, os.O_RDONLY)
+os.dup2(dn, 0)
+os.close(dn)
+os.dup2(2, 1)
+
+width, height = 320, 200
+tablet = "--tablet" in sys.argv
+xwayland = "--xwayland" in sys.argv
+if "--size" in sys.argv:
+    w_s, h_s = sys.argv[sys.argv.index("--size") + 1].lower().split("x")
+    width, height = int(w_s), int(h_s)
+
+stop_evt = threading.Event()
+def _watch_eof():
+    p = select.poll()
+    p.register(in_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    while not stop_evt.is_set():
+        ev = p.poll(50)
+        if ev:
+            stop_evt.set()
+            return
+threading.Thread(target=_watch_eof, daemon=True).start()
+
+if mode == "hold_pre_ready":
+    (STATE / "pre_ready.reached").write_text(str(os.getpid()))
+    while (STATE / "pre_ready.hold").exists() and not stop_evt.is_set():
+        time.sleep(0.01)
+    if stop_evt.is_set():
+        (STATE / "rolled_back.ok").write_text(str(os.getpid()))
+        os.close(ready_fd)
+        sys.exit(0)
+
+if mode == "bad_ready_json":
+    os.write(ready_fd, b"{{not-json\n")
+    os.close(ready_fd)
+    sys.exit(1)
+
+if mode == "oversized_ready":
+    os.write(ready_fd, b"x" * 5000 + b"\n")
+    os.close(ready_fd)
+    sys.exit(1)
+
+sdir = pathlib.Path(f"/tmp/cua-fakes-{{os.getpid()}}")
+os.mkdir(sdir, 0o700)
+(STATE / "last_sdir").write_text(str(sdir))
+ctrl_sock = socket.socket(socket.AF_UNIX)
+ctrl_sock.bind(str(sdir / "control.sock"))
+os.chmod(sdir / "control.sock", 0o600)
+ctrl_sock.listen(8)
+
+wl_sock_path = sdir / "wayland-0"
+wl_sock = socket.socket(socket.AF_UNIX)
+wl_sock.bind(str(wl_sock_path))
+os.chmod(wl_sock_path, 0o600)
+wl_sock.listen(4)
+
+def _wl_str(s: str) -> bytes:
+    b = s.encode() + b"\0"
+    return struct.pack("=I", len(b)) + b.ljust((len(b) + 3) & ~3, b"\0")
+
+def _wl_msg(obj: int, op: int, body: bytes = b"") -> bytes:
+    return struct.pack("=II", obj, ((8 + len(body)) << 16) | op) + body
+
+def _serve_wayland():
+    wl_sock.setblocking(False)
+    while not stop_evt.is_set():
+        r, _, _ = select.select([wl_sock], [], [], 0.03)
+        if not r:
+            continue
+        try:
+            conn, _ = wl_sock.accept()
+        except OSError:
+            continue
+        with conn:
+            conn.settimeout(1.0)
+            reg_id = None
+            mgr_id = None
+            frame_info = None
+            buf = bytearray()
+            while not stop_evt.is_set():
+                try:
+                    msg, anc, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(16))
+                except OSError:
+                    break
+                for lvl, typ, cdata in anc:
+                    if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                        arr = array.array("i")
+                        arr.frombytes(cdata[:len(cdata) - (len(cdata) % arr.itemsize)])
+                        for fd in arr:
+                            os.close(fd)
+                if not msg:
+                    break
+                buf.extend(msg)
+                while len(buf) >= 8:
+                    obj, hdr = struct.unpack_from("=II", buf, 0)
+                    op, sz = hdr & 0xFFFF, hdr >> 16
+                    if len(buf) < sz:
+                        break
+                    body = bytes(buf[8:sz])
+                    del buf[:sz]
+                    if obj == 1 and op == 1:
+                        (reg_id,) = struct.unpack("=I", body)
+                        out = bytearray()
+                        out += _wl_msg(reg_id, 0, struct.pack("=I", 1) + _wl_str("wl_output") + struct.pack("=I", 1))
+                        out += _wl_msg(reg_id, 0, struct.pack("=I", 2) + _wl_str("wl_shm") + struct.pack("=I", 1))
+                        out += _wl_msg(reg_id, 0, struct.pack("=I", 3) + _wl_str("zwlr_screencopy_manager_v1") + struct.pack("=I", 1))
+                        conn.sendall(out)
+                    elif obj == 1 and op == 0:
+                        (cb_id,) = struct.unpack("=I", body)
+                        conn.sendall(_wl_msg(cb_id, 0, struct.pack("=I", 0)) + _wl_msg(1, 1, struct.pack("=I", cb_id)))
+                    elif reg_id is not None and obj == reg_id and op == 0:
+                        name, slen = struct.unpack_from("=II", body, 0)
+                        off = 8 + ((slen + 3) & ~3)
+                        (_ver, new_id) = struct.unpack_from("=II", body, off)
+                        if name == 3:
+                            mgr_id = new_id
+                    elif mgr_id is not None and obj == mgr_id and op == 1:
+                        f_id, _cur, _out, _x, _y, fw, fh = struct.unpack("=IIiiiii", body)
+                        frame_info = f_id
+                        conn.sendall(_wl_msg(f_id, 0, struct.pack("=IIII", 1, fw, fh, fw * 4)))
+                    elif frame_info is not None and obj == frame_info and op == 0:
+                        conn.sendall(_wl_msg(frame_info, 2, struct.pack("=III", 0, 0, 0)))
+
+threading.Thread(target=_serve_wayland, daemon=True).start()
+
+st_d = os.lstat(sdir)
+st_c = os.lstat(sdir / "control.sock")
+c_ino = st_c.st_ino + (999999 if mode == "mismatch_ino" else 0)
+ready_line = json.dumps({{
+    "v": 1,
+    "dir": str(sdir),
+    "dir_dev": st_d.st_dev,
+    "dir_ino": st_d.st_ino,
+    "control_dev": st_c.st_dev,
+    "control_ino": c_ino,
+    "width": width,
+    "height": height,
+    "tablet": tablet,
+    "xwayland": xwayland,
+}}, separators=(",", ":")).encode() + b"\n"
+os.write(ready_fd, ready_line)
+os.close(ready_fd)
+
+ctrl_sock.setblocking(False)
+try:
+    while not stop_evt.is_set():
+        if (STATE / "exit_zero_now").exists():
+            (STATE / "exit_zero_now").unlink(missing_ok=True)
+            sys.exit(0)
+        r, _, _ = select.select([ctrl_sock], [], [], 0.025)
+        if not r:
+            continue
+        try:
+            cli, _ = ctrl_sock.accept()
+        except OSError:
+            continue
+        with cli:
+            raw = cli.recv(65536)
+            if not raw:
+                continue
+            args = json.loads(raw.decode())
+            with (STATE / "requests.log").open("a") as rf:
+                rf.write(json.dumps(args) + "\n")
+            if args == ["info"]:
+                if mode == "stall_info":
+                    time.sleep(0.5)
+                    continue
+                d = {{"backend": "sway", "width": width, "height": height}}
+                if tablet:
+                    d["tablet"] = True
+                cli.sendall(b"+" + json.dumps(d).encode() + b"\n")
+            elif args == ["focus"]:
+                cli.sendall(b"+" + json.dumps({{"id": 11, "pid": os.getpid(), "app_id": "fake", "title": "LazyWin"}}).encode() + b"\n")
+            elif args == ["windows"]:
+                wmode = (STATE / "win_mode").read_text().strip() if (STATE / "win_mode").is_file() else "0"
+                if wmode == "timeout":
+                    time.sleep(0.25)
+                elif wmode == "bad":
+                    cli.sendall(b"+not-json")
+                else:
+                    cli.sendall(b"+" + json.dumps({{"count": int(wmode)}}).encode() + b"\n")
+            elif args == ["screencopy"]:
+                cli.sendall(b"+" + str(wl_sock_path).encode())
+            else:
+                if (STATE / "rebind_after_click").exists() and args[0] == "click":
+                    (STATE / "rebind_after_click").unlink(missing_ok=True)
+                    (sdir / "control.sock").unlink()
+                    rep = socket.socket(socket.AF_UNIX)
+                    rep.bind(str(sdir / "control.sock"))
+                    rep.listen(2)
+                    def _watch_rep():
+                        rep.setblocking(False)
+                        while not stop_evt.is_set():
+                            rr, _, _ = select.select([rep], [], [], 0.02)
+                            if rr:
+                                c2, _ = rep.accept()
+                                (STATE / "rep_traffic").write_bytes(c2.recv(4096))
+                                c2.close()
+                    threading.Thread(target=_watch_rep, daemon=True).start()
+                cli.sendall(b"+OK\n")
+finally:
+    stop_evt.set()
+    ctrl_sock.close()
+    wl_sock.close()
+    shutil.rmtree(sdir, ignore_errors=True)
+"#,
+        state_str = state_dir.display()
+    );
+    let start_path = helper_dir.join("start");
+    std::fs::write(&start_path, fake_start_py).unwrap();
+    std::fs::set_permissions(&start_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let make_cfg = |tablet: bool, timeout_ms: u64| {
+        let mut c = LazyPrivateConfig::from_cli(Some("320x200"), false, tablet, None, None).unwrap();
+        c.libdir_override = Some(helper_dir.as_os_str().to_owned());
+        c.launch_timeout = std::time::Duration::from_millis(timeout_ms);
+        c.shutdown_budget = std::time::Duration::from_secs(4);
+        c
+    };
+    let count_spawns = || -> usize {
+        std::fs::read_to_string(state_dir.join("spawns.log")).map(|s| s.lines().count()).unwrap_or(0)
+    };
+
+    // 1. Router schemas, unknown tools, and pre-cancelled calls NEVER spawn Python!
+    let lazy1 = Arc::new(LazyPrivateBackend::new(make_cfg(true, 5000)));
+    let srv1 = CuaServer::new_lazy(lazy1.clone(), SessionPolicy::resolve(&*lazy1), 320, false);
+    assert!(srv1.tool_router.map.contains_key("pen_stroke"));
+    assert!(!srv1.tool_router.map.contains_key("left_mouse_down"));
+    assert!(!srv1.tool_router.map.contains_key("hold_key"));
+    assert!(
+        srv1.tool_router
+            .map
+            .get("doctor")
+            .unwrap()
+            .attr
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("lazy private desktop"),
+        "lazy doctor description must document lazy start"
+    );
+
+    assert!(call_lazy(&srv1, "unknown_nonexistent_tool", json!({})).await.is_err());
+    assert_eq!(count_spawns(), 0, "unknown tool must never launch private desktop");
+
+    let (s_pre, _o_pre) = tokio::io::duplex(64);
+    let svc_pre = serve_directly(srv1.clone(), s_pre, None);
+    let ctx_pre = RequestContext::new(NumberOrString::Number(1), svc_pre.peer().clone());
+    ctx_pre.ct.cancel();
+    let req_pre = CallToolRequestParams::new("doctor".to_owned()).with_arguments(Default::default());
+    assert!(srv1.call_tool(req_pre, ctx_pre).await.is_err());
+    assert_eq!(count_spawns(), 0, "pre-cancelled call must never launch private desktop");
+
+    // 2. Mid-start `ct.cancel()` AND dropped future roll back cleanly to Idle (reaping gen1 before
+    // gen2 retries!), then concurrent first calls reuse a single committed owner!
+    std::fs::write(state_dir.join("mode"), "hold_pre_ready").unwrap();
+    std::fs::write(state_dir.join("pre_ready.hold"), "1").unwrap();
+    let (s_mid, _o_mid) = tokio::io::duplex(64);
+    let svc_mid = serve_directly(srv1.clone(), s_mid, None);
+    let ctx_mid = RequestContext::new(NumberOrString::Number(2), svc_mid.peer().clone());
+    let ct_mid = ctx_mid.ct.clone();
+    let srv_mid = srv1.clone();
+    let mid_task = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("doctor".to_owned()).with_arguments(Default::default());
+        srv_mid.call_tool(req, ctx_mid).await
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !state_dir.join("pre_ready.reached").is_file() {
+        assert!(std::time::Instant::now() < deadline, "fake launcher never reached pre_ready");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(count_spawns(), 1);
+    ct_mid.cancel();
+    let mid_err = mid_task.await.unwrap().unwrap_err();
+    assert!(mid_err.message.contains("cancelled"), "{}", mid_err.message);
+
+    // Wait for rollback marker, then test DROPPED future mid-start + immediate concurrent retry!
+    while !state_dir.join("rolled_back.ok").is_file() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = std::fs::remove_file(state_dir.join("pre_ready.reached"));
+    let _ = std::fs::remove_file(state_dir.join("rolled_back.ok"));
+
+    let mut drop_fut = Box::pin(call_lazy(&srv1, "get_focused", json!({})));
+    loop {
+        tokio::select! {
+            _ = &mut drop_fut => panic!("expected pre_ready hold to block"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                if state_dir.join("pre_ready.reached").is_file() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(drop_fut); // Drops boxed future mid-start -> releases dispatch & triggers RollbackToIdle!
+    std::fs::write(state_dir.join("mode"), "normal").unwrap();
+    let _ = std::fs::remove_file(state_dir.join("pre_ready.hold"));
+
+    // Race two concurrent calls right after the dropped future: gen2 waits for gen1 cleanup, then
+    // spawns ONCE and both calls succeed on the SAME committed desktop!
+    let (r_doc, r_foc) =
+        tokio::join!(call_lazy(&srv1, "doctor", json!({})), call_lazy(&srv1, "get_focused", json!({})),);
+    let doc_res = r_doc.unwrap();
+    let foc_res = r_foc.unwrap();
+    assert!(foc_res.content[0].as_text().unwrap().text.contains("LazyWin"));
+    assert_eq!(count_spawns(), 3, "expected 1 (ct cancel) + 1 (drop) + 1 (committed), no extra spawn");
+
+    // Verify merged lazy `doctor` JSON contract and POSIX-quoted empty-screen hint!
+    let doc_val: Value = serde_json::from_str(&doc_res.content[0].as_text().unwrap().text).unwrap();
+    let sdir_str = std::fs::read_to_string(state_dir.join("last_sdir")).unwrap();
+    assert_eq!(doc_val["private_lazy"], true);
+    assert_eq!(doc_val["private_dir"], sdir_str);
+    assert_eq!(doc_val["control_path"], ctrl_path.to_str().unwrap());
+    assert_eq!(doc_val["run_argv_prefix"], json!([ctrl_path.to_str().unwrap(), sdir_str, "run", "--"]));
+    assert_eq!(doc_val["can_pen"], true);
+    assert_eq!(doc_val["can_screenshot"], true);
+
+    std::fs::write(state_dir.join("win_mode"), "0").unwrap();
+    let shot_empty = call_lazy(&srv1, "screenshot", json!({})).await.unwrap();
+    assert_eq!(shot_empty.content.len(), 2);
+    assert!(shot_empty.content[0].as_image().is_some(), "image must remain at content[0]");
+    let want_hint = format!(
+        "No app windows yet. Run {} {} run -- PROGRAM in a shell on this host, then take another screenshot.",
+        posix_shell_quote(ctrl_path.to_str().unwrap()),
+        posix_shell_quote(&sdir_str),
+    );
+    assert_eq!(shot_empty.content[1].as_text().unwrap().text, want_hint);
+
+    // Populated (1), malformed, and timed-out window_count omit the hint and keep View valid!
+    for wm in ["1", "bad", "timeout"] {
+        std::fs::write(state_dir.join("win_mode"), wm).unwrap();
+        let shot_other = call_lazy(&srv1, "screenshot", json!({})).await.unwrap();
+        assert_eq!(shot_other.content.len(), 1, "win_mode={wm} should omit empty hint");
+        call_lazy(&srv1, "click", json!({"x": 10, "y": 10})).await.unwrap();
+    }
+
+    // Post-commit request cancellation leaves the lazy desktop running!
+    let (s_pc, _o_pc) = tokio::io::duplex(64);
+    let svc_pc = serve_directly(srv1.clone(), s_pc, None);
+    let ctx_pc = RequestContext::new(NumberOrString::Number(9), svc_pc.peer().clone());
+    let ct_pc = ctx_pc.ct.clone();
+    let srv_pc = srv1.clone();
+    let wait_task = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("wait".to_owned())
+            .with_arguments(json!({"duration": 5.0}).as_object().unwrap().clone());
+        srv_pc.call_tool(req, ctx_pc).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    ct_pc.cancel();
+    assert!(wait_task.await.unwrap().is_err());
+    // Still running on the exact same spawn count:
+    call_lazy(&srv1, "click", json!({"x": 12, "y": 14})).await.unwrap();
+    assert_eq!(count_spawns(), 3);
+
+    // Mid-batch socket replacement: second click in batch MUST NOT reach replacement listener,
+    // View is invalidated, one-shot notice fires once, and session is sticky Failed (no respawn)!
+    std::fs::write(state_dir.join("rebind_after_click"), "1").unwrap();
+    let batch_rep = call_lazy(
+        &srv1,
+        "computer_batch",
+        json!({"actions":[
+            {"action":"click", "x": 10, "y": 10},
+            {"action":"click", "x": 20, "y": 20}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_rep.is_error, Some(true));
+    assert!(batch_rep
+        .content
+        .last()
+        .unwrap()
+        .as_text()
+        .unwrap()
+        .text
+        .contains("Private desktop replaced. Reconnect MCP to the intended session."));
+    assert!(!state_dir.join("rep_traffic").exists(), "replacement socket received input traffic!");
+    assert!(call_lazy(&srv1, "get_focused", json!({})).await.is_err());
+    // Diagnostic `doctor` after sticky failure returns daemon:null and NO run_argv_prefix, with 0 respawns!
+    let failed_doc = call_lazy(&srv1, "doctor", json!({})).await.unwrap();
+    let failed_json: Value = serde_json::from_str(&failed_doc.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(failed_json["private_lazy"], true);
+    assert!(failed_json["daemon"].is_null());
+    assert!(failed_json.get("run_argv_prefix").is_none());
+    assert_eq!(count_spawns(), 3, "sticky failure must never respawn");
+    // Idempotent shutdown:
+    lazy1.shutdown();
+    lazy1.finish_shutdown().await.unwrap();
+    lazy1.finish_shutdown().await.unwrap();
+
+    // 3. Startup fault matrix: bad READY JSON, oversized READY, mismatched inode, and stalled info
+    // all fail closed into sticky Failed (0 respawns) and report null/diagnostic doctor JSON!
+    for (fault, timeout_ms, expect_null_dir) in [
+        ("bad_ready_json", 3000, true),
+        ("oversized_ready", 3000, true),
+        ("mismatch_ino", 3000, false),
+        ("stall_info", 180, false),
+    ] {
+        std::fs::write(state_dir.join("mode"), fault).unwrap();
+        let before = count_spawns();
+        let lz = Arc::new(LazyPrivateBackend::new(make_cfg(false, timeout_ms)));
+        let sv = CuaServer::new_lazy(lz.clone(), SessionPolicy::resolve(&*lz), 320, false);
+        assert!(call_lazy(&sv, "screenshot", json!({})).await.is_err(), "fault {fault} succeeded!");
+        assert_eq!(count_spawns(), before + 1);
+        // Second call MUST NOT respawn, and `doctor` returns diagnostic JSON without run_argv_prefix!
+        let doc_f = call_lazy(&sv, "doctor", json!({})).await.unwrap();
+        assert_eq!(count_spawns(), before + 1, "fault {fault} respawned on second call!");
+        let dj: Value = serde_json::from_str(&doc_f.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(dj["private_lazy"], true);
+        assert!(dj["daemon"].is_null() && dj["can_input"] == false);
+        assert!(dj.get("run_argv_prefix").is_none());
+        assert_eq!(dj["private_dir"].is_null(), expect_null_dir, "fault={fault}: {dj}");
+        lz.finish_shutdown().await.unwrap();
+    }
+
+    // 4. Unexpected status-0 exit after commit transitions to sticky Failed (no silent respawn),
+    // and pre-turn directory rename preserves the one-shot replacement notice across cancellation!
+    std::fs::write(state_dir.join("mode"), "normal").unwrap();
+    let lz_exit = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+    let sv_exit = CuaServer::new_lazy(lz_exit.clone(), SessionPolicy::resolve(&*lz_exit), 320, false);
+    call_lazy(&sv_exit, "get_focused", json!({})).await.unwrap();
+    let before_exit = count_spawns();
+    std::fs::write(state_dir.join("exit_zero_now"), "1").unwrap();
+    let wait_dead = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if call_lazy(&sv_exit, "get_focused", json!({})).await.is_err() {
+            break;
+        }
+        assert!(std::time::Instant::now() < wait_dead, "unexpected exit 0 not detected");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(count_spawns(), before_exit, "unexpected exit 0 respawned!");
+    lz_exit.finish_shutdown().await.unwrap();
+
+    let lz_ren = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+    let sv_ren = CuaServer::new_lazy(lz_ren.clone(), SessionPolicy::resolve(&*lz_ren), 320, false);
+    call_lazy(&sv_ren, "screenshot", json!({})).await.unwrap();
+    let ren_sdir = std::path::PathBuf::from(std::fs::read_to_string(state_dir.join("last_sdir")).unwrap());
+    let moved_sdir = sandbox.path().join("moved-sdir");
+    std::fs::rename(&ren_sdir, &moved_sdir).unwrap();
+    let mut db = std::fs::DirBuilder::new();
+    db.mode(0o700);
+    db.create(&ren_sdir).unwrap();
+    let _fake_rep_listener = UnixListener::bind(ren_sdir.join("control.sock")).unwrap();
+
+    // Cancelled turn observing replacement MUST NOT drain the one-shot replacement notice!
+    let (s_rc, _o_rc) = tokio::io::duplex(64);
+    let svc_rc = serve_directly(sv_ren.clone(), s_rc, None);
+    let ctx_rc = RequestContext::new(NumberOrString::Number(12), svc_rc.peer().clone());
+    ctx_rc.ct.cancel();
+    let req_rc = CallToolRequestParams::new("get_focused".to_owned()).with_arguments(Default::default());
+    assert!(sv_ren.call_tool(req_rc, ctx_rc).await.is_err());
+
+    // Next completed turn delivers the one-shot replacement notice once!
+    let ren_err = call_lazy(&sv_ren, "get_focused", json!({})).await.unwrap_err();
+    assert!(
+        ren_err.message.contains("Private desktop replaced. Reconnect MCP to the intended session."),
+        "{}",
+        ren_err.message
+    );
+    let ren_err2 = call_lazy(&sv_ren, "get_focused", json!({})).await.unwrap_err();
+    assert!(!ren_err2.message.contains("Reconnect MCP to the intended session."));
+    lz_ren.finish_shutdown().await.unwrap();
+}

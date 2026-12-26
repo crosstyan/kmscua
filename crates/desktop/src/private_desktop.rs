@@ -78,8 +78,79 @@ pub struct PrivateDesktop {
     requests_served: AtomicU64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedPrivateSession {
+    pub dir_id: (u64, u64),
+    pub control_id: (u64, u64),
+    pub width: u32,
+    pub height: u32,
+    pub tablet: bool,
+}
+
+/// Read one bounded `\n`-terminated readiness record (up to `max_bytes` total) followed
+/// by clean EOF on `stream`, polling in `<= 50 ms` slices so `on_tick` can check
+/// cancellation and child liveness throughout.
+pub fn read_bounded_ready_line(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    deadline: Instant,
+    on_tick: &dyn Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    stream.set_nonblocking(true)?;
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    loop {
+        on_tick()?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "timed out waiting for private desktop readiness");
+        let slice = left.min(Duration::from_millis(40));
+        let ts = Timespec::try_from(slice)?;
+        let fd = stream.as_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let ready = poll(&mut fds, Some(&ts))?;
+        on_tick()?;
+        if ready == 0 {
+            continue;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                ensure!(
+                    buf.len() + n <= max_bytes,
+                    "private desktop readiness record exceeded {max_bytes}-byte limit"
+                );
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(e).context("read private desktop readiness channel"),
+        }
+    }
+    ensure!(!buf.is_empty(), "private desktop exited before emitting readiness");
+    ensure!(buf.ends_with(b"\n"), "truncated private desktop readiness record");
+    ensure!(
+        !buf[..buf.len() - 1].contains(&b'\n'),
+        "unexpected trailing lines on private desktop readiness channel"
+    );
+    Ok(buf)
+}
+
 impl PrivateDesktop {
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_expected_until(dir, None, Instant::now() + DEFAULT_TIMEOUT, &|| false)
+    }
+
+    pub fn open_expected_until(
+        dir: &Path,
+        expected: Option<ExpectedPrivateSession>,
+        deadline: Instant,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        if is_cancelled() {
+            bail!("request cancelled");
+        }
+        ensure!(Instant::now() < deadline, "timed out opening private desktop");
         let uid = std::fs::metadata("/proc/self")?.uid();
         let dir = validate_private_dir_ancestors(dir, uid)?;
         let sock_path = dir.join("control.sock");
@@ -102,11 +173,15 @@ impl PrivateDesktop {
             metadata.is_dir() && metadata.mode() & 0o077 == 0 && metadata.uid() == uid,
             "expected your own private session directory (mode 0700)"
         );
+        let dir_id = (metadata.dev(), metadata.ino());
         let path_meta = dir.symlink_metadata()?;
         ensure!(
-            (path_meta.dev(), path_meta.ino()) == (metadata.dev(), metadata.ino()),
+            (path_meta.dev(), path_meta.ino()) == dir_id,
             "private session directory changed during open"
         );
+        if let Some(exp) = expected {
+            ensure!(dir_id == exp.dir_id, "private session directory identity mismatch");
+        }
 
         let sock_fd = openat(
             &dir_pin,
@@ -123,6 +198,9 @@ impl PrivateDesktop {
             sock_path.display()
         );
         let sock_id = (sock_meta.dev(), sock_meta.ino());
+        if let Some(exp) = expected {
+            ensure!(sock_id == exp.control_id, "private control socket identity mismatch");
+        }
         let mut session = Self {
             dir,
             dir_pin,
@@ -143,13 +221,24 @@ impl PrivateDesktop {
             #[serde(default)]
             tablet: bool,
         }
-        let info: Info = serde_json::from_slice(&session.request(&["info"], 1024)?)?;
+        let raw_info = session.request_until_cancellable(&["info"], 1024, deadline, is_cancelled)?;
+        let info: Info = serde_json::from_slice(&raw_info)?;
         ensure!(
             info.backend == "sway"
                 && (160..=4096).contains(&info.width)
                 && (120..=4096).contains(&info.height),
             "unsupported private output"
         );
+        if let Some(exp) = expected {
+            ensure!(
+                info.width == exp.width && info.height == exp.height && info.tablet == exp.tablet,
+                "private desktop info did not match requested configuration"
+            );
+        }
+        session.verify_socket()?;
+        if is_cancelled() {
+            bail!("request cancelled");
+        }
         session.tablet = info.tablet;
         session.region.width = info.width;
         session.region.height = info.height;
@@ -158,6 +247,10 @@ impl PrivateDesktop {
 
     pub fn region(&self) -> Rect {
         self.region
+    }
+
+    pub fn verify_live_pin(&self) -> Result<()> {
+        self.verify_socket()
     }
 
     fn verify_socket(&self) -> Result<()> {
@@ -243,41 +336,124 @@ impl PrivateDesktop {
     }
 
     fn request_with_timeout(&self, args: &[&str], limit: u64, timeout: Duration) -> Result<Vec<u8>> {
+        self.request_until_cancellable(args, limit, Instant::now() + timeout, &|| false)
+    }
+
+    fn request_until_cancellable(
+        &self,
+        args: &[&str],
+        limit: u64,
+        deadline: Instant,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        if is_cancelled() {
+            bail!("request cancelled");
+        }
         let path = self.dir.join("control.sock");
         self.verify_socket()?;
-        let mut conn = UnixStream::connect(&path)
+        let mut conn = kmscua::connect_unix_cancellable(&path, deadline, is_cancelled)
             .with_context(|| format!("connect to private desktop at {}", path.display()))?;
         self.verify_socket()?;
-        conn.set_read_timeout(Some(timeout))?;
-        conn.set_write_timeout(Some(timeout))?;
-        conn.write_all(&serde_json::to_vec(args)?)?;
+        conn.set_nonblocking(true)?;
+
+        let req = serde_json::to_vec(args)?;
+        let mut written = 0usize;
+        while written < req.len() {
+            if is_cancelled() {
+                bail!("request cancelled");
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "private control request write timed out");
+            let slice = left.min(Duration::from_millis(40));
+            let ts = Timespec::try_from(slice)?;
+            let fd = conn.as_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+            let ready = poll(&mut fds, Some(&ts))?;
+            if is_cancelled() {
+                bail!("request cancelled");
+            }
+            if ready == 0 {
+                continue;
+            }
+            match conn.write(&req[written..]) {
+                Ok(0) => bail!("private control closed during write"),
+                Ok(n) => written += n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         conn.shutdown(Shutdown::Write)?;
-        let mut status = [0u8; 1];
-        conn.read_exact(&mut status)?;
+
+        let max_total = usize::try_from(limit.saturating_add(1)).unwrap_or(usize::MAX - 1);
+        let err_cap = 1usize + 512usize;
+        let mut buf = Vec::with_capacity(64);
+        let mut chunk = [0u8; 4096];
+        loop {
+            if is_cancelled() {
+                bail!("request cancelled");
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "private control response read timed out");
+            let slice = left.min(Duration::from_millis(40));
+            let ts = Timespec::try_from(slice)?;
+            let fd = conn.as_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            let ready = poll(&mut fds, Some(&ts))?;
+            if is_cancelled() {
+                bail!("request cancelled");
+            }
+            if ready == 0 {
+                continue;
+            }
+            match conn.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.first() == Some(&b'-') {
+                        let keep = err_cap.saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(keep)]);
+                        if buf.len() >= err_cap {
+                            break;
+                        }
+                    } else {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.first() == Some(&b'+') {
+                            ensure!(buf.len() - 1 <= max_total, "private response too large");
+                            ensure!((buf.len() - 1) as u64 <= limit, "private response too large");
+                        } else if buf.len() > err_cap {
+                            bail!("invalid private control response");
+                        }
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         self.verify_socket()?;
-        if status != *b"+" {
-            let mut detail = Vec::new();
-            let _ = conn.take(512).read_to_end(&mut detail);
-            let msg = String::from_utf8_lossy(&detail).trim().to_owned();
+        let Some((&status, rest)) = buf.split_first() else {
+            bail!("unexpected EOF from private desktop control socket");
+        };
+        if status != b'+' {
+            let msg = String::from_utf8_lossy(&rest[..rest.len().min(512)]).trim().to_owned();
             if msg.is_empty() {
                 bail!("private desktop refused request");
             } else {
                 bail!("private desktop refused request: {msg}");
             }
         }
-        let mut response = Vec::new();
-        conn.take(limit + 1).read_to_end(&mut response)?;
-        ensure!(response.len() as u64 <= limit, "private response too large");
-        Ok(response)
+        ensure!(rest.len() as u64 <= limit, "private response too large");
+        Ok(rest.to_vec())
     }
 
     pub fn capture(&self, region: Option<Rect>, cursor: bool) -> Result<Frame> {
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
         let r = region.unwrap_or(self.region);
         ensure!(
             kmscua_pixels::clamp_rect(r, self.region.width, self.region.height) == Some(r),
             "screenshot region outside private desktop"
         );
-        let path = self.request(&["screencopy"], 108)?;
+        let path = self.request_until_cancellable(&["screencopy"], 108, deadline, &|| false)?;
         let path = Path::new(std::ffi::OsStr::from_bytes(&path));
         ensure!(path.is_absolute(), "expected a private Wayland socket");
         SocketAddr::from_pathname(path)
@@ -292,14 +468,15 @@ impl PrivateDesktop {
             "expected an owned private Wayland socket at {}",
             path.display()
         );
-        let socket = UnixStream::connect(path)?;
+        let socket = kmscua::connect_unix_until(path, deadline)
+            .with_context(|| format!("connect to private Wayland socket {}", path.display()))?;
         let after = path.symlink_metadata()?;
         ensure!(
             after.file_type().is_socket() && (after.dev(), after.ino()) == (wl_meta.dev(), wl_meta.ino()),
             "private Wayland socket changed during connect"
         );
         self.verify_socket()?;
-        screencopy::capture(socket, r, cursor, Instant::now() + DEFAULT_TIMEOUT)
+        screencopy::capture(socket, r, cursor, deadline)
     }
 
     pub fn focus_json(&self) -> Result<serde_json::Value> {
