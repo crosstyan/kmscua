@@ -10,6 +10,7 @@ from itertools import count
 import json
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -275,6 +276,8 @@ def test(directory, tablet, xwayland):
     check_path_and_pin_safety(cmd, launch_env)
     check_orphan_sweep_and_pidfd_safety(launch_env)
     check_idle_and_local_run(launch_env, xwayland)
+    if cua:
+        check_mcp_owner_mode(cua, launch_env, xwayland)
 
     if tablet and cua and find_spec("PyQt6"):
         probe = subprocess.Popen([*cmd, sys.executable, HERE / "tablet_probe.py"], env=launch_env)
@@ -617,6 +620,159 @@ def check_idle_and_local_run(base_env, xwayland):
         stale = subprocess.run([HERE / "control", sdir, "run", "--", "true"], capture_output=True, timeout=5)
         assert stale.returncode != 0
     print("Passed: idle session mode, app-env v1, sanitized local `control run` and detached cleanup")
+
+def check_mcp_owner_mode(cua, base_env, xwayland):
+    cua_abs = str(Path(cua).resolve())
+    # 1. Invalid --mcp combinations fail upfront without leaving directories.
+    with tempfile.TemporaryDirectory() as parent:
+        missing = Path(parent) / "no-such-dir"
+        for bad_args in (
+            [HERE / "start", missing, "--mcp", "relative/cua"],
+            [HERE / "start", missing, "--mcp", "/nonexistent/cua"],
+            [HERE / "start", missing, "--mcp", cua_abs, "--", "true"],
+            [HERE / "start", missing, "--max-side", "320", "--", "true"],
+        ):
+            r = subprocess.run(bad_args, env=base_env, capture_output=True, timeout=5)
+            assert r.returncode != 0, bad_args
+            assert not missing.exists(), bad_args
+
+        # 2. Immediate stdin EOF before initialize exits 0 and removes auto-created DIR.
+        eof_dir = Path(parent) / "auto-eof"
+        r = subprocess.run(
+            [HERE / "start", eof_dir, "--size", "640x480", "--mcp", cua_abs],
+            input=b"",
+            env=base_env,
+            capture_output=True,
+            timeout=15,
+        )
+        assert r.returncode == 0, r.stderr
+        assert r.stdout == b"", f"unexpected stdout noise: {r.stdout!r}"
+        assert not eof_dir.exists(), "auto-created DIR was not removed on EOF"
+
+        # 3. Full MCP session (discover before initialize -> tools/list -> local `control run` demo ->
+        # screenshot -> click/type -> clean EOF) PLUS a simultaneous second independent --mcp session.
+        s1 = Path(parent) / "mcp-s1"
+        s2 = Path(parent) / "mcp-s2"
+        s2.mkdir(mode=0o700)  # Pre-existing DIR must be preserved empty on exit!
+        flags = ["--size", "640x480", *(["--xwayland"] if xwayland else [])]
+        p1 = subprocess.Popen(
+            [HERE / "start", s1, *flags, "--mcp", cua_abs, "--max-side", "320"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=base_env,
+        )
+        p2 = subprocess.Popen(
+            [HERE / "start", s2, "--size", "640x480", "--mcp", cua_abs],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=base_env,
+        )
+        guest_demo = None
+        try:
+            def rpc(proc, req_id, method, params=None):
+                msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+                if req_id is not None:
+                    msg["id"] = req_id
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+                if req_id is None:
+                    return None
+                assert select.select([proc.stdout], [], [], 15)[0], f"timeout on {method}"
+                line = proc.stdout.readline()
+                assert line, f"EOF on {method}: {proc.stderr.read()}"
+                return json.loads(line)
+
+            # Preflight server/discover before initialize must return -32601 cleanly on pure JSON stdout.
+            disc = rpc(p1, 1, "server/discover")
+            assert disc["id"] == 1 and disc["error"]["code"] == -32601, disc
+            init1 = rpc(
+                p1,
+                2,
+                "initialize",
+                {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s1", "version": "1"}},
+            )
+            assert "result" in init1, init1
+            rpc(p1, None, "notifications/initialized")
+
+            init2 = rpc(
+                p2,
+                1,
+                "initialize",
+                {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s2", "version": "1"}},
+            )
+            assert "result" in init2, init2
+            rpc(p2, None, "notifications/initialized")
+
+            tools = {t["name"] for t in rpc(p1, 3, "tools/list")["result"]["tools"]}
+            assert {"screenshot", "click", "type_text", "computer_batch"} <= tools
+            assert tools.isdisjoint({"hold_key", "left_mouse_down", "left_mouse_up", "pen_stroke"})
+
+            # Launch demo into s1 via local `control DIR run --` and drive it over p1's MCP stdio!
+            run_cmd = [HERE / "control", s1, "run", "--"]
+            if xwayland:
+                run_cmd.extend(["env", "GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb"])
+            run_cmd.append(HERE / "demo")
+            guest_demo = subprocess.Popen(run_cmd, env=base_env)
+
+            until = time.monotonic() + 5
+            while True:
+                foc = rpc(p1, 4, "tools/call", {"name": "get_focused", "arguments": {}})["result"]
+                if "Private notes" in foc["content"][0]["text"]:
+                    break
+                assert time.monotonic() < until, foc
+                time.sleep(0.05)
+
+            shot = rpc(p1, 5, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+            png = base64.b64decode(shot["content"][0]["data"])
+            assert struct.unpack(">II", png[16:24]) == (320, 240)
+
+            # s2 must stay isolated (no focused window in s2).
+            foc2 = rpc(p2, 2, "tools/call", {"name": "get_focused", "arguments": {}})["result"]
+            assert "No focused window" in foc2["content"][0]["text"], foc2
+
+            p1.stdin.close()
+            assert p1.wait(timeout=8) == 0
+            assert p1.stdout.read() == "", "extra trailing stdout after MCP shutdown"
+            assert not s1.exists(), "auto-created s1 should be removed after clean exit"
+
+            # Terminate p2 via SIGTERM: must exit 143 and leave pre-existing s2 empty (no sockets).
+            p2.terminate()
+            assert p2.wait(timeout=8) == 143
+            assert s2.is_dir() and list(s2.iterdir()) == []
+        finally:
+            for proc in (p1, p2, guest_demo):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+        # 4. Killed Sway inside --mcp session exits nonzero and leaves zero sockets behind.
+        s3 = Path(parent) / "mcp-crash"
+        p3 = subprocess.Popen(
+            [HERE / "start", s3, "--size", "640x480", "--mcp", cua_abs],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=base_env,
+        )
+        try:
+            assert select.select([p3.stdout], [], [], 0.05) == ([], [], [])
+            subprocess.check_output([HERE / "control", s3, "wait"], timeout=10)
+            app_env = json.loads(subprocess.check_output([HERE / "control", s3, "app-env"], timeout=5))
+            sway_pid = int(app_env["sway"].split(".")[2])
+            os.kill(sway_pid, signal.SIGKILL)
+            rc3 = p3.wait(timeout=8)
+            assert rc3 != 0, "killed Sway must fail --mcp supervisor nonzero"
+            assert not s3.exists()
+        finally:
+            if p3.poll() is None:
+                p3.kill()
+                p3.wait()
+    print("Passed: --mcp owner mode, discover preflight, clean stdout, concurrent isolation and crash cleanup")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")

@@ -187,7 +187,7 @@ def check_geometry(swaysock, width, height):
     ):
         raise RuntimeError("unexpected private output geometry")
 
-def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer, app_env_payload):
+def serve(server, env, sway, bus, owner_fn, width, height, tablet, pointer, app_env_payload):
     def run(*cmd, data=None):
         return subprocess.run(
             cmd, input=data, capture_output=True, env=env, timeout=5, check=True
@@ -255,11 +255,8 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer, 
                 raise ValueError("invalid private desktop command or arguments")
         return b"OK\n"
 
-    preview.listen(2)
-    threading.Thread(target=serve_preview, args=(preview, env), daemon=True).start()
-    server.listen(8)
-    server.settimeout(0.1)
     while True:
+        app = owner_fn()
         if app is not None:
             owner_rc = app.exited_status()
             if owner_rc is not None:
@@ -287,12 +284,17 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer, 
 
 def main():
     parser = argparse.ArgumentParser(
-        usage="start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] [-- PROGRAM [ARG...]]"
+        usage=(
+            "start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] "
+            "[--mcp /ABS/PATH/TO/CUA [--max-side PIXELS] | -- PROGRAM [ARG...]]"
+        )
     )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--size", default="1280x720")
     parser.add_argument("--tablet", action="store_true", help="enable the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="enable a private X11 display")
+    parser.add_argument("--mcp", type=Path, help="supervise `cua --private DIR mcp` on stdio")
+    parser.add_argument("--max-side", type=int, help="forward --max-side to `cua mcp`")
     if "--" in sys.argv:
         split = sys.argv.index("--")
         if split == len(sys.argv) - 1:
@@ -302,6 +304,18 @@ def main():
     else:
         args = parser.parse_args(sys.argv[1:])
         app_argv = None
+    if args.mcp is not None and app_argv is not None:
+        parser.error("cannot combine --mcp with -- PROGRAM")
+    if args.max_side is not None:
+        if args.mcp is None:
+            parser.error("--max-side requires --mcp")
+        if args.max_side <= 0:
+            parser.error("--max-side must be > 0")
+    mcp_exe: Path | None = None
+    if args.mcp is not None:
+        if not args.mcp.is_absolute() or not args.mcp.is_file() or not os.access(args.mcp, os.X_OK):
+            parser.error("--mcp requires an absolute path to an executable cua binary")
+        mcp_exe = args.mcp
     width, height = map(int, args.size.lower().split("x"))
     if not (160 <= width <= 4096 and 120 <= height <= 4096):
         parser.error("size outside 160x120..4096x4096")
@@ -311,7 +325,34 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
+    mcp_stdio: tuple[int, int] | None = None
+    if mcp_exe is not None:
+        in_fd = os.dup(0)
+        out_fd = os.dup(1)
+        os.set_inheritable(in_fd, False)
+        os.set_inheritable(out_fd, False)
+        mcp_stdio = (in_fd, out_fd)
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull, 0)
+        finally:
+            os.close(devnull)
+        sys.stdout.flush()
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+
     with ExitStack() as resources:
+        if mcp_stdio is not None:
+            def _close_unused_mcp_stdio():
+                nonlocal mcp_stdio
+                if mcp_stdio is not None:
+                    for fd in mcp_stdio:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    mcp_stdio = None
+            resources.callback(_close_unused_mcp_stdio)
         resources.callback(session_dir.remove_empty_if_created)
         server, control_pin = bind_pinned_socket(session_dir, "control.sock")
         resources.enter_context(server)
@@ -412,16 +453,48 @@ def main():
                 ).encode()
                 + b"\n"
             )
-            if app_argv is not None:
+            preview.listen(2)
+            threading.Thread(target=serve_preview, args=(preview, env), daemon=True).start()
+            server.listen(8)
+            server.settimeout(0.05)
+
+            if mcp_exe is not None:
+                assert mcp_stdio is not None
+                in_fd, out_fd = mcp_stdio
+                mcp_stdio = None
+                cua_env = {
+                    k: os.environ[k]
+                    for k in ("PATH", "USER", "LANG", "LC_ALL", "TZ", "RUST_LOG")
+                    if k in os.environ
+                }
+                cua_env["HOME"] = str(home_dir.path)
+                cua_env["XDG_RUNTIME_DIR"] = str(runtime)
+                cua_cmd = [str(mcp_exe), "--private", str(session_dir.path), "mcp"]
+                if args.max_side is not None:
+                    cua_cmd.extend(["--max-side", str(args.max_side)])
+                try:
+                    proc = subprocess.Popen(
+                        cua_cmd,
+                        env=cua_env,
+                        stdin=in_fd,
+                        stdout=out_fd,
+                        stderr=2,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                finally:
+                    os.close(in_fd)
+                    os.close(out_fd)
+                app = ManagedGroup(proc)
+            elif app_argv is not None:
                 guest_env = dict(env, KMSCUA_APP_ID=app_id)
                 app = spawn_group(*app_argv, child_env=guest_env)
             return serve(
                 server,
-                preview,
                 env,
                 sway,
                 bus,
-                app,
+                lambda: app,
                 width,
                 height,
                 tablet,
@@ -436,7 +509,7 @@ def main():
                 except OSError:
                     pass
             if app is not None:
-                stop_managed_groups([app], grace_s=1.0, deadline=teardown_deadline)
+                stop_managed_groups([app], grace_s=1.5 if mcp_exe is not None else 1.0, deadline=teardown_deadline)
             infra_pids = {g.pid for g in (sway, bus) if g is not None}
             sweep_ok = sweep_session_orphans(
                 app_id,

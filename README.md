@@ -29,8 +29,19 @@ export PATH="$PWD/target/release:$PATH"
 
 Requires Python 3.10+, Sway, grim, wtype and dbus-daemon. The demo and viewer use GTK 4 and PyGObject.
 
+For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, supervise `cua mcp` directly and launch shell apps into the same directory with `private-desktop/control DIR run --`:
+
 ```sh
-session=$(mktemp -d)
+session=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX")
+codex mcp add studio -- "$PWD/private-desktop/start" "$session" --size 1280x720 --mcp "$PWD/target/release/cua"
+private-desktop/control "$session" wait
+private-desktop/control "$session" run -- private-desktop/demo &
+```
+
+For a manual desktop whose lifetime is independent of MCP reconnects:
+
+```sh
+session=$(umask 077 && mktemp -d)
 private-desktop/start "$session" --size 1280x720 -- private-desktop/demo &
 studio=$!
 private-desktop/control "$session" wait
