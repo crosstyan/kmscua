@@ -18,7 +18,8 @@ use kmscua_desktop::{
     backend::Endpoint,
     handedness::Handedness,
     private_desktop::{
-        poll_fd_readable, read_bounded_ready_line, set_fd_nonblocking, ExpectedPrivateSession, PrivateDesktop,
+        poll_fd_readable, read_bounded_ready_line, set_fd_nonblocking, EmptyReadinessEof,
+        ExpectedPrivateSession, PrivateDesktop,
     },
     Backend,
 };
@@ -235,12 +236,24 @@ fn check_owner(meta: &std::fs::Metadata, uid: u32, require_root: bool, path: &Pa
     Ok(())
 }
 
+#[cfg(test)]
 pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<ValidatedHelperDir> {
+    validate_helper_dir_cancellable(raw_dir, uid, tablet, &|| Ok(()))
+}
+
+pub fn validate_helper_dir_cancellable(
+    raw_dir: &Path,
+    uid: u32,
+    tablet: bool,
+    check_live: &dyn Fn() -> Result<()>,
+) -> Result<ValidatedHelperDir> {
+    check_live()?;
     let (dir, leaf_meta) = validate_dir_components(raw_dir, uid, true, "private-desktop helper")?;
     let require_root = is_system_install_path(&dir) || (uid != 0 && leaf_meta.uid() == 0);
     check_owner(&leaf_meta, uid, require_root, &dir)?;
 
     for exe_name in ["start", "control"] {
+        check_live()?;
         let p = dir.join(exe_name);
         let _ = check_clean_utf8_path(&p, exe_name)?;
         let meta = p
@@ -254,6 +267,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
     }
 
     for mod_name in ["session.py", "pointer.py", "tablet.py"] {
+        check_live()?;
         let p = dir.join(mod_name);
         let _ = check_clean_utf8_path(&p, mod_name)?;
         let meta = p
@@ -269,6 +283,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
     let deps_dir = dir.join(".deps");
     match deps_dir.symlink_metadata() {
         Ok(deps_meta) => {
+            check_live()?;
             ensure!(
                 !deps_meta.file_type().is_symlink() && deps_meta.is_dir(),
                 "unsafe .deps entry at {}",
@@ -284,6 +299,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
             let deps_usr = deps_dir.join("usr");
             match deps_usr.symlink_metadata() {
                 Ok(usr_lmeta) => {
+                    check_live()?;
                     check_owner(&usr_lmeta, uid, require_root, &deps_usr)?;
                     ensure!(
                         usr_lmeta.file_type().is_symlink() || usr_lmeta.is_dir(),
@@ -296,6 +312,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
                         validate_dir_components(&real_usr, uid, true, "private-desktop .deps/usr")?;
                     check_owner(&real_usr_meta, uid, require_root, &real_usr)?;
                     for sub in ["bin", "lib"] {
+                        check_live()?;
                         let sub_p = real_usr.join(sub);
                         match sub_p.symlink_metadata() {
                             Ok(sub_meta) => {
@@ -310,7 +327,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
                                     "writable .deps/usr/{sub} refused: {}",
                                     sub_p.display()
                                 );
-                                validate_deps_subtree_entries(&sub_p, uid, require_root)?;
+                                validate_deps_subtree_entries(&sub_p, uid, require_root, check_live)?;
                             }
                             Err(e) if e.kind() == ErrorKind::NotFound => {}
                             Err(e) => return Err(e).with_context(|| format!("inspect {}", sub_p.display())),
@@ -326,6 +343,7 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
     }
 
     if tablet {
+        check_live()?;
         let tablet_so = deps_dir.join("tablet.so");
         let meta = tablet_so.symlink_metadata().with_context(|| {
             format!(
@@ -352,15 +370,23 @@ pub fn validate_helper_dir(raw_dir: &Path, uid: u32, tablet: bool) -> Result<Val
     Ok(ValidatedHelperDir { dir, start_path, control_path, control_str })
 }
 
-fn validate_deps_subtree_entries(sub_p: &Path, uid: u32, require_root: bool) -> Result<()> {
+fn validate_deps_subtree_entries(
+    sub_p: &Path,
+    uid: u32,
+    require_root: bool,
+    check_live: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check_live()?;
     let sub_meta = sub_p.symlink_metadata().with_context(|| format!("stat {}", sub_p.display()))?;
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
     visited_dirs.insert((sub_meta.dev(), sub_meta.ino()));
     let mut stack = vec![sub_p.to_path_buf()];
     while let Some(cur_dir) = stack.pop() {
+        check_live()?;
         let rd = std::fs::read_dir(&cur_dir)
             .with_context(|| format!("read helper .deps directory {}", cur_dir.display()))?;
         for entry in rd {
+            check_live()?;
             let entry =
                 entry.with_context(|| format!("inspect entry in helper .deps {}", cur_dir.display()))?;
             let p = entry.path();
@@ -405,12 +431,24 @@ fn validate_deps_subtree_entries(sub_p: &Path, uid: u32, require_root: bool) -> 
     Ok(())
 }
 
+#[cfg(test)]
 pub fn resolve_helper_dir_with(
     override_env: Option<&OsStr>,
     canonical_exe: &Path,
     uid: u32,
     tablet: bool,
 ) -> Result<ValidatedHelperDir> {
+    resolve_helper_dir_cancellable(override_env, canonical_exe, uid, tablet, &|| Ok(()))
+}
+
+pub fn resolve_helper_dir_cancellable(
+    override_env: Option<&OsStr>,
+    canonical_exe: &Path,
+    uid: u32,
+    tablet: bool,
+    check_live: &dyn Fn() -> Result<()>,
+) -> Result<ValidatedHelperDir> {
+    check_live()?;
     if let Some(raw_ov) = override_env {
         let Some(ov_str) = raw_ov.to_str() else {
             bail!("KMSCUA_PRIVATE_LIBDIR is not valid UTF-8");
@@ -423,16 +461,17 @@ pub fn resolve_helper_dir_with(
             "KMSCUA_PRIVATE_LIBDIR must be an absolute path: {}",
             ov_path.display()
         );
-        return validate_helper_dir(ov_path, uid, tablet).context("invalid KMSCUA_PRIVATE_LIBDIR override");
+        return validate_helper_dir_cancellable(ov_path, uid, tablet, check_live)
+            .context("invalid KMSCUA_PRIVATE_LIBDIR override");
     }
 
     if let Some(prefix) = canonical_exe.parent().and_then(Path::parent) {
         let installed = prefix.join("lib/kmscua/private-desktop");
         match installed.symlink_metadata() {
             Ok(_) => {
-                return validate_helper_dir(&installed, uid, tablet).with_context(|| {
-                    format!("invalid installed private-desktop helpers at {}", installed.display())
-                });
+                return validate_helper_dir_cancellable(&installed, uid, tablet, check_live).with_context(
+                    || format!("invalid installed private-desktop helpers at {}", installed.display()),
+                );
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
@@ -451,7 +490,13 @@ pub fn resolve_helper_dir_with(
                         let repo_helper = repo_dir.join("private-desktop");
                         match repo_helper.symlink_metadata() {
                             Ok(_) => {
-                                return validate_helper_dir(&repo_helper, uid, tablet).with_context(|| {
+                                return validate_helper_dir_cancellable(
+                                    &repo_helper,
+                                    uid,
+                                    tablet,
+                                    check_live,
+                                )
+                                .with_context(|| {
                                     format!(
                                         "invalid checkout private-desktop helpers at {}",
                                         repo_helper.display()
@@ -670,6 +715,9 @@ enum State {
         next_gen: u64,
         prev_worker: Option<JoinHandle<()>>,
     },
+    JoiningPrev {
+        join_rx: tokio::sync::watch::Receiver<bool>,
+    },
     Starting {
         gen_id: u64,
         launch_deadline: Instant,
@@ -688,7 +736,7 @@ enum State {
     },
     Stopping {
         gen_id: u64,
-        launch_deadline: Option<Instant>,
+        wait_deadline: Option<Instant>,
         reason: StopReason,
         done_rx: tokio::sync::watch::Receiver<bool>,
         worker: Option<JoinHandle<()>>,
@@ -707,10 +755,16 @@ enum State {
     },
 }
 
+struct ReapJob {
+    child: Child,
+    collector: StderrCollector,
+}
+
 struct LazyPrivateInner {
     cfg: LazyPrivateConfig,
     closing: AtomicBool,
     state: Mutex<State>,
+    reaper: Mutex<Option<std::sync::mpsc::Sender<ReapJob>>>,
 }
 
 impl Drop for LazyPrivateInner {
@@ -730,6 +784,7 @@ impl Drop for LazyPrivateInner {
                 State::Stopping { worker, .. } => worker.take(),
                 State::Failed { worker, .. } | State::Closed { worker, .. } => worker.take(),
                 State::Idle { prev_worker, .. } => prev_worker.take(),
+                State::JoiningPrev { .. } => None,
             }
         };
         if let Some(h) = handle {
@@ -738,6 +793,15 @@ impl Drop for LazyPrivateInner {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommittedPinObservation {
+    Live,
+    Exited(String),
+    Replaced,
+    Missing,
+    Indeterminate(String),
 }
 
 pub enum LazyAdmission {
@@ -752,10 +816,15 @@ pub struct LazyPrivateBackend {
 struct PreCommitRollbackGuard {
     inner: Arc<LazyPrivateInner>,
     gen_id: u64,
+    worker_spawned: bool,
     armed: bool,
 }
 
 impl PreCommitRollbackGuard {
+    fn mark_spawned(&mut self) {
+        self.worker_spawned = true;
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -776,15 +845,26 @@ impl Drop for PreCommitRollbackGuard {
             return;
         }
         let prev = std::mem::replace(&mut *st, State::Idle { next_gen: self.gen_id, prev_worker: None });
-        if let State::Starting { gen_id, launch_deadline, stop_flag, mut cmd_tx, done_rx, worker } = prev {
+        if let State::Starting { gen_id, stop_flag, mut cmd_tx, done_rx, worker, .. } = prev {
             stop_flag.store(true, Ordering::Release);
+            if !self.worker_spawned && worker.is_none() {
+                // No worker thread owns `done_tx`: restore `Idle` (or `Closed`) directly so a
+                // pre-spawn cancellation or dropped future never leaves an unowned `Stopping`!
+                *st = if closing {
+                    State::Closed { cleanup_error: None, done_rx: None, worker: None }
+                } else {
+                    State::Idle { next_gen: gen_id.saturating_sub(1), prev_worker: None }
+                };
+                return;
+            }
             if let Some(tx) = cmd_tx.take() {
                 let cmd = if closing { WorkerCmd::Shutdown } else { WorkerCmd::Rollback };
                 let _ = tx.send(cmd);
             }
+            let rb_deadline = Instant::now() + self.inner.cfg.shutdown_budget;
             *st = State::Stopping {
                 gen_id,
-                launch_deadline: Some(launch_deadline),
+                wait_deadline: Some(rb_deadline),
                 reason: if closing { StopReason::Closing } else { StopReason::RollbackToIdle },
                 done_rx,
                 worker,
@@ -801,6 +881,7 @@ struct StderrRing {
 struct StderrCollector {
     ring: Arc<Mutex<StderrRing>>,
     stop_flag: Arc<AtomicBool>,
+    hard_stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -809,6 +890,7 @@ impl StderrCollector {
         Self {
             ring: Arc::new(Mutex::new(StderrRing { buf: VecDeque::new(), closed: true })),
             stop_flag: Arc::new(AtomicBool::new(true)),
+            hard_stop_flag: Arc::new(AtomicBool::new(true)),
             handle: None,
         }
     }
@@ -818,8 +900,10 @@ impl StderrCollector {
 
         let ring = Arc::new(Mutex::new(StderrRing { buf: VecDeque::with_capacity(1024), closed: false }));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let hard_stop_flag = Arc::new(AtomicBool::new(false));
         let ring_bg = ring.clone();
         let stop_bg = stop_flag.clone();
+        let hard_bg = hard_stop_flag.clone();
 
         let handle = thread::Builder::new().name("kmscua-lazy-err".into()).spawn(move || {
             let mut chunk = [0u8; 4096];
@@ -833,13 +917,28 @@ impl StderrCollector {
                 }
             };
             loop {
+                if hard_bg.load(Ordering::Acquire) {
+                    break;
+                }
                 if stop_bg.load(Ordering::Acquire) {
-                    while let Ok(n) = err_pipe.read(&mut chunk) {
-                        if n == 0 {
-                            ring_bg.lock().unwrap().closed = true;
-                            break;
+                    let mut post_drained = 0usize;
+                    let max_post_drain = 64 * 1024;
+                    let drain_deadline = Instant::now() + Duration::from_millis(45);
+                    while post_drained < max_post_drain
+                        && !hard_bg.load(Ordering::Acquire)
+                        && Instant::now() < drain_deadline
+                    {
+                        match err_pipe.read(&mut chunk) {
+                            Ok(0) => {
+                                ring_bg.lock().unwrap().closed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                post_drained += n;
+                                push_bytes(&ring_bg, &chunk[..n]);
+                            }
+                            Err(_) => break,
                         }
-                        push_bytes(&ring_bg, &chunk[..n]);
                     }
                     break;
                 }
@@ -848,13 +947,20 @@ impl StderrCollector {
                     Ok(true) => {}
                     Err(_) => break,
                 }
-                loop {
+                let mut slice_bytes = 0usize;
+                while slice_bytes < MAX_STDERR_TAIL_BYTES
+                    && !hard_bg.load(Ordering::Acquire)
+                    && !stop_bg.load(Ordering::Acquire)
+                {
                     match err_pipe.read(&mut chunk) {
                         Ok(0) => {
                             ring_bg.lock().unwrap().closed = true;
                             return;
                         }
-                        Ok(n) => push_bytes(&ring_bg, &chunk[..n]),
+                        Ok(n) => {
+                            slice_bytes += n;
+                            push_bytes(&ring_bg, &chunk[..n]);
+                        }
                         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
                         Err(_) => {
                             ring_bg.lock().unwrap().closed = true;
@@ -866,7 +972,7 @@ impl StderrCollector {
             ring_bg.lock().unwrap().closed = true;
         })?;
 
-        Ok(Self { ring, stop_flag, handle: Some(handle) })
+        Ok(Self { ring, stop_flag, hard_stop_flag, handle: Some(handle) })
     }
 
     fn format_tail(&self) -> String {
@@ -874,6 +980,7 @@ impl StderrCollector {
     }
 
     fn drain_and_join_bounded(&mut self, max_wait: Duration) {
+        self.stop_flag.store(true, Ordering::Release);
         let wait_end = Instant::now() + max_wait;
         while Instant::now() < wait_end {
             if self.ring.lock().unwrap().closed {
@@ -881,13 +988,14 @@ impl StderrCollector {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        self.stop_flag.store(true, Ordering::Release);
+        self.hard_stop_flag.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 
     fn stop_and_join_now(&mut self) {
+        self.hard_stop_flag.store(true, Ordering::Release);
         self.stop_flag.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -911,7 +1019,79 @@ fn format_stderr_ring(ring: &Arc<Mutex<StderrRing>>) -> String {
     if parts.is_empty() {
         String::new()
     } else {
-        format!(" ({})", parts.join(" | "))
+        let mut joined = parts.join(" | ");
+        if joined.len() > MAX_STDERR_TAIL_BYTES {
+            let mut start = joined.len() - MAX_STDERR_TAIL_BYTES;
+            while start < joined.len() && !joined.is_char_boundary(start) {
+                start += 1;
+            }
+            joined.drain(..start);
+        }
+        format!(" ({joined})")
+    }
+}
+
+fn try_wait_retrying(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    for _ in 0..16 {
+        match child.try_wait() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+    child.try_wait()
+}
+
+fn wait_blocking_retrying(child: &mut Child) {
+    loop {
+        match child.wait() {
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn ensure_reaper_sender(
+    weak_inner: &Weak<LazyPrivateInner>,
+) -> std::io::Result<std::sync::mpsc::Sender<ReapJob>> {
+    let Some(inner) = weak_inner.upgrade() else {
+        return Err(std::io::Error::other("lazy backend dropped before spawn"));
+    };
+    let mut slot = inner.reaper.lock().unwrap();
+    if let Some(tx) = slot.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<ReapJob>();
+    thread::Builder::new().name("kmscua-lazy-reaper".into()).spawn(move || {
+        while let Ok(mut job) = rx.recv() {
+            wait_blocking_retrying(&mut job.child);
+            job.collector.stop_and_join_now();
+        }
+    })?;
+    *slot = Some(tx.clone());
+    Ok(tx)
+}
+
+fn handoff_to_reaper_or_fallback(
+    reaper_tx: Option<&std::sync::mpsc::Sender<ReapJob>>,
+    child: Child,
+    collector: StderrCollector,
+) {
+    let job = ReapJob { child, collector };
+    match reaper_tx {
+        Some(tx) => {
+            if let Err(std::sync::mpsc::SendError(mut rejected)) = tx.send(job) {
+                let _ = rejected.child.kill();
+                wait_blocking_retrying(&mut rejected.child);
+                rejected.collector.stop_and_join_now();
+            }
+        }
+        None => {
+            let mut fallback = job;
+            let _ = fallback.child.kill();
+            wait_blocking_retrying(&mut fallback.child);
+            fallback.collector.stop_and_join_now();
+        }
     }
 }
 
@@ -919,12 +1099,17 @@ struct OwnedChildGuard {
     child: Option<Child>,
     stdin_writer: Option<ChildStdin>,
     shutdown_budget: Duration,
+    reaper_tx: Option<std::sync::mpsc::Sender<ReapJob>>,
 }
 
 impl OwnedChildGuard {
-    fn new(mut child: Child, shutdown_budget: Duration) -> Self {
+    fn new(
+        mut child: Child,
+        shutdown_budget: Duration,
+        reaper_tx: Option<std::sync::mpsc::Sender<ReapJob>>,
+    ) -> Self {
         let stdin_writer = child.stdin.take();
-        Self { child: Some(child), stdin_writer, shutdown_budget }
+        Self { child: Some(child), stdin_writer, shutdown_budget, reaper_tx }
     }
 
     fn child_mut(&mut self) -> &mut Child {
@@ -938,19 +1123,23 @@ impl Drop for OwnedChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        let reaper_tx = self.reaper_tx.take();
         let grace = self.shutdown_budget.min(Duration::from_millis(250));
         let deadline = Instant::now() + grace;
         loop {
-            match child.try_wait() {
+            match try_wait_retrying(&mut child) {
                 Ok(Some(_)) => return,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        detach_background_reaper(child, StderrCollector::empty());
+                        handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, StderrCollector::empty());
                         return;
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => return,
+                Err(_) => {
+                    handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, StderrCollector::empty());
+                    return;
+                }
             }
         }
     }
@@ -1015,13 +1204,6 @@ impl Drop for WorkerFinalizerGuard {
     }
 }
 
-fn detach_background_reaper(mut child: Child, mut collector: StderrCollector) {
-    let _ = thread::Builder::new().name("kmscua-lazy-reaper".into()).spawn(move || {
-        let _ = child.wait();
-        collector.stop_and_join_now();
-    });
-}
-
 /// Single worker-owned child stop/reap routine returning `(Option<ExitStatus>, Option<String> cleanup_error, String stderr_tail)`.
 fn cleanup_owned_child(
     mut guard: OwnedChildGuard,
@@ -1030,13 +1212,14 @@ fn cleanup_owned_child(
 ) -> (Option<std::process::ExitStatus>, Option<String>, String) {
     drop(guard.stdin_writer.take());
     let budget = guard.shutdown_budget;
+    let reaper_tx = guard.reaper_tx.take();
     let Some(mut child) = guard.child.take() else {
         collector.stop_and_join_now();
         return (None, None, collector.format_tail());
     };
     let deadline = Instant::now() + budget;
     loop {
-        match child.try_wait() {
+        match try_wait_retrying(&mut child) {
             Ok(Some(status)) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 collector.drain_and_join_bounded(left.min(Duration::from_millis(60)));
@@ -1056,17 +1239,17 @@ fn cleanup_owned_child(
                         "private desktop supervisor (pid {pid}) exceeded {:.1}s cooperative shutdown budget{tail}",
                         budget.as_secs_f32()
                     );
-                    // Transfer sole collector + child ownership to the background reaper.
-                    detach_background_reaper(child, collector);
+                    // Transfer sole collector + child ownership to the pre-running reaper (with fallback).
+                    handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, collector);
                     return (None, Some(msg), tail);
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(left.min(WORKER_POLL_SLICE));
             }
             Err(e) => {
-                collector.stop_and_join_now();
                 let tail = collector.format_tail();
-                let msg = format!("wait for private desktop supervisor failed: {e}{tail}");
+                let msg = format!("{context_label}: wait for private desktop supervisor failed: {e}{tail}");
+                handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, collector);
                 return (None, Some(msg), tail);
             }
         }
@@ -1087,6 +1270,7 @@ impl LazyPrivateBackend {
                 cfg,
                 closing: AtomicBool::new(false),
                 state: Mutex::new(State::Idle { next_gen: 0, prev_worker: None }),
+                reaper: Mutex::new(None),
             }),
         }
     }
@@ -1099,6 +1283,7 @@ impl LazyPrivateBackend {
                 let w = prev_worker.take();
                 *st = State::Closed { cleanup_error: None, done_rx: None, worker: w };
             }
+            State::JoiningPrev { .. } => {}
             State::Starting { gen_id, launch_deadline, stop_flag, cmd_tx, done_rx, worker } => {
                 let g = *gen_id;
                 let dl = *launch_deadline;
@@ -1110,7 +1295,7 @@ impl LazyPrivateBackend {
                 let w = worker.take();
                 *st = State::Stopping {
                     gen_id: g,
-                    launch_deadline: Some(dl),
+                    wait_deadline: Some(dl),
                     reason: StopReason::Closing,
                     done_rx: rx,
                     worker: w,
@@ -1126,7 +1311,7 @@ impl LazyPrivateBackend {
                 let w = worker.take();
                 *st = State::Stopping {
                     gen_id: g,
-                    launch_deadline: None,
+                    wait_deadline: None,
                     reason: StopReason::Closing,
                     done_rx: rx,
                     worker: w,
@@ -1141,28 +1326,62 @@ impl LazyPrivateBackend {
 
     pub async fn finish_shutdown(&self) -> Result<()> {
         self.begin_shutdown();
+        // If a previous worker join task was in progress, await its completion first.
+        let join_prev_rx = {
+            let st = self.inner.state.lock().unwrap();
+            match &*st {
+                State::JoiningPrev { join_rx, .. } => Some(join_rx.clone()),
+                _ => None,
+            }
+        };
+        let mut sender_lost = false;
+        if let Some(mut jrx) = join_prev_rx {
+            if !wait_worker_done(&mut jrx).await {
+                sender_lost = true;
+            }
+            self.begin_shutdown();
+        }
         let wait_rx = {
             let st = self.inner.state.lock().unwrap();
             match &*st {
-                State::Stopping { done_rx, .. } => Some(done_rx.clone()),
+                State::Stopping { done_rx, .. } | State::Starting { done_rx, .. } => Some(done_rx.clone()),
                 State::Failed { done_rx, .. } | State::Closed { done_rx, .. } => done_rx.clone(),
-                State::Idle { .. } | State::Starting { .. } | State::Running { .. } => None,
+                State::Idle { .. } | State::JoiningPrev { .. } | State::Running { .. } => None,
             }
         };
         if let Some(mut rx) = wait_rx {
-            wait_worker_done(&mut rx).await;
+            if !wait_worker_done(&mut rx).await {
+                sender_lost = true;
+            }
         }
-        let (worker, err_msg) = {
+        let (worker, mut err_msg) = {
             let mut st = self.inner.state.lock().unwrap();
             match &mut *st {
                 State::Closed { cleanup_error, worker, .. } | State::Failed { cleanup_error, worker, .. } => {
                     (worker.take(), cleanup_error.clone())
                 }
-                State::Stopping { worker, .. } => (worker.take(), None),
+                State::Stopping { worker, .. } | State::Starting { worker, .. } => {
+                    let w = worker.take();
+                    let lost_msg =
+                        "lazy private desktop supervisor terminated without finalizing shutdown".to_owned();
+                    *st =
+                        State::Closed { cleanup_error: Some(lost_msg.clone()), done_rx: None, worker: None };
+                    (w, Some(lost_msg))
+                }
                 State::Idle { prev_worker, .. } => (prev_worker.take(), None),
-                _ => (None, None),
+                State::JoiningPrev { .. } => {
+                    let lost_msg =
+                        "lazy private desktop previous worker join terminated unexpectedly".to_owned();
+                    *st =
+                        State::Closed { cleanup_error: Some(lost_msg.clone()), done_rx: None, worker: None };
+                    (None, Some(lost_msg))
+                }
+                State::Running { worker, .. } => (worker.take(), None),
             }
         };
+        if sender_lost && err_msg.is_none() {
+            err_msg = Some("lazy private desktop supervisor channel closed before completion".into());
+        }
         let mut join_err: Option<String> = None;
         if let Some(handle) = worker {
             match tokio::task::spawn_blocking(move || join_worker_handle(handle)).await {
@@ -1202,7 +1421,7 @@ impl LazyPrivateBackend {
                 let w = worker.take();
                 *st = State::Stopping {
                     gen_id: g,
-                    launch_deadline: None,
+                    wait_deadline: None,
                     reason: StopReason::StickyFailure { dir, error: cause },
                     done_rx: rx,
                     worker: w,
@@ -1212,19 +1431,86 @@ impl LazyPrivateBackend {
         }
     }
 
-    pub fn is_committed_pin_live(&self, pin_id: (u64, u64)) -> bool {
-        let session = {
+    pub fn is_committed_pin_still_live_fast(&self, pin_id: (u64, u64)) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        match &*st {
+            State::Running { gen_id, session, .. } => {
+                *gen_id == session.gen_id
+                    && session.desktop.socket_pin_id() == pin_id
+                    && session.alive_flag.load(Ordering::Acquire)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn observe_committed_pin(&self, pin_id: (u64, u64)) -> CommittedPinObservation {
+        let (expected_gen, session) = {
             let st = self.inner.state.lock().unwrap();
             match &*st {
-                State::Running { gen_id, session, .. }
-                    if *gen_id == session.gen_id && session.alive_flag.load(Ordering::Acquire) =>
-                {
-                    session.clone()
+                State::Running { gen_id, session, .. } if *gen_id == session.gen_id => {
+                    if !session.alive_flag.load(Ordering::Acquire) {
+                        let reason = session
+                            .exit_reason
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "private desktop exited during request".into());
+                        return CommittedPinObservation::Exited(reason);
+                    }
+                    (*gen_id, session.clone())
                 }
-                _ => return false,
+                State::Failed { error, .. }
+                | State::Stopping { reason: StopReason::StickyFailure { error, .. }, .. } => {
+                    return CommittedPinObservation::Exited(error.clone());
+                }
+                _ => return CommittedPinObservation::Exited("private desktop exited during request".into()),
             }
         };
-        session.desktop.socket_pin_id() == pin_id && session.desktop.verify_live_pin().is_ok()
+        if session.desktop.socket_pin_id() != pin_id {
+            return CommittedPinObservation::Replaced;
+        }
+        match session.desktop.check_live_pin_status() {
+            kmscua_desktop::backend::PrivatePinStatus::Replaced => CommittedPinObservation::Replaced,
+            kmscua_desktop::backend::PrivatePinStatus::Missing => CommittedPinObservation::Missing,
+            kmscua_desktop::backend::PrivatePinStatus::Indeterminate(detail) => {
+                CommittedPinObservation::Indeterminate(detail)
+            }
+            kmscua_desktop::backend::PrivatePinStatus::Matching(cur_id) if cur_id == pin_id => {
+                let st = self.inner.state.lock().unwrap();
+                match &*st {
+                    State::Running { gen_id, session: cur_sess, .. }
+                        if *gen_id == expected_gen
+                            && cur_sess.gen_id == expected_gen
+                            && cur_sess.alive_flag.load(Ordering::Acquire) =>
+                    {
+                        CommittedPinObservation::Live
+                    }
+                    _ => {
+                        let reason = session
+                            .exit_reason
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "private desktop exited during request".into());
+                        CommittedPinObservation::Exited(reason)
+                    }
+                }
+            }
+            kmscua_desktop::backend::PrivatePinStatus::Matching(_) => CommittedPinObservation::Replaced,
+        }
+    }
+
+    pub fn current_indeterminate_doctor(&self, detail: &str, buttons: Option<Handedness>) -> String {
+        let dir = {
+            let st = self.inner.state.lock().unwrap();
+            match &*st {
+                State::Running { session, .. } => Some(session.dir.clone()),
+                State::Failed { dir, .. }
+                | State::Stopping { reason: StopReason::StickyFailure { dir, .. }, .. } => dir.clone(),
+                _ => None,
+            }
+        };
+        self.format_failed_doctor(dir.as_deref(), detail, buttons)
     }
 
     pub fn current_failed_doctor(&self, buttons: Option<Handedness>) -> String {
@@ -1236,7 +1522,7 @@ impl LazyPrivateBackend {
                     (dir.clone(), error.clone())
                 }
                 State::Running { session, .. } => {
-                    (Some(session.dir.clone()), "private desktop session unavailable".into())
+                    (Some(session.dir.clone()), "cannot verify private desktop socket pin".into())
                 }
                 _ => (None, "private desktop session unavailable".into()),
             }
@@ -1245,11 +1531,13 @@ impl LazyPrivateBackend {
     }
 
     pub fn empty_screen_hint_for_pin(&self, expected_pin: Option<(u64, u64)>) -> Option<String> {
-        let session = {
+        let (expected_gen, session) = {
             let st = self.inner.state.lock().unwrap();
             match &*st {
-                State::Running { session, .. } if session.alive_flag.load(Ordering::Acquire) => {
-                    session.clone()
+                State::Running { gen_id, session, .. }
+                    if *gen_id == session.gen_id && session.alive_flag.load(Ordering::Acquire) =>
+                {
+                    (*gen_id, session.clone())
                 }
                 _ => return None,
             }
@@ -1259,7 +1547,15 @@ impl LazyPrivateBackend {
                 return None;
             }
         }
-        if session.desktop.verify_live_pin().is_err() {
+        if !matches!(
+            session.desktop.check_live_pin_status(),
+            kmscua_desktop::backend::PrivatePinStatus::Matching(_)
+        ) {
+            return None;
+        }
+        if !self.is_committed_pin_still_live_fast(session.desktop.socket_pin_id())
+            || session.gen_id != expected_gen
+        {
             return None;
         }
         Some(format!(
@@ -1282,6 +1578,7 @@ impl LazyPrivateBackend {
                     bail!("private desktop session is closed");
                 }
                 State::Idle { .. }
+                | State::JoiningPrev { .. }
                 | State::Starting { .. }
                 | State::Stopping { reason: StopReason::RollbackToIdle, .. } => {
                     bail!("lazy private desktop has not been initialized")
@@ -1298,12 +1595,24 @@ impl LazyPrivateBackend {
             self.retire_failed(reason.clone());
             bail!("{reason}");
         }
-        if let Err(pin_err) = session.desktop.verify_live_pin() {
-            let msg = format!("{pin_err:#}");
-            self.retire_failed(msg.clone());
-            bail!("{msg}");
+        match session.desktop.check_live_pin_status() {
+            kmscua_desktop::backend::PrivatePinStatus::Matching(_) => Ok(session),
+            kmscua_desktop::backend::PrivatePinStatus::Replaced => {
+                let msg = "private session replaced".to_owned();
+                self.retire_failed(msg.clone());
+                bail!("{msg}");
+            }
+            kmscua_desktop::backend::PrivatePinStatus::Missing => {
+                let msg = "private desktop control socket disappeared".to_owned();
+                self.retire_failed(msg.clone());
+                bail!("{msg}");
+            }
+            kmscua_desktop::backend::PrivatePinStatus::Indeterminate(detail) => {
+                // Transient filesystem metadata failure: refuse input/capture on this call WITHOUT
+                // tearing down the live desktop!
+                bail!("cannot verify private desktop socket pin: {detail}");
+            }
         }
-        Ok(session)
     }
 
     fn format_failed_doctor(&self, dir: Option<&Path>, detail: &str, buttons: Option<Handedness>) -> String {
@@ -1340,6 +1649,9 @@ impl LazyPrivateBackend {
         F: FnOnce(&PrivateDesktop) -> Result<(u64, u64)>,
     {
         tokio::pin!(ct_fut);
+        // Allocate ONE absolute deadline for this admission turn so waiting on rollback or
+        // previous-worker join never resets a fresh 45s budget.
+        let turn_deadline = Instant::now() + self.inner.cfg.launch_timeout;
         let mut commit_fn = Some(commit_endpoint);
         loop {
             if ct_cancelled() {
@@ -1352,15 +1664,18 @@ impl LazyPrivateBackend {
             enum Step {
                 AlreadyRunning(CommittedSession),
                 AlreadyFailed(String),
+                WaitJoinPrev {
+                    join_rx: tokio::sync::watch::Receiver<bool>,
+                },
                 WaitRollback {
                     wait_gen: u64,
                     wait_rx: tokio::sync::watch::Receiver<bool>,
-                    wait_deadline: Option<Instant>,
+                    wait_deadline: Instant,
                 },
+                TimedOutBeforeSpawn(String),
                 Reserved {
                     gen_id: u64,
                     launch_deadline: Instant,
-                    prev_worker: Option<JoinHandle<()>>,
                     stop_flag: Arc<AtomicBool>,
                     cmd_rx: std::sync::mpsc::Receiver<WorkerCmd>,
                     done_tx: tokio::sync::watch::Sender<bool>,
@@ -1381,44 +1696,107 @@ impl LazyPrivateBackend {
                     State::Closed { .. } | State::Stopping { reason: StopReason::Closing, .. } => {
                         return Err(rmcp::ErrorData::internal_error("server shutting down", None));
                     }
+                    State::JoiningPrev { join_rx, .. } => Step::WaitJoinPrev { join_rx: join_rx.clone() },
                     State::Stopping {
                         gen_id,
-                        launch_deadline,
+                        wait_deadline,
                         reason: StopReason::RollbackToIdle,
                         done_rx,
                         ..
-                    } => Step::WaitRollback {
-                        wait_gen: *gen_id,
-                        wait_rx: done_rx.clone(),
-                        wait_deadline: *launch_deadline,
-                    },
+                    } => {
+                        let rb_dl = wait_deadline
+                            .unwrap_or_else(|| Instant::now() + self.inner.cfg.shutdown_budget)
+                            .min(turn_deadline);
+                        Step::WaitRollback {
+                            wait_gen: *gen_id,
+                            wait_rx: done_rx.clone(),
+                            wait_deadline: rb_dl,
+                        }
+                    }
                     State::Starting { gen_id, launch_deadline, done_rx, .. } => Step::WaitRollback {
                         wait_gen: *gen_id,
                         wait_rx: done_rx.clone(),
-                        wait_deadline: Some(*launch_deadline),
+                        wait_deadline: (*launch_deadline).min(turn_deadline),
                     },
                     State::Idle { next_gen, prev_worker } => {
-                        let gen_id = *next_gen + 1;
-                        let launch_deadline = Instant::now() + self.inner.cfg.launch_timeout;
-                        let old_worker = prev_worker.take();
-                        let stop_flag = Arc::new(AtomicBool::new(false));
-                        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-                        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-                        *st = State::Starting {
-                            gen_id,
-                            launch_deadline,
-                            stop_flag: stop_flag.clone(),
-                            cmd_tx: Some(cmd_tx),
-                            done_rx,
-                            worker: None,
-                        };
-                        Step::Reserved {
-                            gen_id,
-                            launch_deadline,
-                            prev_worker: old_worker,
-                            stop_flag,
-                            cmd_rx,
-                            done_tx,
+                        if let Some(old_h) = prev_worker.take() {
+                            // Join `prev_worker` inside an owned `JoiningPrev` background task so
+                            // cancelling or dropping a retry mid-join never leaks `old_h` or
+                            // leaves an unspawned `Starting`/`Stopping` state!
+                            let saved_gen = *next_gen;
+                            let (join_tx, join_rx) = tokio::sync::watch::channel(false);
+                            *st = State::JoiningPrev { join_rx: join_rx.clone() };
+                            let inner_bg = self.inner.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let res = join_worker_handle(old_h);
+                                let closing = inner_bg.closing.load(Ordering::Acquire);
+                                let mut gst = inner_bg.state.lock().unwrap();
+                                if matches!(&*gst, State::JoiningPrev { .. }) {
+                                    *gst = match res {
+                                        Ok(()) => {
+                                            if closing {
+                                                State::Closed {
+                                                    cleanup_error: None,
+                                                    done_rx: None,
+                                                    worker: None,
+                                                }
+                                            } else {
+                                                State::Idle { next_gen: saved_gen, prev_worker: None }
+                                            }
+                                        }
+                                        Err(pe) => {
+                                            if closing {
+                                                State::Closed {
+                                                    cleanup_error: Some(pe),
+                                                    done_rx: None,
+                                                    worker: None,
+                                                }
+                                            } else {
+                                                State::Failed {
+                                                    dir: None,
+                                                    error: pe.clone(),
+                                                    cleanup_error: Some(pe),
+                                                    done_rx: None,
+                                                    worker: None,
+                                                }
+                                            }
+                                        }
+                                    };
+                                }
+                                drop(gst);
+                                let _ = join_tx.send(true);
+                            });
+                            Step::WaitJoinPrev { join_rx }
+                        } else if Instant::now() >= turn_deadline {
+                            let msg = "timed out starting lazy private desktop".to_owned();
+                            *st = State::Failed {
+                                dir: None,
+                                error: msg.clone(),
+                                cleanup_error: None,
+                                done_rx: None,
+                                worker: None,
+                            };
+                            Step::TimedOutBeforeSpawn(msg)
+                        } else {
+                            let gen_id = *next_gen + 1;
+                            let stop_flag = Arc::new(AtomicBool::new(false));
+                            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+                            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                            *st = State::Starting {
+                                gen_id,
+                                launch_deadline: turn_deadline,
+                                stop_flag: stop_flag.clone(),
+                                cmd_tx: Some(cmd_tx),
+                                done_rx,
+                                worker: None,
+                            };
+                            Step::Reserved {
+                                gen_id,
+                                launch_deadline: turn_deadline,
+                                stop_flag,
+                                cmd_rx,
+                                done_tx,
+                            }
                         }
                     }
                 }
@@ -1441,15 +1819,14 @@ impl LazyPrivateBackend {
                     }
                     return Ok(LazyAdmission::Ready);
                 }
-                Step::AlreadyFailed(error) => {
+                Step::AlreadyFailed(error) | Step::TimedOutBeforeSpawn(error) => {
                     if tool_name == "doctor" {
                         return Ok(LazyAdmission::FailedDiagnostic);
                     }
                     return Err(rmcp::ErrorData::internal_error(error, None));
                 }
-                Step::WaitRollback { wait_gen, mut wait_rx, wait_deadline } => {
+                Step::WaitJoinPrev { mut join_rx } => {
                     let mut shut = shutdown_rx.clone();
-                    let dl = wait_deadline.unwrap_or_else(|| Instant::now() + self.inner.cfg.shutdown_budget);
                     tokio::select! {
                         biased;
                         _ = &mut ct_fut => {
@@ -1458,7 +1835,44 @@ impl LazyPrivateBackend {
                         _ = wait_for_true(&mut shut) => {
                             return Err(rmcp::ErrorData::internal_error("server shutting down", None));
                         }
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(dl)) => {
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(turn_deadline)) => {
+                            let msg = "timed out waiting for previous lazy supervisor cleanup".to_owned();
+                            if tool_name == "doctor" {
+                                return Ok(LazyAdmission::FailedDiagnostic);
+                            }
+                            return Err(rmcp::ErrorData::internal_error(msg, None));
+                        }
+                        done_ok = wait_worker_done(&mut join_rx) => {
+                            if !done_ok {
+                                let msg = "previous lazy supervisor join channel closed unexpectedly".to_owned();
+                                let mut st = self.inner.state.lock().unwrap();
+                                *st = State::Failed {
+                                    dir: None,
+                                    error: msg.clone(),
+                                    cleanup_error: Some(msg.clone()),
+                                    done_rx: None,
+                                    worker: None,
+                                };
+                                if tool_name == "doctor" {
+                                    return Ok(LazyAdmission::FailedDiagnostic);
+                                }
+                                return Err(rmcp::ErrorData::internal_error(msg, None));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Step::WaitRollback { wait_gen, mut wait_rx, wait_deadline } => {
+                    let mut shut = shutdown_rx.clone();
+                    tokio::select! {
+                        biased;
+                        _ = &mut ct_fut => {
+                            return Err(rmcp::ErrorData::internal_error("request cancelled", None));
+                        }
+                        _ = wait_for_true(&mut shut) => {
+                            return Err(rmcp::ErrorData::internal_error("server shutting down", None));
+                        }
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(wait_deadline)) => {
                             let msg = "timed out waiting for previous lazy private desktop startup/rollback".to_owned();
                             {
                                 let mut st = self.inner.state.lock().unwrap();
@@ -1470,7 +1884,6 @@ impl LazyPrivateBackend {
                             return Err(rmcp::ErrorData::internal_error(msg, None));
                         }
                         _ = wait_worker_done(&mut wait_rx) => {
-                            // Guard against any impossible stuck Starting/Stopping state if done_tx closed without finalizing.
                             let mut st = self.inner.state.lock().unwrap();
                             if matches!(&*st, State::Starting { gen_id: g, .. } | State::Stopping { gen_id: g, .. } if *g == wait_gen) {
                                 let prev = std::mem::replace(&mut *st, State::Idle { next_gen: wait_gen, prev_worker: None });
@@ -1490,47 +1903,14 @@ impl LazyPrivateBackend {
                         }
                     }
                 }
-                Step::Reserved { gen_id, launch_deadline, prev_worker, stop_flag, cmd_rx, done_tx } => {
-                    let mut rollback_guard =
-                        PreCommitRollbackGuard { inner: self.inner.clone(), gen_id, armed: true };
-                    // Join any retained previous rolled-back worker handle outside the state lock before reuse.
-                    if let Some(old_h) = prev_worker {
-                        let join_res = tokio::task::spawn_blocking(move || join_worker_handle(old_h)).await;
-                        match join_res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(pe)) => {
-                                rollback_guard.disarm();
-                                let mut st = self.inner.state.lock().unwrap();
-                                *st = State::Failed {
-                                    dir: None,
-                                    error: pe.clone(),
-                                    cleanup_error: Some(pe.clone()),
-                                    done_rx: None,
-                                    worker: None,
-                                };
-                                if tool_name == "doctor" {
-                                    return Ok(LazyAdmission::FailedDiagnostic);
-                                }
-                                return Err(rmcp::ErrorData::internal_error(pe, None));
-                            }
-                            Err(je) => {
-                                let msg = format!("join previous lazy supervisor failed: {je}");
-                                rollback_guard.disarm();
-                                let mut st = self.inner.state.lock().unwrap();
-                                *st = State::Failed {
-                                    dir: None,
-                                    error: msg.clone(),
-                                    cleanup_error: Some(msg.clone()),
-                                    done_rx: None,
-                                    worker: None,
-                                };
-                                if tool_name == "doctor" {
-                                    return Ok(LazyAdmission::FailedDiagnostic);
-                                }
-                                return Err(rmcp::ErrorData::internal_error(msg, None));
-                            }
-                        }
-                    }
+                Step::Reserved { gen_id, launch_deadline, stop_flag, cmd_rx, done_tx } => {
+                    // Zero `.await` points between `Step::Reserved` and `thread::spawn`!
+                    let mut rollback_guard = PreCommitRollbackGuard {
+                        inner: self.inner.clone(),
+                        gen_id,
+                        worker_spawned: false,
+                        armed: true,
+                    };
                     if ct_cancelled() {
                         return Err(rmcp::ErrorData::internal_error("request cancelled", None));
                     }
@@ -1575,7 +1955,10 @@ impl LazyPrivateBackend {
                             );
                         });
                     let handle = match spawn_res {
-                        Ok(h) => h,
+                        Ok(h) => {
+                            rollback_guard.mark_spawned();
+                            h
+                        }
                         Err(e) => {
                             let msg = format!("failed to spawn lazy private supervisor thread: {e}");
                             rollback_guard.disarm();
@@ -1703,35 +2086,157 @@ impl LazyPrivateBackend {
                             return Err(rmcp::ErrorData::internal_error(fail.error, None));
                         }
                         Ok(Ok(candidate)) => {
-                            // Verify live socket pin off the executor BEFORE taking the state mutex!
+                            // Verify live socket pin off the executor BEFORE taking the state mutex,
+                            // racing against cancellation, shutdown, and the turn's absolute deadline!
                             let desk_for_pin = candidate.desktop.clone();
-                            let pin_check =
-                                tokio::task::spawn_blocking(move || desk_for_pin.verify_live_pin())
-                                    .await
-                                    .map_err(|e| anyhow!("join pin check: {e}"))
-                                    .and_then(|r| r);
+                            let mut pin_task =
+                                tokio::task::spawn_blocking(move || desk_for_pin.check_live_pin_status());
+                            let mut shut_pin = shutdown_rx.clone();
+                            enum PinSelect {
+                                Cancelled,
+                                ShuttingDown,
+                                TimedOut,
+                                Done(
+                                    std::result::Result<
+                                        kmscua_desktop::backend::PrivatePinStatus,
+                                        tokio::task::JoinError,
+                                    >,
+                                ),
+                            }
+                            let pin_sel = tokio::select! {
+                                biased;
+                                res = &mut pin_task => PinSelect::Done(res),
+                                _ = &mut ct_fut => PinSelect::Cancelled,
+                                _ = wait_for_true(&mut shut_pin) => PinSelect::ShuttingDown,
+                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(launch_deadline)) => PinSelect::TimedOut,
+                            };
+                            let pin_status = match pin_sel {
+                                PinSelect::Cancelled => {
+                                    return Err(rmcp::ErrorData::internal_error("request cancelled", None));
+                                }
+                                PinSelect::ShuttingDown => {
+                                    return Err(rmcp::ErrorData::internal_error(
+                                        "server shutting down",
+                                        None,
+                                    ));
+                                }
+                                PinSelect::TimedOut => {
+                                    let msg = "timed out verifying private desktop socket pin".to_owned();
+                                    {
+                                        let mut st = self.inner.state.lock().unwrap();
+                                        fail_starting_or_rollback_locked(
+                                            &mut st,
+                                            gen_id,
+                                            Some(candidate.dir.clone()),
+                                            msg.clone(),
+                                        );
+                                    }
+                                    rollback_guard.disarm();
+                                    if tool_name == "doctor" {
+                                        return Ok(LazyAdmission::FailedDiagnostic);
+                                    }
+                                    return Err(rmcp::ErrorData::internal_error(msg, None));
+                                }
+                                PinSelect::Done(Ok(st_pin)) => st_pin,
+                                PinSelect::Done(Err(je)) => {
+                                    let msg = format!("private desktop pin check task failed: {je}");
+                                    {
+                                        let mut st = self.inner.state.lock().unwrap();
+                                        fail_starting_or_rollback_locked(
+                                            &mut st,
+                                            gen_id,
+                                            Some(candidate.dir.clone()),
+                                            msg.clone(),
+                                        );
+                                    }
+                                    rollback_guard.disarm();
+                                    if tool_name == "doctor" {
+                                        return Ok(LazyAdmission::FailedDiagnostic);
+                                    }
+                                    return Err(rmcp::ErrorData::internal_error(msg, None));
+                                }
+                            };
+                            // Record an established pin failure BEFORE checking late cancellation so a
+                            // genuine missing/replaced socket is never silently rolled back to Idle!
+                            match pin_status {
+                                kmscua_desktop::backend::PrivatePinStatus::Matching(_) => {}
+                                kmscua_desktop::backend::PrivatePinStatus::Replaced => {
+                                    let msg =
+                                        "private desktop pin invalid before commit: private session replaced"
+                                            .to_owned();
+                                    {
+                                        let mut st = self.inner.state.lock().unwrap();
+                                        fail_starting_or_rollback_locked(
+                                            &mut st,
+                                            gen_id,
+                                            Some(candidate.dir.clone()),
+                                            msg.clone(),
+                                        );
+                                    }
+                                    rollback_guard.disarm();
+                                    if ct_cancelled() {
+                                        return Err(rmcp::ErrorData::internal_error(
+                                            "request cancelled",
+                                            None,
+                                        ));
+                                    }
+                                    if tool_name == "doctor" {
+                                        return Ok(LazyAdmission::FailedDiagnostic);
+                                    }
+                                    return Err(rmcp::ErrorData::internal_error(msg, None));
+                                }
+                                kmscua_desktop::backend::PrivatePinStatus::Missing => {
+                                    let msg = "private desktop pin invalid before commit: private desktop control socket disappeared".to_owned();
+                                    {
+                                        let mut st = self.inner.state.lock().unwrap();
+                                        fail_starting_or_rollback_locked(
+                                            &mut st,
+                                            gen_id,
+                                            Some(candidate.dir.clone()),
+                                            msg.clone(),
+                                        );
+                                    }
+                                    rollback_guard.disarm();
+                                    if ct_cancelled() {
+                                        return Err(rmcp::ErrorData::internal_error(
+                                            "request cancelled",
+                                            None,
+                                        ));
+                                    }
+                                    if tool_name == "doctor" {
+                                        return Ok(LazyAdmission::FailedDiagnostic);
+                                    }
+                                    return Err(rmcp::ErrorData::internal_error(msg, None));
+                                }
+                                kmscua_desktop::backend::PrivatePinStatus::Indeterminate(detail) => {
+                                    let msg = format!("private desktop pin invalid before commit: {detail}");
+                                    {
+                                        let mut st = self.inner.state.lock().unwrap();
+                                        fail_starting_or_rollback_locked(
+                                            &mut st,
+                                            gen_id,
+                                            Some(candidate.dir.clone()),
+                                            msg.clone(),
+                                        );
+                                    }
+                                    rollback_guard.disarm();
+                                    if ct_cancelled() {
+                                        return Err(rmcp::ErrorData::internal_error(
+                                            "request cancelled",
+                                            None,
+                                        ));
+                                    }
+                                    if tool_name == "doctor" {
+                                        return Ok(LazyAdmission::FailedDiagnostic);
+                                    }
+                                    return Err(rmcp::ErrorData::internal_error(msg, None));
+                                }
+                            }
                             if ct_cancelled() {
                                 return Err(rmcp::ErrorData::internal_error("request cancelled", None));
                             }
                             if self.inner.closing.load(Ordering::Acquire) || *shutdown_rx.borrow() {
                                 return Err(rmcp::ErrorData::internal_error("server shutting down", None));
-                            }
-                            if let Err(pin_err) = pin_check {
-                                let msg = format!("private desktop pin invalid before commit: {pin_err:#}");
-                                {
-                                    let mut st = self.inner.state.lock().unwrap();
-                                    fail_starting_or_rollback_locked(
-                                        &mut st,
-                                        gen_id,
-                                        Some(candidate.dir.clone()),
-                                        msg.clone(),
-                                    );
-                                }
-                                rollback_guard.disarm();
-                                if tool_name == "doctor" {
-                                    return Ok(LazyAdmission::FailedDiagnostic);
-                                }
-                                return Err(rmcp::ErrorData::internal_error(msg, None));
                             }
                             if Instant::now() >= launch_deadline {
                                 let msg = "timed out before committing private desktop session".to_owned();
@@ -1758,6 +2263,20 @@ impl LazyPrivateBackend {
                             }
                             if self.inner.closing.load(Ordering::Acquire) || *shutdown_rx.borrow() {
                                 return Err(rmcp::ErrorData::internal_error("server shutting down", None));
+                            }
+                            if Instant::now() >= launch_deadline {
+                                let msg = "timed out before committing private desktop session".to_owned();
+                                fail_starting_or_rollback_locked(
+                                    &mut st,
+                                    gen_id,
+                                    Some(candidate.dir.clone()),
+                                    msg.clone(),
+                                );
+                                rollback_guard.disarm();
+                                if tool_name == "doctor" {
+                                    return Ok(LazyAdmission::FailedDiagnostic);
+                                }
+                                return Err(rmcp::ErrorData::internal_error(msg, None));
                             }
                             if !candidate.alive_flag.load(Ordering::Acquire) {
                                 let msg = candidate
@@ -1871,10 +2390,13 @@ async fn wait_for_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-async fn wait_worker_done(rx: &mut tokio::sync::watch::Receiver<bool>) {
-    while !*rx.borrow_and_update() {
+async fn wait_worker_done(rx: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+    loop {
+        if *rx.borrow_and_update() {
+            return true;
+        }
         if rx.changed().await.is_err() {
-            break;
+            return *rx.borrow();
         }
     }
 }
@@ -1888,12 +2410,12 @@ fn fail_starting_or_rollback_locked(st: &mut State, gen_id: u64, dir: Option<Pat
                 if let Some(tx) = cmd_tx.take() {
                     let _ = tx.send(WorkerCmd::Fail);
                 }
-                if *done_rx.borrow() || done_rx.has_changed().is_err() {
+                if *done_rx.borrow() || (worker.is_none() && done_rx.has_changed().is_err()) {
                     *st = State::Failed { dir, error, cleanup_error: None, done_rx: Some(done_rx), worker };
                 } else {
                     *st = State::Stopping {
                         gen_id,
-                        launch_deadline: Some(launch_deadline),
+                        wait_deadline: Some(launch_deadline),
                         reason: StopReason::StickyFailure { dir, error },
                         done_rx,
                         worker,
@@ -1976,7 +2498,12 @@ fn finish_worker_state(
                     }
                 }
                 StopReason::StickyFailure { dir, error } => {
-                    let base_err = default_fail.map(|(_, e)| e).unwrap_or(error);
+                    let eff_dir = dir.or_else(|| default_fail.as_ref().and_then(|(d, _)| d.clone()));
+                    let base_err = if !error.is_empty() {
+                        error
+                    } else {
+                        default_fail.map(|(_, e)| e).unwrap_or_else(|| "private desktop stopped".into())
+                    };
                     let full_err = match &reap_err {
                         Some(re) if !base_err.contains(re) => format!("{base_err}; cleanup failed: {re}"),
                         _ => base_err,
@@ -1985,7 +2512,7 @@ fn finish_worker_state(
                         State::Closed { cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                     } else {
                         State::Failed {
-                            dir,
+                            dir: eff_dir,
                             error: full_err,
                             cleanup_error: reap_err,
                             done_rx: Some(done_rx),
@@ -2048,38 +2575,41 @@ fn run_worker(
         return;
     }
 
-    let mut preflight_cancelled = false;
+    let check_live_or_deadline = || -> Result<()> {
+        if should_stop() {
+            return Err(kmscua::RequestCancelled.into());
+        }
+        check_deadline()
+    };
     let preflight = (|| -> Result<(ValidatedHelperDir, PathBuf, String, u32)> {
-        check_deadline()?;
+        check_live_or_deadline()?;
         let uid = std::fs::metadata("/proc/self").context("inspect /proc/self")?.uid();
         let raw_exe = std::env::current_exe().context("locate cua executable")?;
         let canonical_exe =
             std::fs::canonicalize(&raw_exe).with_context(|| format!("canonicalize {}", raw_exe.display()))?;
-        if should_stop() {
-            preflight_cancelled = true;
-            bail!("request cancelled");
-        }
-        check_deadline()?;
+        check_live_or_deadline()?;
         let ov_env = match &cfg.libdir_override {
             Some(ov) => Some(ov.clone()),
             None => std::env::var_os("KMSCUA_PRIVATE_LIBDIR"),
         };
-        let helper = resolve_helper_dir_with(ov_env.as_deref(), &canonical_exe, uid, cfg.tablet)?;
-        if should_stop() {
-            preflight_cancelled = true;
-            bail!("request cancelled");
-        }
-        check_deadline()?;
+        let helper = resolve_helper_dir_cancellable(
+            ov_env.as_deref(),
+            &canonical_exe,
+            uid,
+            cfg.tablet,
+            &check_live_or_deadline,
+        )?;
+        check_live_or_deadline()?;
         let python = resolve_trusted_python(uid)?;
         let controlled_path = build_controlled_path(uid)?;
-        check_deadline()?;
+        check_live_or_deadline()?;
         Ok((helper, python, controlled_path, uid))
     })();
 
     let (helper, python, controlled_path, uid) = match preflight {
         Ok(v) => v,
         Err(e) => {
-            if preflight_cancelled && should_stop() {
+            if e.downcast_ref::<kmscua::RequestCancelled>().is_some() && should_stop() {
                 finalizer.complete(None, None, true);
                 return;
             }
@@ -2173,6 +2703,19 @@ fn run_worker(
         return;
     }
 
+    // Ensure the background reaper thread is running BEFORE `cmd.spawn()` so no `Child` can ever
+    // be spawned without a guaranteed-live reaper channel!
+    let reaper_tx = match ensure_reaper_sender(&weak_inner) {
+        Ok(tx) => tx,
+        Err(e) => {
+            let msg = format!("spawn background reaper thread failed: {e}");
+            record_worker_primary_failure(&weak_inner, gen_id, None, msg.clone());
+            let _ = cand_tx.send(Err(StartFailure { error: msg.clone() }));
+            finalizer.complete(Some((None, msg)), None, false);
+            return;
+        }
+    };
+
     let spawn_result = cmd.spawn().with_context(|| format!("spawn {}", helper.start_path.display()));
     // Drop `cmd` immediately so its `Stdio::from(ready_child)` FD closes in the parent process!
     drop(cmd);
@@ -2189,7 +2732,7 @@ fn run_worker(
 
     let err_pipe_opt = child.stderr.take();
     // Install `OwnedChildGuard` immediately after spawn before any fallible thread creation!
-    let mut child_guard = OwnedChildGuard::new(child, cfg.shutdown_budget);
+    let mut child_guard = OwnedChildGuard::new(child, cfg.shutdown_budget, Some(reaper_tx));
     let mut collector = match err_pipe_opt {
         Some(err_pipe) => match StderrCollector::spawn(err_pipe) {
             Ok(c) => c,
@@ -2216,21 +2759,39 @@ fn run_worker(
 
     // Read READY JSON line while monitoring child liveness, launch deadline, and stop_flag.
     let cancelled_at_checkpoint = AtomicBool::new(false);
+    let exited_before_cleanup = AtomicBool::new(false);
     let raw_ready_res = {
         let child_cell = Mutex::new(child_guard.child_mut());
         read_bounded_ready_line(&mut ready_parent, MAX_READY_BYTES, launch_deadline, &|| {
             if should_stop() {
                 cancelled_at_checkpoint.store(true, Ordering::Release);
-                bail!("request cancelled");
+                return Err(kmscua::RequestCancelled.into());
             }
             let mut c = child_cell.lock().unwrap();
-            if let Some(status) = c.try_wait().context("poll private desktop launcher")? {
+            if let Some(status) = try_wait_retrying(&mut c).context("poll private desktop launcher")? {
+                exited_before_cleanup.store(true, Ordering::Release);
                 bail!("private desktop launcher exited ({status}) before readiness");
             }
             Ok(())
         })
     };
+    let zero_byte_ready_eof =
+        raw_ready_res.as_ref().err().is_some_and(|e| e.downcast_ref::<EmptyReadinessEof>().is_some());
     drop(ready_parent);
+
+    // If the launcher closed `ready_fd` with zero bytes (standard startup preflight failure where
+    // `finally:` closes FD 1 right before `sys.exit(1)`), observe its own exit status while `stdin`
+    // is STILL OPEN so we positively distinguish a startup exit from a cleanup exit!
+    if zero_byte_ready_eof && !exited_before_cleanup.load(Ordering::Acquire) {
+        let settle_until = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < settle_until {
+            if let Ok(Some(_)) = try_wait_retrying(child_guard.child_mut()) {
+                exited_before_cleanup.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     let mut announced_dir: Option<PathBuf> = None;
     let attach_res: Result<CommittedSession> = (|| {
@@ -2254,9 +2815,12 @@ fn run_worker(
         );
         if should_stop() {
             cancelled_at_checkpoint.store(true, Ordering::Release);
-            bail!("request cancelled");
+            return Err(kmscua::RequestCancelled.into());
         }
-        if let Some(status) = child_guard.child_mut().try_wait().context("poll private desktop launcher")? {
+        if let Some(status) =
+            try_wait_retrying(child_guard.child_mut()).context("poll private desktop launcher")?
+        {
+            exited_before_cleanup.store(true, Ordering::Release);
             bail!("private desktop launcher exited ({status}) during attach");
         }
         let expected = ExpectedPrivateSession {
@@ -2278,9 +2842,12 @@ fn run_worker(
             PrivateDesktop::open_expected_until(&dir_path, Some(expected), launch_deadline, &open_stop)?;
         if should_stop() {
             cancelled_at_checkpoint.store(true, Ordering::Release);
-            bail!("request cancelled");
+            return Err(kmscua::RequestCancelled.into());
         }
-        if let Some(status) = child_guard.child_mut().try_wait().context("poll private desktop launcher")? {
+        if let Some(status) =
+            try_wait_retrying(child_guard.child_mut()).context("poll private desktop launcher")?
+        {
+            exited_before_cleanup.store(true, Ordering::Release);
             bail!("private desktop launcher exited ({status}) before commit");
         }
         check_deadline()?;
@@ -2298,15 +2865,21 @@ fn run_worker(
     let session = match attach_res {
         Ok(s) => s,
         Err(err) => {
-            let pure_cancel = cancelled_at_checkpoint.load(Ordering::Acquire)
-                && should_stop()
-                && err.to_string() == "request cancelled";
+            let is_typed_cancel = err.downcast_ref::<kmscua::RequestCancelled>().is_some();
+            let pure_cancel =
+                cancelled_at_checkpoint.load(Ordering::Acquire) && should_stop() && is_typed_cancel;
             if pure_cancel {
                 let (_st, reap_err, _tail) =
                     cleanup_owned_child(child_guard, collector, "cancelled lazy desktop cleanup");
                 let clean_cancel = reap_err.is_none();
                 finalizer.complete(None, reap_err, clean_cancel);
                 return;
+            }
+            // Check if the child had already exited on its own before cooperative cleanup runs!
+            if !exited_before_cleanup.load(Ordering::Acquire) {
+                if let Ok(Some(_)) = try_wait_retrying(child_guard.child_mut()) {
+                    exited_before_cleanup.store(true, Ordering::Release);
+                }
             }
             // Genuine protocol / readiness / timeout / child-exit failure: record sticky failure
             // under generation lock and wake the caller BEFORE waiting on reap!
@@ -2316,20 +2889,25 @@ fn run_worker(
             record_worker_primary_failure(&weak_inner, gen_id, announced_dir.clone(), early_msg.clone());
             let _ = cand_tx.send(Err(StartFailure { error: early_msg }));
 
-            let (exit_st, raw_reap_err, post_tail) =
+            let (_exit_st, raw_reap_err, post_tail) =
                 cleanup_owned_child(child_guard, collector, "failed lazy desktop cleanup");
-            // When the child never announced a READY session directory, a prompt non-zero exit
-            // status is the launcher's own startup-failure exit code (not a teardown failure),
-            // whereas a reap timeout/wait error (`exit_st.is_none()`) or a non-zero exit after
-            // READY announcement IS a cleanup failure surfaced by `finish_shutdown()`.
-            let cleanup_err =
-                if announced_dir.is_none() && exit_st.is_some() { None } else { raw_reap_err.clone() };
-            let mut final_msg = format!("{base_err}{post_tail}");
-            if let Some(ref re) = raw_reap_err {
-                if !final_msg.contains(re) {
-                    final_msg = format!("{final_msg}; {re}");
+            // Suppress `cleanup_err` ONLY when the child never announced READY and had already
+            // exited on its own before cleanup (`exited_before_cleanup`); if a still-running
+            // launcher fails cooperative teardown (or times out reaping), surface `raw_reap_err`
+            // from `finish_shutdown()`!
+            let cleanup_err = if announced_dir.is_none() && exited_before_cleanup.load(Ordering::Acquire) {
+                None
+            } else {
+                raw_reap_err.clone()
+            };
+            let mut final_msg = base_err;
+            if let Some(ref ce) = cleanup_err {
+                let ce_head = ce.strip_suffix(&post_tail).unwrap_or(ce);
+                if !final_msg.contains(ce_head) {
+                    final_msg = format!("{final_msg}; {ce_head}");
                 }
             }
+            final_msg.push_str(&post_tail);
             finalizer.complete(Some((announced_dir, final_msg)), cleanup_err, false);
             return;
         }
@@ -2356,7 +2934,7 @@ fn run_worker(
             finalizer.complete(None, reap_err, clean_cancel);
             return;
         }
-        match child_guard.child_mut().try_wait() {
+        match try_wait_retrying(child_guard.child_mut()) {
             Ok(Some(status)) => {
                 // Publish child death BEFORE draining stderr!
                 alive_flag.store(false, Ordering::Release);
@@ -2400,15 +2978,13 @@ fn run_worker(
             alive_flag.store(false, Ordering::Release);
             let (_st, reap_err, _tail) =
                 cleanup_owned_child(child_guard, collector, "private desktop shutdown");
-            finalizer.complete(
-                Some((Some(committed_dir), "private desktop stopped".into())),
-                reap_err,
-                false,
-            );
+            // Pass `None` for `default_fail` so `StopReason::StickyFailure` retains its recorded
+            // primary retirement cause (appending distinct `reap_err` if any)!
+            finalizer.complete(None, reap_err, false);
             return;
         }
 
-        match child_guard.child_mut().try_wait() {
+        match try_wait_retrying(child_guard.child_mut()) {
             Ok(Some(status)) => {
                 // Publish child death BEFORE draining stderr so no surviving descendant pipe
                 // writer can ever delay liveness invalidation!
@@ -2525,6 +3101,7 @@ impl Backend for LazyPrivateBackend {
                     Snapshot::Failed(None, "private desktop session is closed".into())
                 }
                 State::Idle { .. }
+                | State::JoiningPrev { .. }
                 | State::Starting { .. }
                 | State::Stopping { reason: StopReason::RollbackToIdle, .. } => Snapshot::NotStarted,
             }
@@ -2542,16 +3119,28 @@ impl Backend for LazyPrivateBackend {
                     self.retire_failed(reason.clone());
                     return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
                 }
-                if let Err(pin_err) = session.desktop.verify_live_pin() {
-                    let reason = format!("{pin_err:#}");
-                    self.retire_failed(reason.clone());
-                    return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
+                match session.desktop.check_live_pin_status() {
+                    kmscua_desktop::backend::PrivatePinStatus::Matching(_) => {}
+                    kmscua_desktop::backend::PrivatePinStatus::Replaced => {
+                        let reason = "private session replaced".to_owned();
+                        self.retire_failed(reason.clone());
+                        return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
+                    }
+                    kmscua_desktop::backend::PrivatePinStatus::Missing => {
+                        let reason = "private desktop control socket disappeared".to_owned();
+                        self.retire_failed(reason.clone());
+                        return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
+                    }
+                    kmscua_desktop::backend::PrivatePinStatus::Indeterminate(detail) => {
+                        let msg = format!("cannot verify private desktop socket pin: {detail}");
+                        return self.format_failed_doctor(Some(&session.dir), &msg, buttons);
+                    }
                 }
                 let base_str = session.desktop.doctor(buttons.clone());
                 // Re-check terminal session loss (child exit or missing/replaced pin) after the
-                // diagnostic query; a transient `focus` failure on a still-live pinned desktop
-                // must return diagnostic JSON (without `run_argv_prefix`) WITHOUT tearing down
-                // the healthy session!
+                // diagnostic query; a transient `focus` failure or indeterminate metadata error on
+                // a still-live pinned desktop returns diagnostic JSON (without `run_argv_prefix`)
+                // WITHOUT tearing down the healthy session!
                 if !session.alive_flag.load(Ordering::Acquire) {
                     let reason = session
                         .exit_reason
@@ -2562,10 +3151,22 @@ impl Backend for LazyPrivateBackend {
                     self.retire_failed(reason.clone());
                     return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
                 }
-                if let Err(pin_err) = session.desktop.verify_live_pin() {
-                    let reason = format!("{pin_err:#}");
-                    self.retire_failed(reason.clone());
-                    return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
+                match session.desktop.check_live_pin_status() {
+                    kmscua_desktop::backend::PrivatePinStatus::Matching(_) => {}
+                    kmscua_desktop::backend::PrivatePinStatus::Replaced => {
+                        let reason = "private session replaced".to_owned();
+                        self.retire_failed(reason.clone());
+                        return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
+                    }
+                    kmscua_desktop::backend::PrivatePinStatus::Missing => {
+                        let reason = "private desktop control socket disappeared".to_owned();
+                        self.retire_failed(reason.clone());
+                        return self.format_failed_doctor(Some(&session.dir), &reason, buttons);
+                    }
+                    kmscua_desktop::backend::PrivatePinStatus::Indeterminate(detail) => {
+                        let msg = format!("cannot verify private desktop socket pin: {detail}");
+                        return self.format_failed_doctor(Some(&session.dir), &msg, buttons);
+                    }
                 }
                 let Ok(mut val) = serde_json::from_str::<Value>(&base_str) else {
                     return self.format_failed_doctor(
@@ -2860,9 +3461,31 @@ mod tests {
     async fn wait_worker_done_resolves_immediately_when_sender_drops_without_true() {
         let (tx, mut rx) = tokio::sync::watch::channel(false);
         drop(tx);
-        tokio::time::timeout(Duration::from_millis(100), wait_worker_done(&mut rx))
+        let ok = tokio::time::timeout(Duration::from_millis(100), wait_worker_done(&mut rx))
             .await
             .expect("wait_worker_done hung on dropped watch sender");
+        assert!(!ok, "dropped watch sender without true must report false");
+
+        // Also verify `finish_shutdown()` fails closed when `Stopping` has a closed `done_rx` and no handle!
+        let cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+        let backend = LazyPrivateBackend::new(cfg);
+        {
+            let (dtx, drx) = tokio::sync::watch::channel(false);
+            drop(dtx);
+            let mut st = backend.inner.state.lock().unwrap();
+            *st = State::Stopping {
+                gen_id: 1,
+                wait_deadline: None,
+                reason: StopReason::Closing,
+                done_rx: drx,
+                worker: None,
+            };
+        }
+        let err = backend
+            .finish_shutdown()
+            .await
+            .expect_err("Stopping with dropped done_tx and no worker handle must fail finish_shutdown!");
+        assert!(err.to_string().contains("without finalizing shutdown"), "{err:#}");
     }
 
     #[test]
@@ -2903,26 +3526,34 @@ mod tests {
         let root = TempDir0700::new("stderr-survive");
         let helpers = root.path().join("helpers");
         populate_valid_helper_tree(&helpers, false);
-        let child_pid_file = root.path().join("surviving-writer.pid");
+        let stop_writer_file = root.path().join("stop-surviving-writer");
 
-        // Helper spawns a detached grandchild holding stderr open, emits 40 KiB of newline-free +
-        // invalid UTF-8 bytes, then exits 1 without emitting READY!
+        // Helper emits 40 KiB of newline-free + invalid UTF-8 bytes with `TAIL_DIAG`, spawns an
+        // ACTIVELY WRITING detached grandchild blasting continuous chunks to stderr, and exits 1!
         std::fs::write(
             helpers.join("start"),
             format!(
                 concat!(
                     "#!/usr/bin/env python3\n",
-                    "import os, subprocess, sys\n",
-                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], ",
-                    "stdin=subprocess.DEVNULL, stdout=2, stderr=2, start_new_session=True)\n",
-                    "open({pid_file:?}, 'w').write(str(p.pid))\n",
+                    "import os, pathlib, subprocess, sys\n",
                     "buf = memoryview(b'A' * 40000 + b'\\xff\\xfeTAIL_DIAG\\n')\n",
                     "while buf:\n",
                     "    buf = buf[os.write(2, buf):]\n",
+                    "code = (\n",
+                    "    'import os, pathlib, time\\n'\n",
+                    "    'end = time.monotonic() + 4.0\\n'\n",
+                    "    'stop_p = pathlib.Path({stop_f:?})\\n'\n",
+                    "    'chunk = b\"TAIL_DIAG_ACTIVE\\n\" * 256\\n'\n",
+                    "    'while time.monotonic() < end and not stop_p.exists():\\n'\n",
+                    "    '    try: os.write(2, chunk)\\n'\n",
+                    "    '    except OSError: break\\n'\n",
+                    ")\n",
+                    "subprocess.Popen([sys.executable, '-c', code], ",
+                    "stdin=subprocess.DEVNULL, stdout=2, stderr=2, start_new_session=True)\n",
                     "os.close(1)\n",
                     "sys.exit(1)\n",
                 ),
-                pid_file = child_pid_file.display().to_string()
+                stop_f = stop_writer_file.display().to_string()
             ),
         )
         .unwrap();
@@ -2941,16 +3572,16 @@ mod tests {
             backend.ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1))),
         )
         .await
-        .expect("ensure_started hung on surviving stderr writer")
+        .expect("ensure_started hung on actively writing surviving stderr descendant")
         .err()
         .expect("expected startup error");
         assert!(
             t0.elapsed() < Duration::from_millis(900),
-            "stderr drain blocked too long: {:?}",
+            "stderr drain blocked too long under active writer: {:?}",
             t0.elapsed()
         );
 
-        let wait_tail = Instant::now() + Duration::from_millis(400);
+        let wait_tail = Instant::now() + Duration::from_millis(350);
         let doc = loop {
             let d = backend.current_failed_doctor(None);
             if d.contains("TAIL_DIAG") || Instant::now() >= wait_tail {
@@ -2959,47 +3590,60 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert!(doc.contains("TAIL_DIAG"), "lossy tail missing from failed doctor: {doc} / {}", err.message);
+        let dj: Value = serde_json::from_str(&doc).unwrap();
+        let daemon_err = dj["daemon_error"].as_str().unwrap();
+        assert!(
+            daemon_err.len() <= MAX_STDERR_TAIL_BYTES + 1024,
+            "retained stderr tail exceeded bound: {} bytes",
+            daemon_err.len()
+        );
+        assert!(
+            doc.len() <= 2 * MAX_STDERR_TAIL_BYTES + 2048,
+            "doctor JSON exceeded bound: {} bytes",
+            doc.len()
+        );
 
         let t1 = Instant::now();
         tokio::time::timeout(Duration::from_secs(1), backend.finish_shutdown())
             .await
-            .expect("finish_shutdown hung on surviving stderr writer")
-            .ok();
+            .expect("finish_shutdown hung on actively writing surviving stderr descendant")
+            .expect("prompt pre-READY exit 1 has no cleanup error");
         assert!(t1.elapsed() < Duration::from_millis(500), "finish_shutdown blocked: {:?}", t1.elapsed());
 
-        if let Ok(s) = std::fs::read_to_string(&child_pid_file) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                let _ = Command::new("/bin/kill").args(["-9", trimmed]).status();
-            }
-        }
+        let _ = std::fs::write(&stop_writer_file, "stop");
     }
 
     #[tokio::test]
     async fn cancellation_during_post_protocol_error_exit_delay_stays_sticky_failed() {
-        // Blocker 4 exact reproduction: helper emits malformed READY, closes FD 1, delays exit,
-        // and exits 3 while turn cancels during the delay -> MUST stay sticky Failed (no Idle retry)
-        // and surface cleanup exit 3 on finish_shutdown!
+        // Blocker 4 + SF2 exact reproduction: helper emits malformed READY, stays alive waiting on
+        // stdin EOF, and exits 3 in response to cleanup while turn cancels -> MUST stay sticky
+        // Failed (no Idle retry), preserve primary protocol error, AND surface cleanup exit 3 on
+        // `finish_shutdown()`!
         let root = TempDir0700::new("b4-race");
         let helpers = root.path().join("helpers");
         populate_valid_helper_tree(&helpers, false);
         let entered_delay = root.path().join("entered_delay");
+        let release_exit = root.path().join("release_exit");
         let spawns_file = root.path().join("spawns.count");
         std::fs::write(
             helpers.join("start"),
             format!(
                 concat!(
                     "#!/usr/bin/env python3\n",
-                    "import os, sys, time\n",
+                    "import os, pathlib, sys, time\n",
                     "open({spawns:?}, 'a').write('1\\n')\n",
                     "os.write(1, b'malformed-ready\\n')\n",
                     "os.close(1)\n",
+                    "sys.stdin.read()\n",
                     "open({flag:?}, 'w').write('1')\n",
-                    "time.sleep(0.25)\n",
+                    "end = time.monotonic() + 2.0\n",
+                    "while not pathlib.Path({rel:?}).exists() and time.monotonic() < end:\n",
+                    "    time.sleep(0.01)\n",
                     "sys.exit(3)\n",
                 ),
                 spawns = spawns_file.display().to_string(),
                 flag = entered_delay.display().to_string(),
+                rel = release_exit.display().to_string(),
             ),
         )
         .unwrap();
@@ -3037,11 +3681,12 @@ mod tests {
         }
         cancel_flag.store(true, Ordering::Release);
         notify.notify_waiters();
+        std::fs::write(&release_exit, "1").unwrap();
         let _ = t.await.unwrap();
 
         // Wait for child to finish exiting 3, then verify next call sees sticky State::Failed
         // with ZERO second spawn!
-        tokio::time::sleep(Duration::from_millis(320)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         let retry_err = backend
             .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
             .await
@@ -3055,7 +3700,12 @@ mod tests {
         );
         let spawn_count = std::fs::read_to_string(&spawns_file).unwrap().lines().count();
         assert_eq!(spawn_count, 1, "cancelled protocol failure falsely rolled back to Idle and respawned!");
-        backend.finish_shutdown().await.unwrap();
+        let shut_err = backend
+            .finish_shutdown()
+            .await
+            .expect_err("still-alive helper exiting 3 on cleanup must surface from finish_shutdown!")
+            .to_string();
+        assert!(shut_err.contains("3"), "expected exit 3 in finish_shutdown error: {shut_err}");
 
         // Subcase B: Pure pre-READY cancellation where cleanup exits non-zero (exit 3) MUST NOT
         // restore Idle AND MUST surface the cleanup failure in `finish_shutdown()`!
@@ -3111,6 +3761,214 @@ mod tests {
         assert!(
             backend2.finish_shutdown().await.is_err(),
             "non-zero cleanup exit 3 on cancel must surface in finish_shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_cancellation_during_prev_join_typed_connect_cancel_and_reaper_fallback() {
+        // 1. R2 B4/B5: Cancel Turn 1 -> Turn 2 enters while previous worker join is still blocked,
+        // then Turn 2 cancels/drops -> Turn 3 MUST succeed cleanly (never poisoned)!
+        let root = TempDir0700::new("b4-join-retry");
+        let helpers = root.path().join("helpers");
+        populate_valid_helper_tree(&helpers, false);
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mode_file = state_dir.join("mode");
+        std::fs::write(&mode_file, "hold_ready").unwrap();
+
+        std::fs::write(
+            helpers.join("start"),
+            format!(
+                concat!(
+                    "#!/usr/bin/env python3\n",
+                    "import json, os, pathlib, select, socket, sys, time\n",
+                    "ST = pathlib.Path({st:?})\n",
+                    "mode = (ST / 'mode').read_text().strip()\n",
+                    "if mode == 'hold_ready':\n",
+                    "    (ST / 'turn1_started').write_text('1')\n",
+                    "    sys.stdin.read()\n",
+                    "    sys.exit(0)\n",
+                    "sdir = ST / f's-{{os.getpid()}}'\n",
+                    "os.mkdir(sdir, 0o700)\n",
+                    "cs = socket.socket(socket.AF_UNIX)\n",
+                    "cs.bind(str(sdir / 'control.sock'))\n",
+                    "os.chmod(sdir / 'control.sock', 0o600)\n",
+                    "if mode == 'full_backlog':\n",
+                    "    cs.listen(1)\n",
+                    "    fillers = []\n",
+                    "    for _ in range(8):\n",
+                    "        f = socket.socket(socket.AF_UNIX)\n",
+                    "        f.setblocking(False)\n",
+                    "        try:\n",
+                    "            f.connect(str(sdir / 'control.sock'))\n",
+                    "            fillers.append(f)\n",
+                    "        except BlockingIOError:\n",
+                    "            f.close()\n",
+                    "            break\n",
+                    "else:\n",
+                    "    cs.listen(4)\n",
+                    "sd_st = os.lstat(sdir)\n",
+                    "cs_st = os.lstat(sdir / 'control.sock')\n",
+                    "rec = json.dumps({{'v':1,'dir':str(sdir),'dir_dev':sd_st.st_dev,'dir_ino':sd_st.st_ino,",
+                    "'control_dev':cs_st.st_dev,'control_ino':cs_st.st_ino,'width':640,'height':480,",
+                    "'tablet':False,'xwayland':False}}, separators=(',',':')).encode() + b'\\n'\n",
+                    "os.write(1, rec)\n",
+                    "os.close(1)\n",
+                    "if mode == 'full_backlog':\n",
+                    "    (ST / 'backlog_ready').write_text('1')\n",
+                    "    sys.stdin.read()\n",
+                    "    cs.close()\n",
+                    "    __import__('shutil').rmtree(sdir, ignore_errors=True)\n",
+                    "    sys.exit(0)\n",
+                    "cs.setblocking(False)\n",
+                    "while True:\n",
+                    "    r, _, _ = select.select([cs, 0], [], [], 0.05)\n",
+                    "    if 0 in r and not os.read(0, 64):\n",
+                    "        break\n",
+                    "    if cs in r:\n",
+                    "        cli, _ = cs.accept()\n",
+                    "        with cli:\n",
+                    "            req = json.loads(cli.recv(4096).decode())\n",
+                    "            if req == ['info']:\n",
+                    "                cli.sendall(b'+{{\"backend\":\"sway\",\"width\":640,\"height\":480}}\\n')\n",
+                    "                if mode == 'unlink_after_info':\n",
+                    "                    (sdir / 'control.sock').unlink(missing_ok=True)\n",
+                    "cs.close()\n",
+                    "__import__('shutil').rmtree(sdir, ignore_errors=True)\n",
+                ),
+                st = state_dir.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+        cfg.libdir_override = Some(helpers.into_os_string());
+        cfg.launch_timeout = Duration::from_secs(4);
+        cfg.shutdown_budget = Duration::from_secs(2);
+        let backend = Arc::new(LazyPrivateBackend::new(cfg));
+        let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+
+        // Inject a slow `prev_worker` directly on `State::Idle` to deterministically hold Turn 2 inside `JoiningPrev`!
+        let (unblock_join_tx, unblock_join_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_join_tx, entered_join_rx) = std::sync::mpsc::channel::<()>();
+        let slow_prev = std::thread::spawn(move || {
+            let _ = entered_join_tx.send(());
+            let _ = unblock_join_rx.recv();
+        });
+        entered_join_rx.recv().unwrap();
+        {
+            let mut st = backend.inner.state.lock().unwrap();
+            *st = State::Idle { next_gen: 1, prev_worker: Some(slow_prev) };
+        }
+
+        // Turn 2 starts, enters `JoiningPrev`, and is cancelled while `slow_prev` is still blocked!
+        let cf_t2 = Arc::new(AtomicBool::new(false));
+        let n_t2 = Arc::new(tokio::sync::Notify::new());
+        let b_t2 = backend.clone();
+        let cf_t2_c = cf_t2.clone();
+        let n_t2_c = n_t2.clone();
+        let srx_t2 = shut_rx.clone();
+        let t2 = tokio::spawn(async move {
+            b_t2.ensure_started(
+                "ping",
+                move || cf_t2_c.load(Ordering::Acquire),
+                async move { n_t2_c.notified().await },
+                &srx_t2,
+                |_| Ok((1, 1)),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cf_t2.store(true, Ordering::Release);
+        n_t2.notify_waiters();
+        let t2_err = t2.await.unwrap().err().expect("Turn 2 must cancel");
+        assert_eq!(t2_err.message, "request cancelled");
+
+        // Now release `slow_prev` and run Turn 3 with `full_backlog` to ALSO test typed
+        // `RequestCancelled` through `connect_unix_cancellable` (.with_context wrapper)!
+        std::fs::write(&mode_file, "full_backlog").unwrap();
+        let _ = unblock_join_tx.send(());
+
+        let cf_t3 = Arc::new(AtomicBool::new(false));
+        let n_t3 = Arc::new(tokio::sync::Notify::new());
+        let b_t3 = backend.clone();
+        let cf_t3_c = cf_t3.clone();
+        let n_t3_c = n_t3.clone();
+        let srx_t3 = shut_rx.clone();
+        let t3 = tokio::spawn(async move {
+            b_t3.ensure_started(
+                "ping",
+                move || cf_t3_c.load(Ordering::Acquire),
+                async move { n_t3_c.notified().await },
+                &srx_t3,
+                |_| Ok((1, 1)),
+            )
+            .await
+        });
+        let w_bl = Instant::now() + Duration::from_secs(2);
+        while !state_dir.join("backlog_ready").is_file() {
+            assert!(Instant::now() < w_bl);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Let `open_expected_until` enter `connect_unix_cancellable` EAGAIN retry loop, then cancel!
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        cf_t3.store(true, Ordering::Release);
+        n_t3.notify_waiters();
+        let t3_err = t3.await.unwrap().err().expect("Turn 3 must cancel during connect retry");
+        assert_eq!(t3_err.message, "request cancelled");
+
+        // Turn 4 in normal mode MUST succeed (proving NEITHER `JoiningPrev` cancel NOR wrapped
+        // connect-retry cancel poisoned the session into sticky Failed)!
+        std::fs::write(&mode_file, "normal").unwrap();
+        let ok_t4 = backend
+            .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+            .await
+            .expect("session was poisoned by previous retry/connect cancellation!");
+        assert!(matches!(ok_t4, LazyAdmission::Ready));
+        backend.finish_shutdown().await.unwrap();
+
+        // 2. R2 B4 reverse ordering: if `control.sock` disappears before final `pin_check`, that
+        // established pin failure MUST record sticky `State::Failed`!
+        std::fs::write(&mode_file, "unlink_after_info").unwrap();
+        let mut cfg_pin = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+        cfg_pin.libdir_override = Some(root.path().join("helpers").into_os_string());
+        let backend_pin = LazyPrivateBackend::new(cfg_pin);
+        let pin_err = backend_pin
+            .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+            .await
+            .err()
+            .expect("unlinked control.sock after info must fail pin check");
+        assert!(
+            pin_err.message.contains("pin invalid") || pin_err.message.contains("disappeared"),
+            "{}",
+            pin_err.message
+        );
+        std::fs::write(&mode_file, "normal").unwrap();
+        assert!(
+            backend_pin
+                .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+                .await
+                .is_err(),
+            "established pin failure before commit must stay sticky Failed!"
+        );
+        backend_pin.finish_shutdown().await.unwrap();
+
+        // 3. R2 B5 rejected reaper handoff fallback: closed reaper channel still kills & reaps slow child!
+        let (dead_tx, dead_rx) = std::sync::mpsc::channel::<ReapJob>();
+        drop(dead_rx);
+        let slow_child = Command::new("/usr/bin/python3")
+            .args(["-c", "import time; time.sleep(10)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let slow_pid = slow_child.id();
+        handoff_to_reaper_or_fallback(Some(&dead_tx), slow_child, StderrCollector::empty());
+        assert!(
+            !Path::new(&format!("/proc/{slow_pid}")).exists(),
+            "rejected reaper handoff failed to reap child {slow_pid}!"
         );
     }
 }

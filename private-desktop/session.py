@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +49,140 @@ def _log_stderr(msg: str) -> None:
 
 def ensure_default_sigchld() -> None:
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+
+def load_private_helper_module(helper_dir_raw: str | Path, mod_name: str):
+    """Load an exact private-desktop helper `.py` file by `O_NOFOLLOW` descriptor and
+    `compile()`/`exec()` without adding `helper_dir` to `sys.path`, ignoring `__pycache__`,
+    shadow packages, and compiled `.so` extensions."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", mod_name):
+        raise ValueError(f"invalid private helper module name: {mod_name!r}")
+    uid = os.getuid()
+    helper_dir = os.path.realpath(os.fspath(helper_dir_raw))
+    if not helper_dir.startswith("/"):
+        raise RuntimeError(f"untrusted relative helper directory: {helper_dir}")
+    rst = os.lstat("/")
+    if (
+        not stat.S_ISDIR(rst.st_mode)
+        or rst.st_uid not in (0, uid)
+        or ((rst.st_mode & 0o022) and not (rst.st_mode & stat.S_ISVTX))
+    ):
+        raise RuntimeError("untrusted root directory permissions")
+    cur = "/"
+    parts = [p for p in helper_dir.split("/") if p]
+    hst = rst
+    for idx, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        cst = os.lstat(cur)
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode) or cst.st_uid not in (0, uid):
+            raise RuntimeError(f"untrusted helper ancestor directory: {cur}")
+        if idx == len(parts) - 1:
+            if (cst.st_mode & 0o022) != 0:
+                raise RuntimeError(f"writable helper directory refused: {cur}")
+            hst = cst
+        elif (cst.st_mode & 0o022) and not (cst.st_mode & stat.S_ISVTX):
+            raise RuntimeError(f"writable non-sticky helper ancestor refused: {cur}")
+    require_root = hst.st_uid == 0 and uid != 0
+    mod_path = os.path.join(helper_dir, f"{mod_name}.py")
+    fd = os.open(mod_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        mst = os.fstat(fd)
+        if not stat.S_ISREG(mst.st_mode) or (mst.st_mode & 0o022) != 0:
+            raise RuntimeError(f"untrusted or writable helper module: {mod_path}")
+        if require_root:
+            if mst.st_uid != 0:
+                raise RuntimeError(f"root-owned helper tree requires root-owned module: {mod_path}")
+        elif mst.st_uid not in (0, uid):
+            raise RuntimeError(f"untrusted owner on helper module: {mod_path}")
+        chunks = bytearray()
+        max_bytes = 2 << 20
+        while len(chunks) <= max_bytes:
+            part_b = os.read(fd, min(65536, max_bytes + 1 - len(chunks)))
+            if not part_b:
+                break
+            chunks.extend(part_b)
+        if len(chunks) > max_bytes:
+            raise RuntimeError(f"oversized helper module: {mod_path}")
+    finally:
+        os.close(fd)
+    code = compile(bytes(chunks), mod_path, "exec", dont_inherit=True)
+    mod = types.ModuleType(mod_name)
+    mod.__file__ = mod_path
+    mod.__package__ = ""
+    prev = sys.modules.get(mod_name)
+    sys.modules[mod_name] = mod
+    try:
+        exec(code, mod.__dict__)
+    except BaseException:
+        if prev is None:
+            sys.modules.pop(mod_name, None)
+        else:
+            sys.modules[mod_name] = prev
+        raise
+    return mod
+
+
+def connect_unix_interruptible(
+    path_str: str,
+    *,
+    deadline: float,
+    stop_fd: int = -1,
+    stop_check=None,
+    cancel_msg: str = "socket connect cancelled: private desktop stopping",
+    timeout_msg: str = "Unix socket connect timed out",
+) -> socket.socket:
+    """Connect a non-blocking `AF_UNIX` stream socket with latch wakeup and `EAGAIN`
+    full-backlog retries (opening a fresh socket on `EAGAIN`/`EWOULDBLOCK` rather than
+    treating an unconnected socket as writable-complete)."""
+    while True:
+        if stop_check is not None and stop_check():
+            raise RuntimeError(cancel_msg)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(timeout_msg)
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.setblocking(False)
+            try:
+                sock.connect(path_str)
+                return sock
+            except InterruptedError:
+                sock.close()
+                continue
+            except OSError as err:
+                if err.errno == errno.EINPROGRESS:
+                    while True:
+                        if stop_check is not None and stop_check():
+                            raise RuntimeError(cancel_msg) from None
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError(timeout_msg) from None
+                        rlist = [stop_fd] if stop_fd >= 0 else []
+                        readable, writable, _ = select.select(rlist, [sock], [], rem)
+                        if readable and stop_check is not None and stop_check():
+                            raise RuntimeError(cancel_msg) from None
+                        if sock in writable:
+                            so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            if so_err != 0:
+                                raise OSError(so_err, os.strerror(so_err)) from None
+                            return sock
+                if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    sock.close()
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(timeout_msg) from None
+                    slice_s = min(0.02, rem)
+                    if stop_fd >= 0:
+                        readable, _, _ = select.select([stop_fd], [], [], slice_s)
+                        if readable and stop_check is not None and stop_check():
+                            raise RuntimeError(cancel_msg) from None
+                    else:
+                        time.sleep(slice_s)
+                    continue
+                raise
+        except BaseException:
+            sock.close()
+            raise
 
 
 def check_unix_path(path: Path) -> bytes:
@@ -145,33 +280,55 @@ def _rmtree_fd(dir_fd: int) -> None:
                 pass
 
 
-def _rmdir_if_same_leaf(path: Path, dev: int, ino: int) -> bool:
-    """Remove empty leaf directory `path` only if its parent entry still names `(dev, ino)`."""
+def _rmdir_if_same_leaf(path: Path, dev: int, ino: int, *, label: str = "directory") -> bool:
+    """Remove empty leaf directory `path` only if its parent entry still names `(dev, ino)`.
+    Confirmed absence returns True; expected replacement or non-empty directory returns False;
+    genuine filesystem I/O or permission errors propagate as `OSError`."""
     uid = os.getuid()
     try:
         validate_ancestors(path, uid, allow_missing_leaf=True)
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return True
+    except ValueError:
+        _log_stderr(f"private desktop: leaving replaced {label} ancestor untouched: {path}")
         return False
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ENOTDIR):
+            return True
+        raise
+
     try:
         parent_fd = os.open(
             path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         )
-    except OSError:
-        return False
+    except FileNotFoundError:
+        return True
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            return True
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            _log_stderr(f"private desktop: leaving replaced {label} parent untouched: {path}")
+            return False
+        raise
+
     try:
         try:
             st = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             return True
         if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino):
+            _log_stderr(f"private desktop: leaving replaced {label} untouched: {path}")
             return False
         try:
             os.rmdir(path.name, dir_fd=parent_fd)
             return True
         except FileNotFoundError:
             return True
-        except OSError:
-            return False
+        except OSError as err:
+            if err.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                _log_stderr(f"private desktop: leaving non-empty {label} untouched: {path}")
+                return False
+            raise
     finally:
         os.close(parent_fd)
 
@@ -188,8 +345,12 @@ class OwnedDir:
     def matches_path(self) -> bool:
         try:
             st = os.lstat(self.path)
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ENOTDIR):
+                return False
+            raise
         return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == (self.dev, self.ino)
 
     def close(self) -> None:
@@ -201,33 +362,30 @@ class OwnedDir:
         try:
             if self.fd < 0:
                 return True
-            if not self.matches_path():
-                if os.path.lexists(self.path):
-                    _log_stderr(f"private desktop: leaving replaced runtime path untouched: {self.path}")
-                    return False
+            try:
+                st = os.lstat(self.path)
+            except FileNotFoundError:
                 return True
+            except OSError as err:
+                if err.errno in (errno.ENOENT, errno.ENOTDIR):
+                    return True
+                raise
+            if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (self.dev, self.ino):
+                _log_stderr(f"private desktop: leaving replaced runtime path untouched: {self.path}")
+                return False
             if _before_walk is not None:
                 _before_walk()
             _rmtree_fd(self.fd)
-            if not _rmdir_if_same_leaf(self.path, self.dev, self.ino):
-                if os.path.lexists(self.path):
-                    _log_stderr(f"private desktop: leaving replaced runtime path untouched: {self.path}")
-                return False
-            return True
-        except FileNotFoundError:
-            return True
+            return _rmdir_if_same_leaf(self.path, self.dev, self.ino, label="runtime path")
         finally:
             self.close()
 
     def remove_empty_if_created(self) -> bool:
         try:
             if self.created and self.locked and self.fd >= 0:
-                ok = _rmdir_if_same_leaf(self.path, self.dev, self.ino)
-                if not ok and os.path.lexists(self.path):
-                    _log_stderr(
-                        f"private desktop: leaving non-empty or replaced session directory untouched: {self.path}"
-                    )
-                return ok
+                return _rmdir_if_same_leaf(
+                    self.path, self.dev, self.ino, label="session directory"
+                )
             return True
         finally:
             self.close()
@@ -379,6 +537,7 @@ def _allocate_locked_tempdir(base: Path, prefix: str) -> OwnedDir:
             created_id: tuple[int, int] | None = None
             fd = -1
             have_lock = False
+            lock_contended = False
             try:
                 cst = os.stat(leaf_name, dir_fd=base_fd, follow_symlinks=False)
                 if stat.S_ISDIR(cst.st_mode) and cst.st_uid == uid:
@@ -388,11 +547,31 @@ def _allocate_locked_tempdir(base: Path, prefix: str) -> OwnedDir:
                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                     dir_fd=base_fd,
                 )
+                st_pre = os.fstat(fd)
+                if (
+                    created_id is None
+                    or (st_pre.st_dev, st_pre.st_ino) != created_id
+                    or not stat.S_ISDIR(st_pre.st_mode)
+                    or st_pre.st_uid != uid
+                ):
+                    raise RuntimeError(
+                        f"generated directory has unexpected identity/ownership: {created_path}"
+                    )
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    have_lock = True
+                except OSError as err:
+                    if isinstance(err, BlockingIOError) or err.errno in (
+                        errno.EAGAIN,
+                        errno.EWOULDBLOCK,
+                        errno.EACCES,
+                    ):
+                        lock_contended = True
+                    raise
                 os.fchmod(fd, 0o700)
                 st = os.fstat(fd)
                 if (
-                    created_id is None
-                    or (st.st_dev, st.st_ino) != created_id
+                    (st.st_dev, st.st_ino) != created_id
                     or not stat.S_ISDIR(st.st_mode)
                     or st.st_uid != uid
                     or (st.st_mode & 0o077)
@@ -400,28 +579,29 @@ def _allocate_locked_tempdir(base: Path, prefix: str) -> OwnedDir:
                     raise RuntimeError(
                         f"generated directory has unexpected ownership/mode: {created_path}"
                     )
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                have_lock = True
                 lst = os.stat(leaf_name, dir_fd=base_fd, follow_symlinks=False)
                 if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
                     raise RuntimeError(f"generated directory changed during open: {created_path}")
+                ret_fd, fd = fd, -1
                 return OwnedDir(
                     path=created_path,
-                    fd=fd,
+                    fd=ret_fd,
                     dev=st.st_dev,
                     ino=st.st_ino,
                     created=True,
                     locked=True,
                 )
             except BaseException:
-                if have_lock and fd >= 0:
-                    _rmtree_fd(fd)
-                _rollback_fresh_empty_dir_by_parent(
-                    base_fd, leaf_name, created_id, uid, created_path
-                )
+                if not lock_contended:
+                    if have_lock and fd >= 0:
+                        _rmtree_fd(fd)
+                    _rollback_fresh_empty_dir_by_parent(
+                        base_fd, leaf_name, created_id, uid, created_path
+                    )
+                raise
+            finally:
                 if fd >= 0:
                     os.close(fd)
-                raise
         raise RuntimeError(f"unable to allocate unique directory under {base}")
     finally:
         os.close(base_fd)
@@ -508,6 +688,8 @@ def allocate_lazy_session_dir() -> OwnedDir:
                     break
                 created_id: tuple[int, int] | None = None
                 fd = -1
+                have_lock = False
+                lock_contended = False
                 try:
                     cst = os.stat(leaf_name, dir_fd=base_fd, follow_symlinks=False)
                     if stat.S_ISDIR(cst.st_mode) and cst.st_uid == uid:
@@ -517,11 +699,31 @@ def allocate_lazy_session_dir() -> OwnedDir:
                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                         dir_fd=base_fd,
                     )
+                    st_pre = os.fstat(fd)
+                    if (
+                        created_id is None
+                        or (st_pre.st_dev, st_pre.st_ino) != created_id
+                        or not stat.S_ISDIR(st_pre.st_mode)
+                        or st_pre.st_uid != uid
+                    ):
+                        raise RuntimeError(
+                            f"generated session directory has unexpected identity: {candidate}"
+                        )
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        have_lock = True
+                    except OSError as err:
+                        if isinstance(err, BlockingIOError) or err.errno in (
+                            errno.EAGAIN,
+                            errno.EWOULDBLOCK,
+                            errno.EACCES,
+                        ):
+                            lock_contended = True
+                        raise
                     os.fchmod(fd, 0o700)
                     st = os.fstat(fd)
                     if (
-                        created_id is None
-                        or (st.st_dev, st.st_ino) != created_id
+                        (st.st_dev, st.st_ino) != created_id
                         or not stat.S_ISDIR(st.st_mode)
                         or st.st_uid != uid
                         or (st.st_mode & 0o077)
@@ -529,27 +731,31 @@ def allocate_lazy_session_dir() -> OwnedDir:
                         raise RuntimeError(
                             f"generated session directory has unexpected mode: {candidate}"
                         )
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     lst = os.stat(leaf_name, dir_fd=base_fd, follow_symlinks=False)
                     if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
                         raise RuntimeError(
                             f"generated session directory changed during open: {candidate}"
                         )
+                    ret_fd, fd = fd, -1
                     return OwnedDir(
                         path=candidate,
-                        fd=fd,
+                        fd=ret_fd,
                         dev=st.st_dev,
                         ino=st.st_ino,
                         created=True,
                         locked=True,
                     )
                 except BaseException:
-                    _rollback_fresh_empty_dir_by_parent(
-                        base_fd, leaf_name, created_id, uid, candidate
-                    )
+                    if not lock_contended:
+                        if have_lock and fd >= 0:
+                            _rmtree_fd(fd)
+                        _rollback_fresh_empty_dir_by_parent(
+                            base_fd, leaf_name, created_id, uid, candidate
+                        )
+                    raise
+                finally:
                     if fd >= 0:
                         os.close(fd)
-                    raise
         finally:
             os.close(base_fd)
     raise RuntimeError(f"unable to allocate lazy private session directory: {last_error}")
@@ -662,6 +868,7 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
             f"refusing existing entry at {full_path}; choose a fresh session directory"
         )
     listener = socket.socket(socket.AF_UNIX)
+    keep_listener = False
     bound = False
     pin_fd = -1
     bound_id: tuple[int, int] | None = None
@@ -692,6 +899,7 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
         ):
             raise RuntimeError(f"bound socket replaced during chmod: {full_path}")
         ret_fd, pin_fd = pin_fd, -1
+        keep_listener = True
         return listener, PinnedSocket(
             owner_dir=owner_dir,
             name=name,
@@ -701,8 +909,8 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
             uid=uid,
         )
     except BaseException:
-        if pin_fd >= 0:
-            os.close(pin_fd)
+        # Hold `pin_fd` and `listener` open through rollback comparison & unlink so the kernel
+        # cannot recycle `bound_id` before we unlink!
         if bound and owner_dir.fd >= 0:
             if bound_id is None:
                 _log_stderr(
@@ -736,8 +944,12 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
                         _log_stderr(
                             f"private desktop: leaving replaced socket untouched after bind error: {full_path}"
                         )
-        listener.close()
         raise
+    finally:
+        if pin_fd >= 0:
+            os.close(pin_fd)
+        if not keep_listener:
+            listener.close()
 
 
 def open_pinned_socket(owner_dir: OwnedDir, name: str) -> PinnedSocket:
@@ -843,26 +1055,15 @@ def query_sway(
     eff_deadline = (time.monotonic() + timeout) if deadline is None else deadline
     if stop_check is not None and stop_check():
         raise RuntimeError("Sway IPC cancelled: private desktop stopping")
-    with socket.socket(socket.AF_UNIX) as ipc:
-        ipc.setblocking(False)
-        try:
-            ipc.connect(swaysock)
-        except BlockingIOError:
-            while True:
-                if stop_check is not None and stop_check():
-                    raise RuntimeError("Sway IPC cancelled: private desktop stopping") from None
-                left = eff_deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError("Sway IPC connect timed out") from None
-                rlist = [stop_fd] if stop_fd >= 0 else []
-                readable, writable, _ = select.select(rlist, [ipc], [], left)
-                if readable and stop_check is not None and stop_check():
-                    raise RuntimeError("Sway IPC cancelled: private desktop stopping") from None
-                if ipc in writable:
-                    err = ipc.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                    if err != 0:
-                        raise OSError(err, f"Sway IPC connect failed: {err}") from None
-                    break
+    ipc = connect_unix_interruptible(
+        swaysock,
+        deadline=eff_deadline,
+        stop_fd=stop_fd,
+        stop_check=stop_check,
+        cancel_msg="Sway IPC cancelled: private desktop stopping",
+        timeout_msg="Sway IPC connect timed out",
+    )
+    with ipc:
         _sendall_until(
             ipc,
             SWAY_IPC_HEADER.pack(b"i3-ipc", 0, opcode),
@@ -964,6 +1165,7 @@ def _validate_deps_subtree_entries(sub_path: Path, *, my_uid: int, require_root:
                         check_leaf_perms=True,
                     )
                     pst_target = os.lstat(target.parent)
+                    _check_uid(pst_target, target.parent)
                     if pst_target.st_mode & 0o022:
                         raise ValueError(
                             f"writable symlink target parent refused in .deps: {target.parent}"
@@ -993,7 +1195,8 @@ def _validate_deps_subtree_entries(sub_path: Path, *, my_uid: int, require_root:
 def validate_local_deps_usr(local_deps: Path | None, *, uid: int | None = None) -> Path | None:
     """Validate optional development `.deps/usr` directory or symlink and its canonical target.
     Returns the validated canonical `usr` directory if present, or None if absent; raises
-    ValueError on unsafe ownership, writable permissions, or non-directory targets."""
+    ValueError on unsafe ownership, writable permissions, non-directory targets, or dynamic
+    loader / PATH delimiter tokens (`:`, `;`, `$`, or ASCII control bytes)."""
     if local_deps is None:
         return None
     my_uid = os.getuid() if uid is None else uid
@@ -1999,17 +2202,51 @@ def _read_bounded_strict(path: Path, limit: int = 16384) -> bytes | None:
         os.close(fd)
 
 
+def _read_proc_status_creds(
+    proc_dir: Path,
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None, int] | None:
+    try:
+        raw = _read_bounded_strict(proc_dir / "status", limit=65536)
+    except _ProcInspectError:
+        return None
+    if raw is None:
+        return None
+    uids: tuple[int, int, int, int] | None = None
+    gids: tuple[int, int, int, int] | None = None
+    cap_prm = 0
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("Uid:\t"):
+            parts = line.split()
+            if len(parts) >= 5 and all(x.isdigit() for x in parts[1:5]):
+                uids = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+        elif line.startswith("Gid:\t"):
+            parts = line.split()
+            if len(parts) >= 5 and all(x.isdigit() for x in parts[1:5]):
+                gids = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+        elif line.startswith("CapPrm:\t"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    cap_prm = int(parts[1], 16)
+                except ValueError:
+                    pass
+    return uids, gids, cap_prm
+
+
 def _stream_environ_has_markers(
     env_path: Path,
     want_id: bytes,
     want_rt: bytes,
     *,
+    owner_uid: int | None = None,
     max_stream_bytes: int = 64 << 20,
     max_entry_bytes: int = 4 << 20,
 ) -> bool | None:
     """Stream NUL-delimited `/proc/<pid>/environ` without a 256 KiB whole-file cap.
-    Returns True on match, False on clean non-match, None if the PID vanished, and raises
-    `_ProcInspectError` on denied/failed/truncated reads."""
+    Returns True on match, False on clean non-match (including kernel `__ptrace_may_access`
+    denials for `!task_dumpable`, mismatched real/effective/saved UID/GID such as foreign
+    containers, or elevated `CapPrm`), None if the PID vanished, and raises
+    `_ProcInspectError` on same-credential denied/failed/truncated reads."""
     try:
         fd = os.open(env_path, os.O_RDONLY | os.O_CLOEXEC)
     except (FileNotFoundError, ProcessLookupError):
@@ -2017,6 +2254,38 @@ def _stream_environ_has_markers(
     except OSError as err:
         if err.errno in (errno.ENOENT, errno.ESRCH):
             return None
+        if err.errno == errno.EACCES and owner_uid is not None and owner_uid != 0:
+            try:
+                est = os.lstat(env_path)
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+            except OSError as lerr:
+                if lerr.errno in (errno.ENOENT, errno.ESRCH):
+                    return None
+                raise _ProcInspectError(
+                    f"cannot inspect denied environ {env_path}: {lerr}"
+                ) from lerr
+            my_gid = os.getgid()
+            # Mirror Linux `kernel/ptrace.c` `__ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`:
+            # 1. `!task_dumpable(task)` (`PR_SET_DUMPABLE=0`, setuid/setgid, or file capabilities
+            #    such as distro `/usr/bin/sway` `cap_sys_nice=ep`) sets `environ` `st_uid == 0`;
+            # 2. Foreign-GID processes (e.g. Docker `--user 1000:1000` on a `1000:1005` host)
+            #    have `est.st_gid != my_gid`;
+            # 3. Elevated `CapPrm` or mismatched real/effective/saved UID/GID in `status` (e.g.
+            #    `systemd --user` with `CAP_WAKE_ALARM`) fails `cap_issubset` / `uid_eq` / `gid_eq`.
+            if stat.S_ISREG(est.st_mode):
+                if est.st_uid == 0 or est.st_gid != my_gid:
+                    return False
+                if (est.st_mode & stat.S_IRUSR) != 0:
+                    t_creds = _read_proc_status_creds(env_path.parent)
+                    s_creds = _read_proc_status_creds(Path("/proc/self"))
+                    my_cap_prm = s_creds[2] if s_creds is not None else 0
+                    if t_creds is not None and (
+                        t_creds[0] != (owner_uid, owner_uid, owner_uid, owner_uid)
+                        or t_creds[1] != (my_gid, my_gid, my_gid, my_gid)
+                        or (t_creds[2] & ~my_cap_prm) != 0
+                    ):
+                        return False
         raise _ProcInspectError(f"cannot open {env_path}: {err}") from err
 
     found_id = False
@@ -2124,7 +2393,9 @@ def match_session_orphan(
     if min_starttime is not None and int(ticks) < min_starttime:
         return None
     try:
-        matched = _stream_environ_has_markers(pdir / "environ", want_id, want_rt)
+        matched = _stream_environ_has_markers(
+            pdir / "environ", want_id, want_rt, owner_uid=uid
+        )
     except _ProcInspectError:
         if strict:
             raise
@@ -2222,7 +2493,12 @@ def signal_verified_orphan(
     proc_root: Path = Path("/proc"),
     pidfd_open=_DEFAULT_FN,
     pidfd_send=_DEFAULT_FN,
+    strict: bool = False,
 ) -> bool:
+    """Revalidate `(pid, ticks, markers)` after opening a `pidfd` and deliver `sig`.
+    Returns True ONLY when `sig` was positively delivered, False when the target vanished
+    (`ESRCH`/`ENOENT`) or changed identity before delivery, and raises `OSError` /
+    `_ProcInspectError` on inspection or pidfd delivery failures."""
     open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
     send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is _DEFAULT_FN else pidfd_send
     if open_fn is None or send_fn is None:
@@ -2237,12 +2513,15 @@ def signal_verified_orphan(
     except OSError as error:
         if error.errno in (errno.ESRCH, errno.ENOENT):
             return False
-        if error.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
-            raise
-        return False
+        raise
     try:
         cur_ticks = match_session_orphan(
-            pid, uid=my_uid, want_id=want_id, want_rt=want_rt, proc_root=proc_root
+            pid,
+            uid=my_uid,
+            want_id=want_id,
+            want_rt=want_rt,
+            proc_root=proc_root,
+            strict=strict,
         )
         if cur_ticks != ticks:
             return False
@@ -2254,9 +2533,7 @@ def signal_verified_orphan(
         except OSError as error:
             if error.errno == errno.ESRCH:
                 return False
-            if error.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
-                raise
-            return False
+            raise
     finally:
         os.close(fd)
 
@@ -2334,7 +2611,7 @@ def sweep_session_orphans(
                     if termed.get(pid) == ticks:
                         continue
                     try:
-                        signal_verified_orphan(
+                        delivered = signal_verified_orphan(
                             pid,
                             ticks,
                             signal.SIGTERM,
@@ -2343,15 +2620,16 @@ def sweep_session_orphans(
                             proc_root=proc_root,
                             pidfd_open=open_fn,
                             pidfd_send=send_fn,
+                            strict=require_pidfd,
                         )
-                        termed[pid] = ticks
+                        if delivered:
+                            termed[pid] = ticks
                     except (OSError, _ProcInspectError) as error:
-                        if isinstance(error, OSError) and error.errno == errno.ENOSYS:
-                            if require_pidfd:
-                                _log_stderr(
-                                    "private desktop: pidfd blocked by kernel/sandbox; lazy sweep failed"
-                                )
-                                return False
+                        if (
+                            not require_pidfd
+                            and isinstance(error, OSError)
+                            and error.errno == errno.ENOSYS
+                        ):
                             _log_stderr(
                                 "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep"
                             )
@@ -2388,8 +2666,12 @@ def sweep_session_orphans(
                             proc_root=proc_root,
                             pidfd_open=open_fn,
                             pidfd_send=send_fn,
+                            strict=require_pidfd,
                         )
-                    except (OSError, _ProcInspectError):
+                    except (OSError, _ProcInspectError) as error:
+                        if not warned_blocked:
+                            warned_blocked = True
+                            _log_stderr(f"private desktop: pidfd kill warning: {error}")
                         if require_pidfd:
                             signal_failed = True
             if attempt == 0 and time.monotonic() + 0.03 < hard_deadline:

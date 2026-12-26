@@ -3,56 +3,121 @@
 import os
 import stat
 import sys
+import types
 
 
-def _constrain_import_paths() -> None:
+def _bootstrap_private_session(*, allow_system_site: bool = False):
     sys.dont_write_bytecode = True
     uid = os.getuid()
     helper_dir = os.path.dirname(os.path.realpath(__file__))
-    hst = os.lstat(helper_dir)
-    if not stat.S_ISDIR(hst.st_mode) or hst.st_uid not in (0, uid) or (hst.st_mode & 0o022):
-        raise RuntimeError(f"untrusted private-desktop helper directory: {helper_dir}")
-    for mod_file in ("session.py", "pointer.py", "tablet.py"):
-        mp = os.path.join(helper_dir, mod_file)
-        if os.path.lexists(mp):
-            mst = os.lstat(mp)
-            if (
-                stat.S_ISLNK(mst.st_mode)
-                or not stat.S_ISREG(mst.st_mode)
-                or mst.st_uid not in (0, uid)
-                or (mst.st_mode & 0o022)
-            ):
-                raise RuntimeError(f"untrusted private-desktop helper module: {mp}")
+    if not helper_dir.startswith("/"):
+        raise RuntimeError(f"untrusted relative private-desktop directory: {helper_dir}")
+    rst = os.lstat("/")
+    if (
+        not stat.S_ISDIR(rst.st_mode)
+        or rst.st_uid not in (0, uid)
+        or ((rst.st_mode & 0o022) and not (rst.st_mode & stat.S_ISVTX))
+    ):
+        raise RuntimeError("untrusted root directory permissions")
+    cur = "/"
+    parts = [p for p in helper_dir.split("/") if p]
+    hst = rst
+    for idx, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        cst = os.lstat(cur)
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode) or cst.st_uid not in (0, uid):
+            raise RuntimeError(f"untrusted private-desktop ancestor directory: {cur}")
+        if idx == len(parts) - 1:
+            if (cst.st_mode & 0o022) != 0:
+                raise RuntimeError(f"writable private-desktop helper directory refused: {cur}")
+            hst = cst
+        elif (cst.st_mode & 0o022) and not (cst.st_mode & stat.S_ISVTX):
+            raise RuntimeError(f"writable non-sticky private-desktop ancestor refused: {cur}")
 
-    def _trusted_stdlib_entry(entry: str) -> bool:
+    base_prefixes = tuple(
+        sorted(
+            {
+                p.rstrip("/")
+                for p in (
+                    os.path.realpath(sys.base_prefix),
+                    os.path.realpath(sys.base_exec_prefix),
+                    *(
+                        ("/usr/lib/python3/dist-packages", "/usr/lib64/python3/dist-packages")
+                        if allow_system_site
+                        else ()
+                    ),
+                )
+                if p.startswith("/")
+            }
+        )
+    )
+
+    def _trusted_sys_entry(entry: str) -> str | None:
         if not entry or not entry.startswith("/"):
-            return False
+            return None
         real = os.path.realpath(entry)
-        cur = "/"
-        parts = [p for p in real.split("/") if p]
-        for idx, part in enumerate(parts):
-            cur = os.path.join(cur, part)
+        if real == helper_dir or real.startswith(helper_dir + "/"):
+            return None
+        if not any(real == bp or real.startswith(bp + "/") for bp in base_prefixes):
+            return None
+        segs = [s for s in real.split("/") if s]
+        if not allow_system_site and any(s in ("site-packages", "dist-packages") for s in segs):
+            return None
+        cpath = "/"
+        for idx, part in enumerate(segs):
+            cpath = os.path.join(cpath, part)
             try:
-                cst = os.lstat(cur)
+                cst = os.lstat(cpath)
             except OSError:
-                return False
+                return None
             if stat.S_ISLNK(cst.st_mode) or cst.st_uid not in (0, uid):
-                return False
-            if idx == len(parts) - 1:
+                return None
+            if idx == len(segs) - 1:
                 if (cst.st_mode & 0o022) != 0:
-                    return False
+                    return None
             elif (cst.st_mode & 0o022) and not (cst.st_mode & stat.S_ISVTX):
-                return False
-        return True
+                return None
+        return real
 
-    cleaned = [helper_dir]
+    cleaned: list[str] = []
     for item in sys.path:
-        if item != helper_dir and _trusted_stdlib_entry(item) and item not in cleaned:
-            cleaned.append(item)
+        real_item = _trusted_sys_entry(item)
+        if real_item is not None and real_item not in cleaned:
+            cleaned.append(real_item)
     sys.path[:] = cleaned
 
+    require_root = hst.st_uid == 0 and uid != 0
+    session_path = os.path.join(helper_dir, "session.py")
+    fd = os.open(session_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        mst = os.fstat(fd)
+        if not stat.S_ISREG(mst.st_mode) or (mst.st_mode & 0o022) != 0:
+            raise RuntimeError(f"untrusted or writable private-desktop module: {session_path}")
+        if (require_root and mst.st_uid != 0) or (not require_root and mst.st_uid not in (0, uid)):
+            raise RuntimeError(f"untrusted owner on private-desktop module: {session_path}")
+        chunks = bytearray()
+        max_bytes = 2 << 20
+        while len(chunks) <= max_bytes:
+            part_b = os.read(fd, min(65536, max_bytes + 1 - len(chunks)))
+            if not part_b:
+                break
+            chunks.extend(part_b)
+        if len(chunks) > max_bytes:
+            raise RuntimeError(f"oversized private-desktop module: {session_path}")
+    finally:
+        os.close(fd)
+    code = compile(bytes(chunks), session_path, "exec", dont_inherit=True)
+    mod = types.ModuleType("session")
+    mod.__file__ = session_path
+    mod.__package__ = ""
+    sys.modules["session"] = mod
+    exec(code, mod.__dict__)
+    return helper_dir, mod
 
-_constrain_import_paths()
+
+_HELPER_DIR, _SESSION_MOD = _bootstrap_private_session(allow_system_site=False)
+_SESSION_MOD.load_private_helper_module(_HELPER_DIR, "pointer")
+_SESSION_MOD.load_private_helper_module(_HELPER_DIR, "tablet")
 
 import argparse
 import array
@@ -119,6 +184,7 @@ SCM_CREDENTIALS = getattr(socket, "SCM_CREDENTIALS", 2)
 SCM_RIGHTS = getattr(socket, "SCM_RIGHTS", 1)
 MSG_CMSG_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
 MSG_CTRUNC = getattr(socket, "MSG_CTRUNC", 8)
+MSG_TRUNC = getattr(socket, "MSG_TRUNC", 0x20)
 
 BUS = """<busconfig>
 <listen>{address}</listen><type>session</type><auth>EXTERNAL</auth>
@@ -431,9 +497,11 @@ class RegisteredRuns:
     ) -> str:
         """Return `'exited'`, `'alive'`, or `'indeterminate'`.
 
-        Once a kernel `pidfd` is pinned at registration time, `pfd` is the sole liveness
-        authority across `execvpe`: unreadable/malformed `/proc/<pid>/stat` or `poll` errors
-        NEVER classify a live `pidfd` as exited."""
+        Once a kernel process `pidfd` is pinned at registration time, positive `POLLIN` on
+        `pfd` is the sole proof that the whole thread-group has exited (a leader TID showing
+        `Z` in `/proc/<pid>/stat` while sibling threads keep `pfd` unready remains `'alive'`).
+        Missing, unreadable, malformed, or mismatched `stat` while `pfd` lacks `POLLIN`
+        returns `'indeterminate'`."""
         try:
             if poll_fn is not None:
                 events = poll_fn(pfd)
@@ -450,12 +518,14 @@ class RegisteredRuns:
                 if revents & select.POLLIN:
                     return "exited"
         raw_stat = cls._read_bounded_proc(proc_root / str(pid) / "stat")
-        if raw_stat:
-            parsed = parse_stat_state_and_starttime(raw_stat)
-            if parsed is not None:
-                state, cur_ticks, _sid = parsed
-                if cur_ticks == ticks and state in (b"Z", b"X", b"x"):
-                    return "exited"
+        if not raw_stat:
+            return "indeterminate"
+        parsed = parse_stat_state_and_starttime(raw_stat)
+        if parsed is None:
+            return "indeterminate"
+        _state, cur_ticks, _sid = parsed
+        if cur_ticks != ticks:
+            return "indeterminate"
         return "alive"
 
     def prune(self, *, proc_root: Path = Path("/proc"), poll_fn=None) -> None:
@@ -496,29 +566,36 @@ class RegisteredRuns:
         if peer_uid != uid or peer_pid <= 0 or peer_pid == os.getpid():
             raise ValueError("invalid peer credentials for launch registration")
         pfd = -1
-        if use_peerpidfd and proc_root == Path("/proc"):
-            try:
-                raw_pfd = client.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD, 4)
-                if len(raw_pfd) == 4:
-                    cand_fd = struct.unpack("=i", raw_pfd)[0]
-                    if cand_fd >= 0:
-                        pfd = cand_fd
-                        os.set_inheritable(pfd, False)
-            except OSError as err:
-                if err.errno not in (
-                    errno.ENOPROTOOPT,
-                    errno.EINVAL,
-                    errno.ENOSYS,
-                    errno.EOPNOTSUPP,
-                ):
-                    raise
-        if pfd < 0:
-            open_fn = getattr(os, "pidfd_open", None)
-            if open_fn is None:
-                raise RuntimeError("pidfd_open unavailable for launch registration")
-            pfd = open_fn(peer_pid, 0)
-            os.set_inheritable(pfd, False)
         try:
+            if use_peerpidfd and proc_root == Path("/proc"):
+                try:
+                    raw_pfd = client.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD, 4)
+                    if len(raw_pfd) == 4:
+                        cand_fd = struct.unpack("=i", raw_pfd)[0]
+                        if cand_fd >= 0:
+                            pfd = cand_fd
+                            os.set_inheritable(pfd, False)
+                except OSError as err:
+                    if pfd >= 0:
+                        bad_fd, pfd = pfd, -1
+                        try:
+                            os.close(bad_fd)
+                        except OSError:
+                            pass
+                    if err.errno not in (
+                        errno.ENOPROTOOPT,
+                        errno.EINVAL,
+                        errno.ENOSYS,
+                        errno.EOPNOTSUPP,
+                    ):
+                        raise
+            if pfd < 0:
+                open_fn = getattr(os, "pidfd_open", None)
+                if open_fn is None:
+                    raise RuntimeError("pidfd_open unavailable for launch registration")
+                pfd = open_fn(peer_pid, 0)
+                os.set_inheritable(pfd, False)
+
             st = os.stat(proc_root / str(peer_pid))
             if st.st_uid != uid:
                 raise ValueError("launch registration peer UID mismatch")
@@ -1256,7 +1333,7 @@ def _tablet_sway_argv(
             interp_raw, uid=my_uid, label="ELF dynamic loader"
         )
         probe_env = {"PATH": "/usr/bin:/bin"} if env is None else {
-            k: env[k] for k in ("PATH", "LANG", "LC_ALL") if k in env
+            k: env[k] for k in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL") if k in env
         }
         try:
             _run_interruptible(
@@ -2419,6 +2496,50 @@ def supervise_scoped_launch_lazy(
         _close_ready()
 
 
+def _send_seqpacket_interruptible(
+    sock: socket.socket,
+    payload: bytes,
+    *,
+    deadline: float,
+    latch: SignalLatch,
+    label: str,
+) -> None:
+    """Send a single `SOCK_SEQPACKET` record under `deadline` while polling `latch.wake_fd`.
+    Raises `AbortedBySignal` on signal/peer-closure (`EPIPE`/`ECONNRESET`), and `TimeoutError`
+    when `deadline` expires (never masking timeout as clean EOF)."""
+    sock.setblocking(False)
+    while True:
+        if latch.stopping():
+            raise AbortedBySignal()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"timed out sending {label} on scoped relay")
+        readable, writable, _ = select.select([latch.wake_fd], [sock], [], min(0.05, left))
+        if latch.wake_fd in readable:
+            latch.drain_wake()
+        if latch.stopping():
+            raise AbortedBySignal()
+        if sock not in writable:
+            continue
+        try:
+            sent = sock.send(payload)
+        except (BlockingIOError, InterruptedError):
+            continue
+        except (BrokenPipeError, ConnectionResetError):
+            if not latch.stopping():
+                latch.record_eof()
+            raise AbortedBySignal() from None
+        except OSError as err:
+            if err.errno in (errno.EPIPE, errno.ECONNRESET):
+                if not latch.stopping():
+                    latch.record_eof()
+                raise AbortedBySignal() from None
+            raise
+        if sent != len(payload):
+            raise RuntimeError(f"short SEQPACKET send for {label} ({sent}/{len(payload)})")
+        return
+
+
 def _receive_lazy_relay_handles(
     relay_sock: socket.socket,
     *,
@@ -2428,20 +2549,18 @@ def _receive_lazy_relay_handles(
 ) -> tuple[OwnedDir, OwnedDir, OwnedDir, socket.socket, PinnedSocket, socket.socket, PinnedSocket]:
     """Perform inner half of the lazy scoped `SOCK_SEQPACKET` handshake, verifying
     transferred directory and socket `(dev, ino)` identities without a second flock."""
+    deadline = time.monotonic() + 5.0
     hello = json.dumps({"type": "hello", "token": token, "unit": unit}, separators=(",", ":")).encode(
         "utf-8"
     )
-    relay_sock.setblocking(True)
-    relay_sock.settimeout(2.0)
-    try:
-        relay_sock.sendall(hello)
-    except (BrokenPipeError, ConnectionResetError):
-        if not latch.stopping():
-            latch.record_eof()
-        raise AbortedBySignal() from None
-    relay_sock.setblocking(False)
+    _send_seqpacket_interruptible(
+        relay_sock,
+        hello,
+        deadline=deadline,
+        latch=latch,
+        label="scoped relay hello",
+    )
 
-    deadline = time.monotonic() + 5.0
     msg = b""
     ancdata = []
     flags = 0
@@ -2461,31 +2580,25 @@ def _receive_lazy_relay_handles(
         try:
             msg, ancdata, flags, _ = relay_sock.recvmsg(
                 8192,
-                socket.CMSG_SPACE(array.array("i", [0, 0]).itemsize * 2),
+                socket.CMSG_SPACE(array.array("i", [0, 0]).itemsize * 4),
                 MSG_CMSG_CLOEXEC,
             )
-        except BlockingIOError:
+        except (BlockingIOError, InterruptedError):
             continue
         except ConnectionResetError:
             msg = b""
+            ancdata = []
+            flags = 0
         break
 
-    if not msg:
-        if not latch.stopping():
-            latch.record_eof()
-        raise AbortedBySignal()
-
+    # Collect ALL delivered SCM_RIGHTS descriptors BEFORE checking `not msg` or truncation so
+    # ancillary descriptors on an empty/malformed packet are always closed on exit!
     rec_fds: list[int] = []
     for cmsg_level, cmsg_type, cmsg_data in ancdata:
         if cmsg_level == socket.SOL_SOCKET and cmsg_type == SCM_RIGHTS:
             arr = array.array("i")
             arr.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % arr.itemsize)])
-            rec_fds.extend(arr)
-    for fd in rec_fds:
-        try:
-            os.set_inheritable(fd, False)
-        except OSError:
-            pass
+            rec_fds.extend(int(fd) for fd in arr if int(fd) >= 0)
 
     session_dir: OwnedDir | None = None
     runtime_dir: OwnedDir | None = None
@@ -2495,12 +2608,19 @@ def _receive_lazy_relay_handles(
     preview_sock: socket.socket | None = None
     preview_pin: PinnedSocket | None = None
     try:
-        if (flags & MSG_CTRUNC) or len(rec_fds) != 2:
+        for fd in rec_fds:
+            os.set_inheritable(fd, False)
+        if not msg:
+            if not latch.stopping():
+                latch.record_eof()
+            raise AbortedBySignal()
+        if (flags & (MSG_CTRUNC | MSG_TRUNC)) or len(rec_fds) != 2:
             raise RuntimeError("invalid FD transfer in outer scoped relay acknowledgement")
-        fd_ctrl, fd_prev = rec_fds
-        rec_fds = []
-        control_sock = socket.socket(fileno=fd_ctrl)
-        preview_sock = socket.socket(fileno=fd_prev)
+        # Remove each FD from `rec_fds` ONLY after `socket.socket(fileno=...)` adopts it!
+        control_sock = socket.socket(fileno=rec_fds[0])
+        rec_fds.pop(0)
+        preview_sock = socket.socket(fileno=rec_fds[0])
+        rec_fds.pop(0)
 
         ack = json.loads(msg.decode("utf-8"))
         if not isinstance(ack, dict) or ack.get("type") != "ack":
@@ -2910,7 +3030,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             if args.xwayland:
                 if not shutil.which("Xwayland", path=env["PATH"]):
                     parser.error("missing Xwayland in PATH")
-                if not shutil.which("xdotool", path=env["PATH"]):
+                if args.lazy_session and not shutil.which("xdotool", path=env["PATH"]):
                     parser.error("missing xdotool in PATH (required for --xwayland keyboard input)")
             config = runtime / "sway.conf"
             config.write_text(
@@ -2924,11 +3044,12 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             registered_runs = RegisteredRuns() if args.lazy_session else None
             if registered_runs is not None:
                 resources.callback(registered_runs.close_all)
-            self_stat_raw = RegisteredRuns._read_bounded_proc(proc_root / "self" / "stat")
-            self_ticks_raw = parse_stat_starttime(self_stat_raw or b"")
-            session_min_starttime: int | None = (
-                int(self_ticks_raw) if self_ticks_raw is not None else None
-            )
+            session_min_starttime: int | None = None
+            if args.lazy_session:
+                self_stat_raw = RegisteredRuns._read_bounded_proc(proc_root / "self" / "stat")
+                self_ticks_raw = parse_stat_starttime(self_stat_raw or b"")
+                if self_ticks_raw is not None:
+                    session_min_starttime = int(self_ticks_raw)
             exit_rc = 0
             _maybe_test_barrier("pre_sway", latch)
             try:
@@ -2936,13 +3057,13 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                     exit_rc = latch.stop_exit_code()
                     return exit_rc
                 tablet = None
+                sway_resolved = shutil.which("sway", path=env["PATH"]) or "sway"
                 if args.tablet:
                     helper = validate_tablet_preload(local.parent / "tablet.so")
                     preload_path = helper
                     if not SAFE_PATH_RE.fullmatch(str(helper)):
                         os.symlink(str(helper), "tablet.so", dir_fd=runtime_dir.fd)
                         preload_path = runtime / "tablet.so"
-                    sway_resolved = shutil.which("sway", path=env["PATH"]) or "sway"
                     try:
                         sway_prefix = _tablet_sway_argv(
                             sway_resolved, env=env, latch=latch
@@ -2980,7 +3101,15 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                             return latch.stop_exit_code()
                         raise
                 else:
-                    sway = spawn_group("sway", "--unsupported-gpu", "-c", str(config))
+                    try:
+                        sway_prefix = _tablet_sway_argv(
+                            sway_resolved, env=env, latch=latch
+                        )
+                    except AbortedBySignal:
+                        return latch.stop_exit_code()
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        sway_prefix = [sway_resolved]
+                    sway = spawn_group(*sway_prefix, "--unsupported-gpu", "-c", str(config))
                 if latch.stopping():
                     return latch.stop_exit_code()
                 ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
@@ -3104,12 +3233,14 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                     if is_lazy_relay_inner:
                         assert inner_relay_sock is not None
                         try:
-                            _, writable, _ = select.select([], [inner_relay_sock], [], 2.0)
-                            if not writable:
-                                raise TimeoutError("timed out sending lazy readiness on relay")
-                            inner_relay_sock.send(ready_line)
-                        except OSError:
-                            latch.record_eof()
+                            _send_seqpacket_interruptible(
+                                inner_relay_sock,
+                                ready_line,
+                                deadline=time.monotonic() + 3.0,
+                                latch=latch,
+                                label="lazy readiness record",
+                            )
+                        except AbortedBySignal:
                             return latch.stop_exit_code()
                     else:
                         rfd, ready_fd = ready_fd, -1

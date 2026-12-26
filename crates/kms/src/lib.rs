@@ -476,6 +476,17 @@ pub fn request_timeout(req: &Request) -> Duration {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCancelled;
+
+impl std::fmt::Display for RequestCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request cancelled")
+    }
+}
+
+impl std::error::Error for RequestCancelled {}
+
 pub fn connect_unix_until(path: &Path, deadline: Instant) -> Result<UnixStream> {
     connect_unix_cancellable(path, deadline, &|| false)
 }
@@ -491,7 +502,7 @@ pub fn connect_unix_cancellable(
         SocketAddrUnix::new(path).with_context(|| format!("invalid socket path {}", path.display()))?;
     loop {
         if is_cancelled() {
-            bail!("request cancelled");
+            return Err(RequestCancelled.into());
         }
         if Instant::now() >= deadline {
             bail!("connect to socket at {} timed out", path.display());

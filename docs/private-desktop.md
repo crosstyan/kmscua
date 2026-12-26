@@ -5,7 +5,7 @@
 | Resource | Scope |
 |---|---|
 | `cua --private-lazy [--size WxH] [--xwayland] [--tablet] [--memory-max SIZE [--memory-swap-max SIZE]] mcp` | On-demand MCP owner: zero additional processes, sockets or temp dirs during `initialize`/`tools/list`; spawns one headless Sway desktop on the first recognized `tools/call` (healthy MCP `doctor` returns `private_dir`, `control_path` and `run_argv_prefix`), tears down on disconnect or `SIGKILL` of `cua`. Requires Linux `pidfd_open`/`pidfd_send_signal`; launch, cleanup, unexpected exit, or replaced-socket failures are sticky for that MCP connection (reconnect MCP to start a new session) |
-| `packaging/install.sh [--private-only [--prefix /ABS/PREFIX]] [--with-tablet]` | Atomically stages and installs `cua` to `<prefix>/bin/cua` and helpers (`start`, `control`, `view`, `session.py`, `pointer.py`, `tablet.py`, optional `.deps/tablet.so`) to `<prefix>/lib/kmscua/private-desktop/` (`KMSCUA_PRIVATE_LIBDIR` overrides lookup; custom `--prefix` applies to `--private-only`) |
+| `packaging/install.sh [--private-only [--prefix /ABS/PREFIX]] [--with-tablet]` | Stages and publishes `cua` to `<prefix>/bin/cua` and helpers (`start`, `control`, `view`, `session.py`, `pointer.py`, `tablet.py`, optional `.deps/tablet.so`) to `<prefix>/lib/kmscua/private-desktop/` with backup rollback on failure (`KMSCUA_PRIVATE_LIBDIR` overrides lookup; custom `--prefix` is for unprivileged `--private-only` installs) |
 | `--private DIR` or `KMSCUA_PRIVATE` | Attach `cua` to an already-running headless Sway output, 1280×720 by default. Requires an owned directory with mode 0700 and no symlinks (`<=107` byte socket paths) |
 | `private-desktop/start DIR --mcp /ABS/CUA` | Eager stdio MCP owner: locks `DIR`, binds pinned sockets, supervises `cua --private DIR mcp`, routes helper output to stderr, and tears down on stdin EOF or signal |
 | `--memory-max SIZE [--memory-swap-max SIZE]` | Optional transient `systemd-run --user --scope` cgroup v2 cap (e.g. `4G` / `0`), verified via `memory.max` before launch; `control DIR run` joins via `SO_PEERCRED`-verified leaf |
@@ -15,8 +15,8 @@
 | `HOME`, `XDG_RUNTIME_DIR`, session bus | Temporary and `flock`-locked (`XDG_RUNTIME_DIR` in `$XDG_RUNTIME_DIR/cua-*` or `/tmp/cua-rt-*`; `HOME` in `/tmp/cua-home-*` to avoid `/run/user/<uid>` tmpfs pressure). Save outside `HOME` before quitting |
 | Working directory, Unix account, files and network | Shared. Proxy variables omitted. Use a separate account, container or VM for untrusted apps |
 | `private-desktop/control DIR run -- PROGRAM [ARG...]` | Validate `DIR/control.sock`, fetch read-only `app-env` v1, join active memory scope if set, and `exec` locally in the caller's working directory with sanitized guest environment |
-| `--xwayland` | Private Xwayland. X11 keys via `xdotool`, Wayland via `wtype` |
-| `private-desktop/.deps/usr` | Optional local `bin` and `lib` search paths |
+| `--xwayland` | Private Xwayland (`xdotool` required upfront in lazy mode for X11 keyboard input; Wayland uses `wtype`) |
+| `private-desktop/.deps/usr` | Optional local `bin` and `lib` search paths (canonical target must be non-writable and free of `:`, `;`, `$`, or control bytes) |
 
 ## Paint on a private tablet
 
@@ -57,7 +57,7 @@ codex mcp add studio -- "$PWD/target/release/cua" --private "$session" mcp
 
 | Socket | Request | Response |
 |---|---|---|
-| `control.sock` | JSON array of strings, then `shutdown(SHUT_WR)` | `+` and payload or `-` and UTF-8 error, then EOF |
+| `control.sock` | JSON array of strings, then `shutdown(SHUT_WR)` (exception: `["register-run","<id>"]\n` keeps writing open to read `?<nonce>\n`, echoes `<nonce>\n`, then `shutdown(SHUT_WR)`) | `+` and payload or `-` and UTF-8 error, then EOF |
 | `preview.sock` | Connect | One PNG with cursor, then EOF |
 
 [Control CLI](../private-desktop/control) · [Dispatch](../private-desktop/start) · [Tablet packets](../private-desktop/tablet.py)

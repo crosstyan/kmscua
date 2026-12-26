@@ -30,11 +30,31 @@ pub fn open_cuad_socket_pin(path: &Path) -> Result<(Arc<File>, (u64, u64))> {
     Ok((Arc::new(file), id))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrivatePinStatus {
     Matching((u64, u64)),
     Replaced,
     Missing,
+    Indeterminate(String),
+}
+
+static INJECTED_PIN_EIO_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[doc(hidden)]
+pub fn inject_private_pin_eio_for_test(count: usize) {
+    INJECTED_PIN_EIO_COUNT.store(count, std::sync::atomic::Ordering::Release);
+}
+
+fn classify_pin_io_error(err: &std::io::Error) -> PrivatePinStatus {
+    match err.raw_os_error() {
+        Some(code) if code == rustix::io::Errno::NOENT.raw_os_error() => PrivatePinStatus::Missing,
+        Some(code) if code == rustix::io::Errno::NOTDIR.raw_os_error() => PrivatePinStatus::Missing,
+        Some(code) if code == rustix::io::Errno::LOOP.raw_os_error() => PrivatePinStatus::Replaced,
+        _ => match err.kind() {
+            std::io::ErrorKind::NotFound => PrivatePinStatus::Missing,
+            _ => PrivatePinStatus::Indeterminate(err.to_string()),
+        },
+    }
 }
 
 pub fn inspect_private_socket_pin(
@@ -42,22 +62,49 @@ pub fn inspect_private_socket_pin(
     dir_pin: &File,
     orig_sock_id: Option<(u64, u64)>,
 ) -> PrivatePinStatus {
-    use std::os::unix::fs::MetadataExt;
+    inspect_private_socket_pin_with_uid(dir, dir_pin, orig_sock_id, None)
+}
 
-    let Ok(pinned_dir) = dir_pin.metadata() else {
-        return PrivatePinStatus::Missing;
+pub fn inspect_private_socket_pin_with_uid(
+    dir: &Path,
+    dir_pin: &File,
+    orig_sock_id: Option<(u64, u64)>,
+    expected_uid: Option<u32>,
+) -> PrivatePinStatus {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+
+    if INJECTED_PIN_EIO_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok()
+    {
+        return PrivatePinStatus::Indeterminate("injected transient metadata I/O error".into());
+    }
+
+    let pinned_dir = match dir_pin.metadata() {
+        Ok(m) => m,
+        Err(e) => return classify_pin_io_error(&e),
     };
-    let Ok(dir_meta) = dir.symlink_metadata() else {
-        return PrivatePinStatus::Missing;
+    let dir_meta = match dir.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) => return classify_pin_io_error(&e),
     };
     if !dir_meta.is_dir() || (dir_meta.dev(), dir_meta.ino()) != (pinned_dir.dev(), pinned_dir.ino()) {
         return PrivatePinStatus::Replaced;
     }
-    let Ok(st) = statat(dir_pin, "control.sock", AtFlags::SYMLINK_NOFOLLOW) else {
-        return PrivatePinStatus::Missing;
+    let st = match statat(dir_pin, "control.sock", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) => s,
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
+            return PrivatePinStatus::Missing;
+        }
+        Err(rustix::io::Errno::LOOP) => return PrivatePinStatus::Replaced,
+        Err(errno) => return PrivatePinStatus::Indeterminate(std::io::Error::from(errno).to_string()),
     };
     if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
         return PrivatePinStatus::Replaced;
+    }
+    if let Some(uid) = expected_uid {
+        if st.st_uid != uid {
+            return PrivatePinStatus::Replaced;
+        }
     }
     let cur_id = (st.st_dev as u64, st.st_ino as u64);
     if orig_sock_id == Some(cur_id) {

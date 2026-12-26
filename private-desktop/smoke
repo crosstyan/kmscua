@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
 import argparse
+import array
 import base64
+import ctypes
 import errno
 import fcntl
 import io
@@ -11,6 +13,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -24,6 +27,7 @@ from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
+SMOKE_ORIG_SYS_PATH = list(sys.path)
 
 
 def preview(directory):
@@ -959,6 +963,7 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         assert _st_spec is not None and _st_spec.loader is not None
         _st_mod = module_from_spec(_st_spec)
         _st_spec.loader.exec_module(_st_mod)
+        sys.path[:] = list(SMOKE_ORIG_SYS_PATH)
 
         with tempfile.TemporaryDirectory() as frag_dir:
             frag_sock_path = Path(frag_dir) / "frag.sock"
@@ -1581,6 +1586,7 @@ def check_memory_scope(base_env):
         assert _sc_spec is not None and _sc_spec.loader is not None
         _sc_mod = module_from_spec(_sc_spec)
         _sc_spec.loader.exec_module(_sc_mod)
+        sys.path[:] = list(SMOKE_ORIG_SYS_PATH)
 
         stage_trace: list[str] = []
         ok_bin = Path(parent) / "ok-systemd-bin"
@@ -2367,6 +2373,7 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
         assert start_spec is not None and start_spec.loader is not None
         start_mod = module_from_spec(start_spec)
         start_spec.loader.exec_module(start_mod)
+        sys.path[:] = list(SMOKE_ORIG_SYS_PATH)
 
         ps_sock_path = Path(parent) / "unit-preview.sock"
         ps_listener = socket.socket(socket.AF_UNIX)
@@ -3099,7 +3106,8 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
 
             # 3d. Non-empty session_dir check: placing a foreign file inside lazy session_dir causes
             # `remove_empty_if_created()` to return False, NEVER recursively deletes the foreign file,
-            # and makes lazy `start` exit nonzero!
+            # and makes lazy `start` exit nonzero! All fixture file/rmdir operations are dir_fd- and
+            # (st_dev, st_ino)-pinned.
             proc_ne = subprocess.Popen(
                 [sys.executable, "-E", "-s", "-B", str(HERE / "start"), "--lazy-session", "--exit-on-stdin-eof", "--size", "640x480"],
                 env=env_live,
@@ -3107,34 +3115,92 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            sdir_ne: Path | None = None
+            xdg_ne_fd: int | None = None
+            sdir_ne_fd: int | None = None
+            sdir_ne_name: str | None = None
             sdir_ne_id: tuple[int, int] | None = None
-            foreign: Path | None = None
+            foreign_id: tuple[int, int] | None = None
             try:
                 assert proc_ne.stdout is not None and proc_ne.stdin is not None
                 ready_ne = _read_ready_line_bounded(proc_ne, timeout=15.0)
                 cand_ne = Path(ready_ne["dir"])
                 assert cand_ne.parent == Path(xdg_td) and cand_ne.name.startswith("cua-s-"), cand_ne
-                st_ne = os.lstat(cand_ne)
-                assert (st_ne.st_dev, st_ne.st_ino) == (ready_ne["dir_dev"], ready_ne["dir_ino"])
-                sdir_ne = cand_ne
+                xdg_ne_fd = os.open(
+                    xdg_td, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                )
+                sdir_ne_fd = os.open(
+                    cand_ne.name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=xdg_ne_fd,
+                )
+                st_ne = os.fstat(sdir_ne_fd)
+                assert (
+                    stat.S_ISDIR(st_ne.st_mode)
+                    and st_ne.st_uid == os.getuid()
+                    and (st_ne.st_dev, st_ne.st_ino) == (ready_ne["dir_dev"], ready_ne["dir_ino"])
+                )
+                sdir_ne_name = cand_ne.name
                 sdir_ne_id = (st_ne.st_dev, st_ne.st_ino)
-                foreign = sdir_ne / "keep-foreign.txt"
-                foreign.write_text("never-rmtree-session-dir")
+                ffd = os.open(
+                    "keep-foreign.txt",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=sdir_ne_fd,
+                )
+                try:
+                    fst = os.fstat(ffd)
+                    foreign_id = (fst.st_dev, fst.st_ino)
+                    os.write(ffd, b"never-rmtree-session-dir")
+                finally:
+                    os.close(ffd)
                 proc_ne.stdin.close()
                 rc_ne = proc_ne.wait(timeout=8.0)
                 assert rc_ne != 0, "non-empty lazy session_dir must report cleanup failure!"
-                assert foreign.read_text() == "never-rmtree-session-dir", "foreign file inside DIR deleted!"
+                rfd = os.open(
+                    "keep-foreign.txt",
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=sdir_ne_fd,
+                )
+                try:
+                    rfst = os.fstat(rfd)
+                    assert (rfst.st_dev, rfst.st_ino) == foreign_id
+                    assert os.read(rfd, 128) == b"never-rmtree-session-dir", (
+                        "foreign file inside DIR deleted!"
+                    )
+                finally:
+                    os.close(rfd)
             finally:
                 if proc_ne.poll() is None:
                     proc_ne.kill()
                     proc_ne.wait()
-                if foreign is not None:
-                    foreign.unlink(missing_ok=True)
-                if sdir_ne is not None and sdir_ne_id is not None and sdir_ne.exists():
-                    st_cur = os.lstat(sdir_ne)
-                    if (st_cur.st_dev, st_cur.st_ino) == sdir_ne_id:
-                        os.rmdir(sdir_ne)
+                if sdir_ne_fd is not None:
+                    try:
+                        if foreign_id is not None:
+                            try:
+                                cur_f = os.stat(
+                                    "keep-foreign.txt",
+                                    dir_fd=sdir_ne_fd,
+                                    follow_symlinks=False,
+                                )
+                                if (cur_f.st_dev, cur_f.st_ino) == foreign_id:
+                                    os.unlink("keep-foreign.txt", dir_fd=sdir_ne_fd)
+                            except FileNotFoundError:
+                                pass
+                    finally:
+                        os.close(sdir_ne_fd)
+                if xdg_ne_fd is not None:
+                    try:
+                        if sdir_ne_name is not None and sdir_ne_id is not None:
+                            try:
+                                cur_d = os.stat(
+                                    sdir_ne_name, dir_fd=xdg_ne_fd, follow_symlinks=False
+                                )
+                                if (cur_d.st_dev, cur_d.st_ino) == sdir_ne_id:
+                                    os.rmdir(sdir_ne_name, dir_fd=xdg_ne_fd)
+                            except FileNotFoundError:
+                                pass
+                    finally:
+                        os.close(xdg_ne_fd)
     finally:
         bystander.kill()
         bystander.wait()
@@ -3265,7 +3331,9 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             "pid = os.getpid()\n"
             f"pdir = pathlib.Path({str(td_p / 'proc-stub')!r}) / str(pid)\n"
             "pdir.mkdir(parents=True, exist_ok=True)\n"
-            "(pdir / 'stat').write_bytes(pathlib.Path(f'/proc/{pid}/stat').read_bytes())\n"
+            "raw_st = pathlib.Path(f'/proc/{pid}/stat').read_bytes()\n"
+            "(pdir / 'stat').write_bytes(raw_st)\n"
+            "ticks_s = raw_st[raw_st.rfind(b')') + 1:].split()[19].decode()\n"
             "(pdir / 'cgroup').write_text('0::/user.slice/' + boot['unit'] + '\\n')\n"
             f"cg = pathlib.Path({str(fake_cg)!r}) / 'user.slice' / boot['unit']\n"
             "cg.mkdir(parents=True, exist_ok=True)\n"
@@ -3278,7 +3346,7 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             "ack = json.loads(msg.decode())\n"
             "ready = json.dumps({'v':1,'dir':ack['dir'],'dir_dev':ack['dir_id'][0],'dir_ino':ack['dir_id'][1],'control_dev':ack['control_id'][0],'control_ino':ack['control_id'][1],'width':640,'height':480,'tablet':False,'xwayland':False}, separators=(',',':')).encode() + b'\\n'\n"
             "s.sendall(ready)\n"
-            f"pathlib.Path({str(stopped_pid_file)!r}).write_text(str(pid))\n"
+            f"pathlib.Path({str(stopped_pid_file)!r}).write_text(f'{{pid}} {{ticks_s}}')\n"
             "os.kill(pid, signal.SIGSTOP)\n"
             "time.sleep(30)\n"
         )
@@ -3312,32 +3380,40 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        spid: int | None = None
+        spid_pfd: int | None = None
         try:
             assert p_lstop.stdout is not None and p_lstop.stdin is not None
             rline = _read_ready_line_bounded(p_lstop, timeout=5.0)
             sdir_lstop = Path(rline["dir"])
             until = time.monotonic() + 3.0
-            while not stopped_pid_file.is_file() or not stopped_pid_file.read_text().strip():
+            while not stopped_pid_file.is_file() or len(stopped_pid_file.read_text().split()) < 2:
                 assert time.monotonic() < until
                 time.sleep(0.01)
-            spid = int(stopped_pid_file.read_text().strip())
+            spid_s, spid_ticks_s = stopped_pid_file.read_text().split()
+            spid = int(spid_s)
+            spid_pfd = os.pidfd_open(spid, 0)
+            cur_st = Path(f"/proc/{spid}/stat").read_bytes()
+            assert cur_st[cur_st.rfind(b")") + 1 :].split()[19].decode() == spid_ticks_s
             p_lstop.stdin.close()
             rc_lstop = p_lstop.wait(timeout=6.0)
             assert rc_lstop == 0, (rc_lstop, _drain_bounded(p_lstop.stderr))
-            assert not Path(f"/proc/{spid}").exists(), "SIGSTOPped lazy inner survived!"
+            poller_st = select.poll()
+            poller_st.register(spid_pfd, select.POLLIN)
+            assert poller_st.poll(500), "SIGSTOPped lazy inner survived!"
             assert stop_log.is_file() and len(stop_log.read_text().splitlines()) == 1
             assert not sdir_lstop.exists() and list(xdg_stop.iterdir()) == []
         finally:
-            if spid is None and stopped_pid_file.is_file():
-                raw_spid = stopped_pid_file.read_text().strip()
-                if raw_spid.isdigit():
-                    spid = int(raw_spid)
-            if spid is not None:
+            if spid_pfd is not None:
                 try:
-                    os.kill(spid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    poller_cl = select.poll()
+                    poller_cl.register(spid_pfd, select.POLLIN)
+                    if not poller_cl.poll(0):
+                        try:
+                            signal.pidfd_send_signal(spid_pfd, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    os.close(spid_pfd)
             if p_lstop.poll() is None:
                 p_lstop.kill()
                 p_lstop.wait()
@@ -3427,7 +3503,9 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             "pid = os.getpid()\n"
             f"pdir = pathlib.Path({str(td_p / 'proc-stub')!r}) / str(pid)\n"
             "pdir.mkdir(parents=True, exist_ok=True)\n"
-            "(pdir / 'stat').write_bytes(pathlib.Path(f'/proc/{pid}/stat').read_bytes())\n"
+            "raw_st = pathlib.Path(f'/proc/{pid}/stat').read_bytes()\n"
+            "(pdir / 'stat').write_bytes(raw_st)\n"
+            "ticks_s = raw_st[raw_st.rfind(b')') + 1:].split()[19].decode()\n"
             "(pdir / 'cgroup').write_text('0::/user.slice/' + boot['unit'] + '\\n')\n"
             f"cg = pathlib.Path({str(fake_cg)!r}) / 'user.slice' / boot['unit']\n"
             "cg.mkdir(parents=True, exist_ok=True)\n"
@@ -3439,8 +3517,8 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             "msg, anc, _, _ = s.recvmsg(4096, socket.CMSG_SPACE(64))\n"
             "ack = json.loads(msg.decode())\n"
             "ready = json.dumps({'v':1,'dir':ack['dir'],'dir_dev':ack['dir_id'][0],'dir_ino':ack['dir_id'][1],'control_dev':ack['control_id'][0],'control_ino':ack['control_id'][1],'width':640,'height':480,'tablet':False,'xwayland':False}, separators=(',',':')).encode() + b'\\n'\n"
+            f"pathlib.Path({str(drop_relay_pid_file)!r}).write_text(f'{{pid}} {{ticks_s}}')\n"
             "s.sendall(ready)\n"
-            f"pathlib.Path({str(drop_relay_pid_file)!r}).write_text(str(pid))\n"
             "os.close(0)\n"
             "s.close()\n"
             "time.sleep(30)\n"
@@ -3475,28 +3553,35 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        drop_pid: int | None = None
+        drop_pfd: int | None = None
         try:
             _ = _read_ready_line_bounded(p_drop, timeout=5.0)
+            dp_s, dp_ticks_s = drop_relay_pid_file.read_text().split()
+            drop_pid = int(dp_s)
+            drop_pfd = os.pidfd_open(drop_pid, 0)
+            cur_dp_st = Path(f"/proc/{drop_pid}/stat").read_bytes()
+            assert cur_dp_st[cur_dp_st.rfind(b")") + 1 :].split()[19].decode() == dp_ticks_s
             t_drop = time.monotonic()
             rc_drop = p_drop.wait(timeout=5.0)
             assert rc_drop != 0, "unexpected post-READY relay closure must fail outer supervisor!"
             assert time.monotonic() - t_drop < 3.5
-            if drop_relay_pid_file.is_file() and drop_relay_pid_file.read_text().strip().isdigit():
-                drop_pid = int(drop_relay_pid_file.read_text().strip())
-                assert not Path(f"/proc/{drop_pid}").exists(), "inner survived post-READY relay drop!"
+            poller_dp = select.poll()
+            poller_dp.register(drop_pfd, select.POLLIN)
+            assert poller_dp.poll(500), "inner survived post-READY relay drop!"
             assert stop_log.is_file() and len(stop_log.read_text().splitlines()) == 1
             assert list(xdg_drop.iterdir()) == []
         finally:
-            if drop_pid is None and drop_relay_pid_file.is_file():
-                raw_dp = drop_relay_pid_file.read_text().strip()
-                if raw_dp.isdigit():
-                    drop_pid = int(raw_dp)
-            if drop_pid is not None:
+            if drop_pfd is not None:
                 try:
-                    os.kill(drop_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    poller_dp_cl = select.poll()
+                    poller_dp_cl.register(drop_pfd, select.POLLIN)
+                    if not poller_dp_cl.poll(0):
+                        try:
+                            signal.pidfd_send_signal(drop_pfd, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    os.close(drop_pfd)
             if p_drop.stdin:
                 p_drop.stdin.close()
             if p_drop.poll() is None:
@@ -3511,16 +3596,6 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
         from importlib.machinery import SourceFileLoader
         from importlib.util import module_from_spec, spec_from_loader
         from unittest import mock as _mock
-        from session import (
-            _allocate_locked_tempdir,
-            allocate_lazy_session_dir,
-            bind_pinned_socket,
-            open_session_dir,
-            scan_session_orphans,
-            sweep_session_orphans,
-            validate_local_deps_usr,
-            validate_tablet_preload,
-        )
 
         u_spec = spec_from_loader(
             "kmscua_start_unit", SourceFileLoader("kmscua_start_unit", str(HERE / "start"))
@@ -3528,6 +3603,23 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
         assert u_spec is not None and u_spec.loader is not None
         u_start = module_from_spec(u_spec)
         u_spec.loader.exec_module(u_start)
+        bootstrapped_sys_path = list(sys.path)
+        sys.path[:] = list(SMOKE_ORIG_SYS_PATH)
+        assert str(HERE) not in bootstrapped_sys_path, (
+            f"helper_dir remained in sys.path after _bootstrap_private_session: {bootstrapped_sys_path}"
+        )
+
+        u_session = sys.modules["session"]
+        _allocate_locked_tempdir = u_session._allocate_locked_tempdir
+        allocate_lazy_session_dir = u_session.allocate_lazy_session_dir
+        bind_pinned_socket = u_session.bind_pinned_socket
+        connect_unix_interruptible = u_session.connect_unix_interruptible
+        open_session_dir = u_session.open_session_dir
+        scan_session_orphans = u_session.scan_session_orphans
+        signal_verified_orphan = u_session.signal_verified_orphan
+        sweep_session_orphans = u_session.sweep_session_orphans
+        validate_local_deps_usr = u_session.validate_local_deps_usr
+        validate_tablet_preload = u_session.validate_tablet_preload
 
         rb_dir_path = td_p / "bind-rollback"
         rb_owned = open_session_dir(rb_dir_path, create=True, lock=True)
@@ -3865,6 +3957,378 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
         )
         assert signal.SIGKILL in sent_sigs, f"expected SIGKILL under tight deadline, got {sent_sigs}"
 
+        # R2 B1: (a) RegisteredRuns requires POLLIN on pidfd for "exited": zombie thread-group
+        # leader (`Z` in stat) while pidfd is non-ready stays `"alive"`, signals sibling threads,
+        # returns False, and retains pfd; (b) denied/missing stat still attempts SIGTERM and closes
+        # pfd once POLLIN arrives while latching False!
+        rr_r2 = u_start.RegisteredRuns()
+        fake_proc_z = td_p / "fake-proc-z"
+        (fake_proc_z / "901").mkdir(parents=True)
+        (fake_proc_z / "901/stat").write_bytes(
+            b"901 (mtleader) Z 1 901 901 0 -1 0 0 0 0 0 0 0 0 0 20 0 2 0 777 0 0\n"
+        )
+        rz_fd, wz_fd = os.pipe()
+        try:
+            assert (
+                rr_r2._probe_state(
+                    rz_fd,
+                    901,
+                    b"777",
+                    proc_root=fake_proc_z,
+                    poll_fn=lambda _fd: [],
+                )
+                == "alive"
+            ), "Z leader with non-ready pidfd must remain 'alive'!"
+            rr_r2._entries.append((rz_fd, 901, b"777"))
+            z_sigs: list[int] = []
+            assert (
+                rr_r2.stop_all(
+                    grace_s=0.03,
+                    deadline=time.monotonic() + 0.10,
+                    proc_root=fake_proc_z,
+                    pidfd_send=lambda _fd, sig: z_sigs.append(sig),
+                    poll_fn=lambda _fd: [],
+                )
+                is False
+            )
+            assert signal.SIGTERM in z_sigs and signal.SIGKILL in z_sigs, z_sigs
+            assert len(rr_r2._entries) == 1
+            rr_r2.close_all()
+        finally:
+            os.close(wz_fd)
+            try:
+                os.close(rz_fd)
+            except OSError:
+                pass
+
+        rr_den = u_start.RegisteredRuns()
+        rden_fd, wden_fd = os.pipe()
+        den_exited = False
+        den_sigs: list[int] = []
+
+        def _send_den(_fd: int, sig: int) -> None:
+            nonlocal den_exited
+            den_sigs.append(sig)
+            den_exited = True
+
+        try:
+            rr_den._entries.append((rden_fd, 999992, b"222"))
+            assert (
+                rr_den.stop_all(
+                    grace_s=0.05,
+                    deadline=time.monotonic() + 0.15,
+                    proc_root=fake_proc_z,
+                    pidfd_send=_send_den,
+                    poll_fn=lambda fd: [(fd, select.POLLIN)] if den_exited else [],
+                )
+                is False
+            ), "indeterminate stat must latch stop_all False even after pidfd exits!"
+            assert den_sigs == [signal.SIGTERM], den_sigs
+            assert rr_den._entries == [], "exited pidfd was not closed after POLLIN!"
+        finally:
+            os.close(wden_fd)
+            try:
+                os.close(rden_fd)
+            except OSError:
+                pass
+
+        # R2 B1 + #233: strict signal_verified_orphan propagates denied revalidation, sweep does
+        # not record TERM on False return, and _stream_environ_has_markers treats root-owned EACCES
+        # environ (kernel PR_SET_DUMPABLE=0) as non-matching False while owner-UID EACCES raises!
+        fake_proc_svo = td_p / "fake-proc-svo"
+        (fake_proc_svo / "910").mkdir(parents=True)
+        (fake_proc_svo / "910/stat").write_bytes(
+            b"910 (strict) S 1 910 910 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 888 0 0\n"
+        )
+        (fake_proc_svo / "910/environ").write_bytes(
+            b"KMSCUA_APP_ID=appsvo\0XDG_RUNTIME_DIR=/tmp/rtsvo\0"
+        )
+        os.chmod(fake_proc_svo / "910/environ", 0o000)
+        try:
+            if os.getuid() != 0:
+                try:
+                    signal_verified_orphan(
+                        910,
+                        b"888",
+                        signal.SIGTERM,
+                        app_id="appsvo",
+                        runtime=Path("/tmp/rtsvo"),
+                        strict=True,
+                        proc_root=fake_proc_svo,
+                        pidfd_open=lambda _pid, _f: os.open(os.devnull, os.O_RDONLY),
+                        pidfd_send=lambda _fd, _s: None,
+                    )
+                    raise AssertionError("strict signal_verified_orphan swallowed denied environ!")
+                except u_session._ProcInspectError:
+                    pass
+        finally:
+            os.chmod(fake_proc_svo / "910/environ", 0o600)
+
+        if os.getuid() != 0:
+            root_stat = os.stat_result((0o100400, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+            foreign_gid_stat = os.stat_result(
+                (0o100400, 1, 1, 1, os.getuid(), os.getgid() + 1, 0, 0, 0, 0)
+            )
+            self_stat = os.stat_result((0o100000, 1, 1, 1, os.getuid(), os.getgid(), 0, 0, 0, 0))
+            for non_session_stat in (root_stat, foreign_gid_stat):
+                with (
+                    _mock.patch.object(
+                        u_session.os,
+                        "open",
+                        side_effect=PermissionError(errno.EACCES, "Permission denied"),
+                    ),
+                    _mock.patch.object(u_session.os, "lstat", return_value=non_session_stat),
+                ):
+                    assert (
+                        u_session._stream_environ_has_markers(
+                            Path("/proc/1/environ"),
+                            b"KMSCUA_APP_ID=x",
+                            b"XDG_RUNTIME_DIR=/tmp/x",
+                            owner_uid=os.getuid(),
+                        )
+                        is False
+                    )
+            with (
+                _mock.patch.object(
+                    u_session.os,
+                    "open",
+                    side_effect=PermissionError(errno.EACCES, "Permission denied"),
+                ),
+                _mock.patch.object(u_session.os, "lstat", return_value=self_stat),
+            ):
+                try:
+                    u_session._stream_environ_has_markers(
+                        Path("/proc/1/environ"),
+                        b"KMSCUA_APP_ID=x",
+                        b"XDG_RUNTIME_DIR=/tmp/x",
+                        owner_uid=os.getuid(),
+                    )
+                    raise AssertionError("owner-UID EACCES environ must raise _ProcInspectError!")
+                except u_session._ProcInspectError:
+                    pass
+
+        # R2 B2 & SF4: Lock contention NEVER unlinks/rmdirs a foreign directory, and OwnedDir
+        # propagates genuine OSError(EIO) instead of collapsing into False/True!
+        contend_base = td_p / "contend-base"
+        contend_base.mkdir(mode=0o700)
+        created_contended: list[Path] = []
+        real_mkdir = os.mkdir
+
+        def _record_mkdir(p, mode=0o777, *, dir_fd=None):
+            real_mkdir(p, mode, dir_fd=dir_fd)
+            if dir_fd is not None:
+                base_p = Path(os.readlink(f"/proc/self/fd/{dir_fd}"))
+                created_contended.append(base_p / str(p))
+            else:
+                created_contended.append(Path(p))
+
+        with (
+            _mock.patch.object(u_session.os, "mkdir", side_effect=_record_mkdir),
+            _mock.patch.object(
+                u_session.fcntl,
+                "flock",
+                side_effect=BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ),
+        ):
+            try:
+                _allocate_locked_tempdir(contend_base, "cua-contend-")
+                raise AssertionError("expected BlockingIOError on contended flock")
+            except BlockingIOError:
+                pass
+            with _mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(contend_base)}):
+                try:
+                    allocate_lazy_session_dir()
+                    raise AssertionError("expected BlockingIOError on lazy contended flock")
+                except BlockingIOError:
+                    pass
+        assert len(created_contended) >= 2 and all(p.is_dir() for p in created_contended), (
+            f"contended flock rollback deleted contended directory: {created_contended}"
+        )
+        for p_c in created_contended:
+            os.rmdir(p_c)
+
+        io_owned1 = open_session_dir(td_p / "owned-eio-1", create=True, lock=True)
+        io_owned2 = open_session_dir(td_p / "owned-eio-2", create=True, lock=True)
+        with _mock.patch.object(
+            u_session.os, "lstat", side_effect=OSError(errno.EIO, "Input/output error")
+        ):
+            for fn_eio in (io_owned1.remove_empty_if_created, io_owned2.remove_tree_if_same):
+                try:
+                    fn_eio()
+                    raise AssertionError(f"{fn_eio} swallowed EIO!")
+                except OSError as eio_exc:
+                    assert eio_exc.errno == errno.EIO
+        os.rmdir(td_p / "owned-eio-1")
+        os.rmdir(td_p / "owned-eio-2")
+
+        # R2 SF5 & SF6: register closes pidfd on set_inheritable failure; _receive_lazy_relay_handles
+        # closes SCM_RIGHTS FDs on empty payload; connect_unix_interruptible retries AF_UNIX EAGAIN!
+        rr_leak = u_start.RegisteredRuns()
+        leak_r, leak_w = os.pipe()
+        reg_latch = u_start.SignalLatch()
+        fake_cli = _mock.Mock()
+        fake_cli.getsockopt.return_value = u_start.PEERCRED_STRUCT.pack(
+            os.getpid() + 99999, os.getuid(), os.getgid()
+        )
+        try:
+            with (
+                _mock.patch.object(
+                    u_start.os, "pidfd_open", side_effect=lambda _p, _f: leak_r
+                ),
+                _mock.patch.object(
+                    u_start.os,
+                    "set_inheritable",
+                    side_effect=OSError("injected set_inheritable failure"),
+                ),
+            ):
+                try:
+                    rr_leak.register(
+                        fake_cli,
+                        scope_unit=None,
+                        latch=reg_latch,
+                        use_peerpidfd=False,
+                    )
+                    raise AssertionError("register should have raised on set_inheritable failure")
+                except OSError:
+                    pass
+            try:
+                os.fstat(leak_r)
+                raise AssertionError("register leaked pidfd on set_inheritable failure!")
+            except OSError as badf_err:
+                assert badf_err.errno == errno.EBADF
+        finally:
+            reg_latch.close()
+            os.close(leak_w)
+
+        sp_l, sp_r = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        dup_a, dup_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        test_latch = u_start.SignalLatch()
+        try:
+            fds_before_relay = len(os.listdir("/proc/self/fd"))
+            for bad_payload in (b"", b"{bad"):
+                test_latch.eof_seen = False
+
+                def _reply_bad_ack(payload_b: bytes = bad_payload) -> None:
+                    _ = sp_l.recv(512)
+                    sp_l.sendmsg(
+                        [payload_b],
+                        [
+                            (
+                                socket.SOL_SOCKET,
+                                socket.SCM_RIGHTS,
+                                array.array("i", [dup_a.fileno(), dup_b.fileno()]),
+                            )
+                        ],
+                    )
+
+                t_ack = threading.Thread(target=_reply_bad_ack, daemon=True)
+                t_ack.start()
+                try:
+                    u_start._receive_lazy_relay_handles(
+                        sp_r, token="tok", unit="cua-x.scope", latch=test_latch
+                    )
+                    raise AssertionError(
+                        f"_receive_lazy_relay_handles should fail on {bad_payload!r}"
+                    )
+                except BaseException as exc:
+                    if isinstance(exc, AssertionError):
+                        raise
+                t_ack.join(timeout=1.0)
+            assert len(os.listdir("/proc/self/fd")) == fds_before_relay, (
+                "_receive_lazy_relay_handles leaked SCM_RIGHTS FDs on error!"
+            )
+        finally:
+            test_latch.close()
+            dup_a.close()
+            dup_b.close()
+            sp_l.close()
+            sp_r.close()
+
+        bl_sock_path = td_p / "backlog.sock"
+        bl_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        bl_fillers: list[socket.socket] = []
+        try:
+            bl_srv.bind(str(bl_sock_path))
+            bl_srv.listen(1)
+            for _ in range(64):
+                c_f = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c_f.setblocking(False)
+                try:
+                    c_f.connect(str(bl_sock_path))
+                    bl_fillers.append(c_f)
+                except BlockingIOError:
+                    c_f.close()
+                    break
+            else:
+                raise AssertionError("could not saturate AF_UNIX listen(1) backlog")
+
+            accepted_holder: list[socket.socket] = []
+
+            def _drain_one_backlog() -> None:
+                time.sleep(0.04)
+                acc, _ = bl_srv.accept()
+                accepted_holder.append(acc)
+
+            t_bl = threading.Thread(target=_drain_one_backlog, daemon=True)
+            t_bl.start()
+            cli_ok = connect_unix_interruptible(
+                str(bl_sock_path), deadline=time.monotonic() + 1.5
+            )
+            cli_ok.close()
+            t_bl.join(timeout=1.0)
+            for acc_s in accepted_holder:
+                acc_s.close()
+        finally:
+            for c_f in bl_fillers:
+                c_f.close()
+            bl_srv.close()
+
+        # R2 SF7: Shadow stdlib package (`json/__init__.py`), shadow `session/__init__.py`, and
+        # corrupt `__pycache__/session.*.pyc` inside helper_dir are completely ignored even when
+        # invoked without `-I`/`-s` and with `PYTHONPATH` pointing at helper_dir!
+        shadow_lib = td_p / "shadow-helper-lib"
+        shadow_lib.mkdir(mode=0o755)
+        for h_name in ("start", "control", "session.py", "pointer.py", "tablet.py"):
+            shutil.copy2(HERE / h_name, shadow_lib / h_name)
+        for exe_n in ("start", "control"):
+            os.chmod(shadow_lib / exe_n, 0o755)
+        for mod_n in ("session.py", "pointer.py", "tablet.py"):
+            os.chmod(shadow_lib / mod_n, 0o644)
+        (shadow_lib / "json").mkdir(mode=0o755)
+        (shadow_lib / "json" / "__init__.py").write_text("raise RuntimeError('SHADOWED JSON')\n")
+        (shadow_lib / "session").mkdir(mode=0o755)
+        (shadow_lib / "session" / "__init__.py").write_text(
+            "raise RuntimeError('SHADOWED SESSION PKG')\n"
+        )
+        (shadow_lib / "__pycache__").mkdir(mode=0o755)
+        (
+            shadow_lib / "__pycache__" / f"session.{sys.implementation.cache_tag}.pyc"
+        ).write_bytes(b"\x00\x00CORRUPT_PYC")
+        r_sh_ctrl = subprocess.run(
+            [sys.executable, str(shadow_lib / "control"), "--help"],
+            env=dict(base_env, PYTHONPATH=str(shadow_lib)),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert "usage: control" in r_sh_ctrl.stderr and "SHADOWED" not in r_sh_ctrl.stderr, (
+            r_sh_ctrl.returncode,
+            r_sh_ctrl.stderr,
+        )
+        r_sh_start = subprocess.run(
+            [sys.executable, str(shadow_lib / "start"), "--help"],
+            env=dict(base_env, PYTHONPATH=str(shadow_lib)),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert r_sh_start.returncode == 0 and "SHADOWED" not in r_sh_start.stderr, (
+            r_sh_start.returncode,
+            r_sh_start.stderr,
+        )
+
     # 4c. Live cgroup v2 `--lazy-session --exit-on-stdin-eof --memory-max 512M --memory-swap-max 0`
     # test (both clean pipe EOF AND simulated scoped inner SIGKILL/OOM)!
     systemctl_bin = shutil.which("systemctl")
@@ -4033,21 +4497,45 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 continue
         return kids
 
+    rpc_bufs: dict[int, bytearray] = {}
+
+    def _readline_json_bounded(proc, *, label="rpc", timeout=20.0, limit=1_048_576):
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = rpc_bufs.setdefault(id(proc), bytearray())
+        deadline = time.monotonic() + timeout
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                return json.loads(raw_line.decode("utf-8"))
+            rem = deadline - time.monotonic()
+            assert rem > 0, f"timeout on {label}: {_drain_bounded(proc.stderr)}"
+            ready, _, _ = select.select([fd], [], [], min(rem, 0.25))
+            if not ready:
+                continue
+            chunk = os.read(fd, min(4096, limit + 1 - len(buf)))
+            assert chunk, f"EOF on {label}: {_drain_bounded(proc.stderr)}"
+            buf.extend(chunk)
+            assert len(buf) <= limit, f"JSON-RPC line exceeded {limit} bytes on {label}"
+
+    def _write_raw_line(proc, line_str: str) -> None:
+        assert proc.stdin is not None
+        data = memoryview(line_str.encode("utf-8"))
+        fd = proc.stdin.fileno()
+        while data:
+            n = os.write(fd, data)
+            data = data[n:]
+
     def _rpc(proc, req_id, method, params=None, timeout=20.0):
         msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
         if req_id is not None:
             msg["id"] = req_id
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(msg) + "\n")
-        proc.stdin.flush()
+        _write_raw_line(proc, json.dumps(msg) + "\n")
         if req_id is None:
             return None
-        assert select.select([proc.stdout], [], [], timeout)[0], (
-            f"timeout on {method}: {_drain_bounded(proc.stderr)}"
-        )
-        line = proc.stdout.readline()
-        assert line, f"EOF on {method}: {_drain_bounded(proc.stderr)}"
-        return json.loads(line)
+        return _readline_json_bounded(proc, label=method, timeout=timeout)
 
     # 1. Section 6.1: Zero-resource idle trace from /tmp with missing KMSCUA_PRIVATE_LIBDIR
     # and missing KMSCUA_SOCKET, including unknown and pre-cancelled tools/call with real signal arming!
@@ -4137,9 +4625,8 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 )
                 + "\n"
             )
-            os.write(p_idle.stdin.fileno(), pipelined_batch.encode("utf-8"))
-            assert select.select([p_idle.stdout], [], [], 5.0)[0], "timeout waiting on pre-cancelled response"
-            pre_cancel_resp = json.loads(p_idle.stdout.readline())
+            _write_raw_line(p_idle, pipelined_batch)
+            pre_cancel_resp = _readline_json_bounded(p_idle, label="pre-cancelled", timeout=5.0)
             assert pre_cancel_resp.get("id") == 6 and "error" in pre_cancel_resp, pre_cancel_resp
             assert _rpc(p_idle, 7, "tools/list")["result"]["tools"] == tools1
 
@@ -4166,7 +4653,8 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             p_idle.stdin.close()
             assert p_idle.wait(timeout=3.0) == 0
             assert time.monotonic() - t_eof < 1.5
-            assert _drain_bounded(p_idle.stdout) == ""
+            assert bytes(rpc_bufs.get(id(p_idle), b"")) == b""
+            assert os.read(p_idle.stdout.fileno(), 4096) == b""
         finally:
             if p_idle.poll() is None:
                 p_idle.kill()
@@ -4260,6 +4748,73 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
         assert not (inst_lib / "smoke").exists() and not (inst_lib / "demo").exists()
         if tablet:
             assert (inst_lib / ".deps" / "tablet.so").is_file()
+
+        # R2 SF8: install.sh rejects sudo/system custom prefixes, sticky destination leaf dirs,
+        # and non-regular binary targets, AND atomically rolls back multi-component upgrades on
+        # injected mid-publish failure with zero leftover staging/backup/lock paths!
+        sudo_pref = Path(inst_td) / "sudo-rejected"
+        r_sudo = subprocess.run(
+            [str(install_sh), "--private-only", "--prefix", str(sudo_pref)],
+            env=dict(inst_env, SUDO_USER="root"),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_sudo.returncode != 0 and not sudo_pref.exists(), r_sudo.stderr
+
+        os.chmod(prefix / "bin", 0o1777)
+        try:
+            r_sticky = subprocess.run(
+                inst_cmd, env=inst_env, capture_output=True, text=True, timeout=10
+            )
+            assert r_sticky.returncode != 0, "accepted sticky 1777 $prefix/bin!"
+        finally:
+            os.chmod(prefix / "bin", 0o750)
+
+        dir_bin_pref = Path(inst_td) / "dir-at-cua"
+        (dir_bin_pref / "bin" / "cua").mkdir(parents=True, mode=0o755)
+        r_dir_cua = subprocess.run(
+            [str(install_sh), "--private-only", "--prefix", str(dir_bin_pref)],
+            env=inst_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert r_dir_cua.returncode != 0, "accepted directory at $prefix/bin/cua!"
+
+        rb_pref = Path(inst_td) / "rollback-upgrade"
+        rb_cmd = [str(install_sh), "--private-only", "--prefix", str(rb_pref)]
+        if tablet:
+            rb_cmd.append("--with-tablet")
+        subprocess.run(rb_cmd, env=inst_env, check=True, capture_output=True, timeout=30)
+        old_cua_bytes = b"#!/bin/sh\necho OLD_SENTINEL_CUA\n"
+        old_sess_bytes = b"# OLD_SENTINEL_SESSION\n"
+        (rb_pref / "bin" / "cua").write_bytes(old_cua_bytes)
+        (rb_pref / "lib" / "kmscua" / "private-desktop" / "session.py").write_bytes(old_sess_bytes)
+        for fail_stage in ("after_lib", "after_cua"):
+            r_rb = subprocess.run(
+                rb_cmd,
+                env=dict(inst_env, _KMSCUA_TEST_INSTALL_FAIL_AT=fail_stage),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert r_rb.returncode != 0, f"expected injected failure at {fail_stage}"
+            assert (rb_pref / "bin" / "cua").read_bytes() == old_cua_bytes, (
+                f"cua binary was not rolled back on {fail_stage}!"
+            )
+            assert (
+                rb_pref / "lib" / "kmscua" / "private-desktop" / "session.py"
+            ).read_bytes() == old_sess_bytes, (
+                f"private-desktop helper tree was not rolled back on {fail_stage}!"
+            )
+            for check_d in (rb_pref, rb_pref / "bin", rb_pref / "lib" / "kmscua"):
+                leftovers = [
+                    p.name
+                    for p in check_d.iterdir()
+                    if ".stage" in p.name or ".bak" in p.name or ".lock" in p.name
+                ]
+                assert leftovers == [], f"rollback leaked temp entries in {check_d}: {leftovers}"
 
         # Unsafe (world-writable) and incomplete (missing session.py) overrides fail closed on first
         # tool call while initialize + tools/list still succeed!
@@ -4381,7 +4936,8 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
 
                 assert p_run.stdin is not None
                 p_run.stdin.close()
-                assert p_run.wait(timeout=10.0) == 0
+                rc_run = p_run.wait(timeout=10.0)
+                assert rc_run == 0, f"p_run exited {rc_run}: {_drain_bounded(p_run.stderr)}"
                 assert not sdir_p.exists() and not rt_p.exists() and not home_p.exists()
                 assert not Path(f"/proc/{sway_pid}").exists()
             finally:
@@ -4391,6 +4947,112 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 if p_run.poll() is None:
                     p_run.kill()
                     p_run.wait()
+
+        # 2b. #233 Blocker regression: two concurrent `cua --private-lazy` sessions + a live
+        # same-UID `PR_SET_DUMPABLE=0` process (root-owned 0400 `/proc/<pid>/environ`) tear down
+        # cleanly on stdin EOF with exit 0 while the sibling session keeps serving!
+        dump0_ready = Path(inst_td) / "dumpable0.ready"
+        p_dump0 = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import ctypes, pathlib, sys, time\n"
+                "rc = ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+                "assert rc == 0, rc\n"
+                "pathlib.Path(sys.argv[1]).write_text('1')\n"
+                "time.sleep(30)\n",
+                str(dump0_ready),
+            ],
+            start_new_session=True,
+        )
+        conc_env = dict(os.environ)
+        conc_env.pop("KMSCUA_PRIVATE", None)
+        conc_env.pop("KMSCUA_PRIVATE_LIBDIR", None)
+        conc_cmd = [
+            str(inst_cua),
+            "--private-lazy",
+            "--size",
+            "640x480",
+            *(["--xwayland"] if xwayland else []),
+            *(["--tablet"] if tablet else []),
+            "mcp",
+            "--max-side",
+            "320",
+        ]
+        p_conc_a = subprocess.Popen(
+            conc_cmd,
+            cwd="/tmp",
+            env=conc_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        p_conc_b = subprocess.Popen(
+            conc_cmd,
+            cwd="/tmp",
+            env=conc_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            until_d0 = time.monotonic() + 3.0
+            while not dump0_ready.is_file():
+                assert time.monotonic() < until_d0
+                time.sleep(0.01)
+            for p_c, nm in ((p_conc_a, "conc-a"), (p_conc_b, "conc-b")):
+                _rpc(
+                    p_c,
+                    1,
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": nm, "version": "1"},
+                    },
+                )
+                _rpc(p_c, None, "notifications/initialized")
+            doc_ca = json.loads(
+                _rpc(p_conc_a, 2, "tools/call", {"name": "doctor", "arguments": {}})[
+                    "result"
+                ]["content"][0]["text"]
+            )
+            doc_cb = json.loads(
+                _rpc(p_conc_b, 2, "tools/call", {"name": "doctor", "arguments": {}})[
+                    "result"
+                ]["content"][0]["text"]
+            )
+            sdir_ca = Path(doc_ca["private_dir"])
+            sdir_cb = Path(doc_cb["private_dir"])
+            assert sdir_ca != sdir_cb and doc_ca["can_screenshot"] and doc_cb["can_screenshot"]
+            assert p_conc_a.stdin is not None and p_conc_b.stdin is not None
+            p_conc_a.stdin.close()
+            rc_ca = p_conc_a.wait(timeout=10.0)
+            assert rc_ca == 0, (
+                f"concurrent session A failed teardown across dumpable=0 sibling ({rc_ca}): "
+                f"{_drain_bounded(p_conc_a.stderr)}"
+            )
+            assert not sdir_ca.exists()
+            shot_cb = _rpc(p_conc_b, 3, "tools/call", {"name": "screenshot", "arguments": {}})[
+                "result"
+            ]
+            assert shot_cb["content"][0]["type"] == "image"
+            p_conc_b.stdin.close()
+            rc_cb = p_conc_b.wait(timeout=10.0)
+            assert rc_cb == 0, (
+                f"concurrent session B failed teardown ({rc_cb}): {_drain_bounded(p_conc_b.stderr)}"
+            )
+            assert not sdir_cb.exists()
+            assert p_dump0.poll() is None, "dumpable=0 bystander was killed!"
+        finally:
+            p_dump0.kill()
+            p_dump0.wait()
+            for p_c in (p_conc_a, p_conc_b):
+                if p_c.poll() is None:
+                    p_c.kill()
+                    p_c.wait()
 
         # 3. Section 6.4: Early-startup (pre-READY) SIGTERM/SIGKILL AND serving EOF/SIGTERM/SIGKILL
         # of ONLY `cua` — both uncapped and capped (including `--xwayland`) with verified cap,
@@ -4465,7 +5127,32 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                         out[k.decode("utf-8", errors="replace")] = v.decode("utf-8", errors="replace")
                 return out
 
-            # 3a. Early-startup SIGTERM and SIGKILL of `cua` alone BEFORE Python emits READY
+            def _assert_scope_unit_absent(unit_name: str) -> None:
+                st_u = subprocess.run(
+                    [
+                        "systemctl",
+                        "--user",
+                        "--no-ask-password",
+                        "show",
+                        "--property=LoadState,ActiveState,SubState",
+                        unit_name,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                assert st_u.returncode == 0, (
+                    f"systemctl --user show failed for {unit_name} ({st_u.returncode}): {st_u.stderr}"
+                )
+                props = dict(
+                    ln.split("=", 1) for ln in st_u.stdout.strip().splitlines() if "=" in ln
+                )
+                assert props.get("ActiveState") in ("inactive", "failed") and (
+                    props.get("SubState") == "dead"
+                ), (unit_name, props)
+
+            # 3a. Early-startup EOF, SIGTERM, and SIGKILL of `cua` alone BEFORE Python emits READY
             # (paused at `pre_ready` after Sway, D-Bus, and optional Xwayland are running),
             # tested across uncapped and capped modes!
             startup_lib = Path(inst_td) / "startup-kill-lib"
@@ -4473,19 +5160,20 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             early_bdir = Path(inst_td) / "early-barrier"
             early_bdir.mkdir(mode=0o700)
             orig_start_src = (inst_lib / "start").read_text()
-            assert "\n_constrain_import_paths()\n" in orig_start_src
+            boot_anchor = "\n_HELPER_DIR, _SESSION_MOD = _bootstrap_private_session(allow_system_site=False)\n"
+            assert boot_anchor in orig_start_src
             patched_start_src = orig_start_src.replace(
-                "\n_constrain_import_paths()\n",
-                "\n_constrain_import_paths()\n"
-                "os.environ['_KMSCUA_TEST_BARRIER_STAGE'] = 'pre_ready'\n"
-                f"os.environ['_KMSCUA_TEST_BARRIER_DIR'] = {str(early_bdir)!r}\n",
+                boot_anchor,
+                boot_anchor
+                + "os.environ['_KMSCUA_TEST_BARRIER_STAGE'] = 'pre_ready'\n"
+                + f"os.environ['_KMSCUA_TEST_BARRIER_DIR'] = {str(early_bdir)!r}\n",
                 1,
             )
             (startup_lib / "start").write_text(patched_start_src)
             os.chmod(startup_lib / "start", 0o755)
 
             for cap_flags in cap_modes:
-                for sig_early in (signal.SIGTERM, signal.SIGKILL):
+                for sig_early in ("eof", signal.SIGTERM, signal.SIGKILL):
                     hold_f = early_bdir / "pre_ready.hold"
                     reached_f = early_bdir / "pre_ready.reached"
                     reached_f.unlink(missing_ok=True)
@@ -4521,8 +5209,8 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                             {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sk", "version": "1"}},
                         )
                         _rpc(p_sk, None, "notifications/initialized")
-                        assert p_sk.stdin is not None
-                        p_sk.stdin.write(
+                        _write_raw_line(
+                            p_sk,
                             json.dumps(
                                 {
                                     "jsonrpc": "2.0",
@@ -4531,9 +5219,8 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                                     "params": {"name": "doctor", "arguments": {}},
                                 }
                             )
-                            + "\n"
+                            + "\n",
                         )
-                        p_sk.stdin.flush()
                         until = time.monotonic() + 15.0
                         while not reached_f.is_file() or not reached_f.read_text().strip():
                             assert p_sk.poll() is None, _drain_bounded(p_sk.stderr)
@@ -4590,15 +5277,24 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                             for mp in tracked_early:
                                 assert Path(f"/proc/{mp}/cgroup").read_text().strip() == inner_cg
 
-                        # Signal ONLY `cua` while `doctor` is still waiting on pre-READY `start`!
-                        os.kill(p_sk.pid, sig_early)
-                        rc_early = p_sk.wait(timeout=10.0)
-                        if sig_early == signal.SIGTERM:
+                        # Terminate ONLY `cua` (via stdin EOF, SIGTERM, or SIGKILL) while `doctor`
+                        # is still waiting on pre-READY `start`!
+                        if sig_early == "eof":
+                            assert p_sk.stdin is not None
+                            p_sk.stdin.close()
+                            rc_early = p_sk.wait(timeout=10.0)
                             assert rc_early == 0, (
-                                f"expected clean exit 0 on early-startup SIGTERM, got {rc_early}: {_drain_bounded(p_sk.stderr)}"
+                                f"expected clean exit 0 on early-startup EOF, got {rc_early}: {_drain_bounded(p_sk.stderr)}"
                             )
                         else:
-                            assert rc_early == -signal.SIGKILL, rc_early
+                            os.kill(p_sk.pid, sig_early)
+                            rc_early = p_sk.wait(timeout=10.0)
+                            if sig_early == signal.SIGTERM:
+                                assert rc_early == 0, (
+                                    f"expected clean exit 0 on early-startup SIGTERM, got {rc_early}: {_drain_bounded(p_sk.stderr)}"
+                                )
+                            else:
+                                assert rc_early == -signal.SIGKILL, rc_early
 
                         clean_until = time.monotonic() + 8.0
                         while (
@@ -4621,14 +5317,7 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                         assert not sk_sdir.exists() and not sk_rt.exists() and not sk_home.exists()
                         if cg_early is not None and scope_early is not None:
                             assert not cg_early.exists(), f"cgroup {cg_early} survived early {sig_early}"
-                            st_u = subprocess.run(
-                                ["systemctl", "--user", "--no-ask-password", "is-active", scope_early],
-                                capture_output=True,
-                                text=True,
-                                timeout=3,
-                                check=False,
-                            )
-                            assert st_u.stdout.strip() != "active", (scope_early, st_u.stdout)
+                            _assert_scope_unit_absent(scope_early)
                         assert bystander.poll() is None, "bystander killed!"
                     finally:
                         hold_f.unlink(missing_ok=True)
@@ -4777,14 +5466,7 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                         assert not sdir_k.exists() and not rt_k.exists() and not home_k.exists()
                         if cg_k is not None and scope_u is not None:
                             assert not cg_k.exists(), f"cgroup {cg_k} survived {end_mode}"
-                            st_u = subprocess.run(
-                                ["systemctl", "--user", "--no-ask-password", "is-active", scope_u],
-                                capture_output=True,
-                                text=True,
-                                timeout=3,
-                                check=False,
-                            )
-                            assert st_u.stdout.strip() != "active", (scope_u, st_u.stdout)
+                            _assert_scope_unit_absent(scope_u)
                         assert bystander.poll() is None, "bystander killed!"
                     finally:
                         if p_srv.poll() is None:
@@ -4794,7 +5476,12 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             bystander.kill()
             bystander.wait()
 
-    print("Passed: zero-socket idle trace, install.sh --private-only prefix, /tmp discovery and SIGTERM/SIGKILL cua teardown")
+    idle_desc = (
+        "zero-socket idle trace" if strace_bin else "zero-socket idle /proc check (strace skipped)"
+    )
+    print(
+        f"Passed: {idle_desc}, install.sh --private-only prefix, /tmp discovery and EOF/SIGTERM/SIGKILL cua teardown"
+    )
 
 
 def check_chrome_pipe_probe(xwayland):

@@ -16,7 +16,7 @@ use kmscua::{
     sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply, Request, Status,
 };
 use kmscua_pixels::{finish, Shot};
-use rustix::fs::{open, openat, statat, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{open, openat, Mode, OFlags};
 use serde_json::json;
 
 use crate::backend::Backend;
@@ -108,6 +108,17 @@ pub fn poll_fd_readable(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> s
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct EmptyReadinessEof;
+
+impl std::fmt::Display for EmptyReadinessEof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("private desktop exited before emitting readiness")
+    }
+}
+
+impl std::error::Error for EmptyReadinessEof {}
+
 /// Read one bounded `\n`-terminated readiness record (up to `max_bytes` total) followed
 /// by clean EOF on `stream`, polling in `<= 50 ms` slices so `on_tick` can check
 /// cancellation and child liveness throughout.
@@ -148,7 +159,9 @@ pub fn read_bounded_ready_line(
             Err(e) => return Err(e).context("read private desktop readiness channel"),
         }
     }
-    ensure!(!buf.is_empty(), "private desktop exited before emitting readiness");
+    if buf.is_empty() {
+        return Err(EmptyReadinessEof.into());
+    }
     ensure!(buf.ends_with(b"\n"), "truncated private desktop readiness record");
     ensure!(
         !buf[..buf.len() - 1].contains(&b'\n'),
@@ -169,7 +182,7 @@ impl PrivateDesktop {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Self> {
         if is_cancelled() {
-            bail!("request cancelled");
+            return Err(kmscua::RequestCancelled.into());
         }
         ensure!(Instant::now() < deadline, "timed out opening private desktop");
         let uid = std::fs::metadata("/proc/self")?.uid();
@@ -258,7 +271,7 @@ impl PrivateDesktop {
         }
         session.verify_socket()?;
         if is_cancelled() {
-            bail!("request cancelled");
+            return Err(kmscua::RequestCancelled.into());
         }
         session.tablet = info.tablet;
         session.region.width = info.width;
@@ -274,27 +287,31 @@ impl PrivateDesktop {
         self.sock_id
     }
 
+    pub fn check_live_pin_status(&self) -> crate::backend::PrivatePinStatus {
+        let _keep_open = &self.sock_pin;
+        crate::backend::inspect_private_socket_pin_with_uid(
+            &self.dir,
+            &self.dir_pin,
+            Some(self.sock_id),
+            Some(self.uid),
+        )
+    }
+
     pub fn verify_live_pin(&self) -> Result<()> {
         self.verify_socket()
     }
 
     fn verify_socket(&self) -> Result<()> {
-        let dir_meta = self.dir.symlink_metadata().context("private session replaced")?;
-        let pinned_dir = self.dir_pin.metadata()?;
-        ensure!(
-            dir_meta.is_dir() && (dir_meta.dev(), dir_meta.ino()) == (pinned_dir.dev(), pinned_dir.ino()),
-            "private session replaced"
-        );
-        let cur = statat(&self.dir_pin, "control.sock", AtFlags::SYMLINK_NOFOLLOW)
-            .context("private session replaced")?;
-        ensure!(
-            FileType::from_raw_mode(cur.st_mode) == FileType::Socket
-                && cur.st_uid == self.uid
-                && (cur.st_dev as u64, cur.st_ino as u64) == self.sock_id,
-            "private session replaced"
-        );
-        let _keep_open = &self.sock_pin;
-        Ok(())
+        match self.check_live_pin_status() {
+            crate::backend::PrivatePinStatus::Matching(_) => Ok(()),
+            crate::backend::PrivatePinStatus::Replaced => bail!("private session replaced"),
+            crate::backend::PrivatePinStatus::Missing => {
+                bail!("private desktop control socket disappeared")
+            }
+            crate::backend::PrivatePinStatus::Indeterminate(detail) => {
+                bail!("cannot verify private desktop socket pin: {detail}")
+            }
+        }
     }
 
     fn request(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
@@ -374,7 +391,7 @@ impl PrivateDesktop {
         use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
         if is_cancelled() {
-            bail!("request cancelled");
+            return Err(kmscua::RequestCancelled.into());
         }
         let path = self.dir.join("control.sock");
         self.verify_socket()?;
@@ -387,7 +404,7 @@ impl PrivateDesktop {
         let mut written = 0usize;
         while written < req.len() {
             if is_cancelled() {
-                bail!("request cancelled");
+                return Err(kmscua::RequestCancelled.into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "private control request write timed out");
@@ -397,7 +414,7 @@ impl PrivateDesktop {
             let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
             let ready = poll(&mut fds, Some(&ts))?;
             if is_cancelled() {
-                bail!("request cancelled");
+                return Err(kmscua::RequestCancelled.into());
             }
             if ready == 0 {
                 continue;
@@ -417,7 +434,7 @@ impl PrivateDesktop {
         let mut chunk = [0u8; 4096];
         loop {
             if is_cancelled() {
-                bail!("request cancelled");
+                return Err(kmscua::RequestCancelled.into());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "private control response read timed out");
@@ -427,7 +444,7 @@ impl PrivateDesktop {
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
             let ready = poll(&mut fds, Some(&ts))?;
             if is_cancelled() {
-                bail!("request cancelled");
+                return Err(kmscua::RequestCancelled.into());
             }
             if ready == 0 {
                 continue;

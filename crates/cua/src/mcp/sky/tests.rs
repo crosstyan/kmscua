@@ -1836,15 +1836,23 @@ if mode == "hold_pre_ready":
         os.close(ready_fd)
         sys.exit(0)
 
+if mode == "exit_before_ready":
+    os.close(ready_fd)
+    sys.exit(1)
+
 if mode == "bad_ready_json":
     os.write(ready_fd, b"{{not-json\n")
     os.close(ready_fd)
-    sys.exit(1)
+    while not stop_evt.is_set():
+        time.sleep(0.01)
+    sys.exit(0)
 
 if mode == "oversized_ready":
     os.write(ready_fd, b"x" * 5000 + b"\n")
     os.close(ready_fd)
-    sys.exit(1)
+    while not stop_evt.is_set():
+        time.sleep(0.01)
+    sys.exit(0)
 
 sdir = pathlib.Path(f"/tmp/cua-fakes-{{os.getpid()}}")
 os.mkdir(sdir, 0o700)
@@ -1998,6 +2006,9 @@ try:
                     cli.sendall(b"+" + json.dumps({{"count": int(wmode)}}).encode() + b"\n")
             elif args == ["screencopy"]:
                 cli.sendall(b"+" + str(wl_sock_path).encode())
+            elif (STATE / "fail_next_key").exists() and (args[0] == "key" or (len(args) >= 4 and args[0] == "guard" and args[2] == "key")):
+                (STATE / "fail_next_key").unlink(missing_ok=True)
+                cli.sendall(b"-injected key failure")
             else:
                 if (STATE / "rebind_after_click").exists() and args[0] == "click":
                     (STATE / "rebind_after_click").unlink(missing_ok=True)
@@ -2214,6 +2225,7 @@ finally:
     // 3. Startup fault matrix: bad READY JSON, oversized READY, mismatched inode, and stalled info
     // all fail closed into sticky Failed (0 respawns) and report null/diagnostic doctor JSON!
     for (fault, timeout_ms, expect_null_dir) in [
+        ("exit_before_ready", 3000, true),
         ("bad_ready_json", 3000, true),
         ("oversized_ready", 3000, true),
         ("mismatch_ino", 3000, false),
@@ -2284,17 +2296,30 @@ finally:
     let ren_err2 = call_lazy(&sv_ren, "get_focused", json!({})).await.unwrap_err();
     assert!(!ren_err2.message.contains("Reconnect MCP to the intended session."));
     lz_ren.finish_shutdown().await.unwrap();
-    // Should-Fix 8: Replacement directory and socket MUST survive original owner teardown!
-    assert!(
-        ren_sdir.join("control.sock").exists(),
-        "teardown erased replacement control.sock at {}",
-        ren_sdir.display()
-    );
+    // Should-Fix 8 / SF10: Replacement directory and socket MUST survive original owner teardown,
+    // and then be cleaned up by verified identity so `/tmp/cua-fakes-<pid>` never lingers!
+    {
+        use std::os::unix::fs::MetadataExt;
+        let rep_dir_meta = std::fs::symlink_metadata(&ren_sdir).expect("replacement dir missing");
+        assert!(
+            ren_sdir.join("control.sock").exists(),
+            "teardown erased replacement control.sock at {}",
+            ren_sdir.display()
+        );
+        drop(_fake_rep_listener);
+        let _ = std::fs::remove_file(ren_sdir.join("control.sock"));
+        if std::fs::symlink_metadata(&ren_sdir)
+            .map(|m| (m.dev(), m.ino()) == (rep_dir_meta.dev(), rep_dir_meta.ino()))
+            .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(&ren_sdir);
+        }
+    }
     let _ = std::fs::remove_dir_all(&moved_sdir);
 
-    // 5. Blocker 7: Transient `doctor` (`focus`) failure returns diagnostic JSON WITHOUT
-    // `run_argv_prefix` and WITHOUT tearing down the healthy session; subsequent `screenshot`
-    // succeeds on the exact same live session (0 respawns)!
+    // 5. Blocker 7 + R2 SF3: Transient `doctor` (`focus`) failure AND transient pin metadata `EIO`
+    // (`PrivatePinStatus::Indeterminate`) refuse input/prefix on that turn WITHOUT tearing down
+    // the healthy session; subsequent `screenshot` and `doctor` succeed with 0 respawns!
     let lz_b7 = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
     let sv_b7 = CuaServer::new_lazy(lz_b7.clone(), SessionPolicy::resolve(&*lz_b7), 320, false);
     let doc_ok = call_lazy(&sv_b7, "doctor", json!({})).await.unwrap();
@@ -2312,15 +2337,33 @@ finally:
         "transient doctor failure must omit run_argv_prefix"
     );
 
+    // One-shot transient pin metadata `EIO` refuses `get_focused` and omits `run_argv_prefix` in
+    // `doctor` WITHOUT retiring the live session!
+    kmscua_desktop::backend::inject_private_pin_eio_for_test(1);
+    let eio_foc_err = call_lazy(&sv_b7, "get_focused", json!({}))
+        .await
+        .expect_err("indeterminate pin metadata error must refuse turn!");
+    assert!(
+        eio_foc_err.message.contains("cannot verify private desktop socket pin"),
+        "{}",
+        eio_foc_err.message
+    );
+
+    kmscua_desktop::backend::inject_private_pin_eio_for_test(1);
+    let eio_doc = call_lazy(&sv_b7, "doctor", json!({})).await.unwrap();
+    let eio_doc_j: Value = serde_json::from_str(&eio_doc.content[0].as_text().unwrap().text).unwrap();
+    assert!(eio_doc_j["daemon"].is_null() && eio_doc_j.get("run_argv_prefix").is_none(), "{eio_doc_j}");
+
     std::fs::write(state_dir.join("win_mode"), "1").unwrap();
     let shot_after_trans = call_lazy(&sv_b7, "screenshot", json!({}))
         .await
-        .expect("transient doctor failure tore down healthy lazy desktop!");
+        .expect("transient doctor/EIO failure tore down healthy lazy desktop!");
     assert!(shot_after_trans.content[0].as_image().is_some());
     let doc_recov = call_lazy(&sv_b7, "doctor", json!({})).await.unwrap();
     let doc_recov_j: Value = serde_json::from_str(&doc_recov.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(doc_recov_j["private_dir"], orig_b7_dir);
-    assert_eq!(count_spawns(), b7_spawns, "session respawned after transient doctor failure");
+    assert!(doc_recov_j.get("run_argv_prefix").is_some(), "recovered doctor missing run_argv_prefix");
+    assert_eq!(count_spawns(), b7_spawns, "session respawned after transient doctor/EIO failure");
     lz_b7.finish_shutdown().await.unwrap();
 
     // 6. Blocker 8:
@@ -2369,12 +2412,16 @@ finally:
     );
     let adm_err2 = call_lazy(&sv_b8, "get_focused", json!({})).await.unwrap_err();
     assert!(!adm_err2.message.contains("Reconnect MCP to the intended session."));
+    let sdir_b8 = std::path::PathBuf::from(std::fs::read_to_string(state_dir.join("last_sdir")).unwrap());
     lz_b8.finish_shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&sdir_b8);
 
-    // Also verify uncancelled `screenshot` during `rebind_on_windows` suppresses the stale image!
+    // Also verify uncancelled `screenshot` AND failed `computer_batch` (`isError=true` after an
+    // earlier batch screenshot + mid-turn `rebind_on_windows`) suppress ALL stale images & hints!
     let lz_b8b = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
     let sv_b8b = CuaServer::new_lazy(lz_b8b.clone(), SessionPolicy::resolve(&*lz_b8b), 320, false);
     call_lazy(&sv_b8b, "get_focused", json!({})).await.unwrap();
+    let sdir_b8b = std::path::PathBuf::from(std::fs::read_to_string(state_dir.join("last_sdir")).unwrap());
     std::fs::write(state_dir.join("rebind_on_windows"), "1").unwrap();
     let stale_shot_err = call_lazy(&sv_b8b, "screenshot", json!({}))
         .await
@@ -2385,43 +2432,110 @@ finally:
         stale_shot_err.message
     );
     lz_b8b.finish_shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&sdir_b8b);
 
-    // 7. Blocker 6 (queued input after stdin EOF): pipeline an in-flight `wait` holding `dispatch`
-    // + a queued `key` input call + immediate `stdin` EOF -> synchronous admission close refuses
-    // the queued `key` call so ZERO `key` requests reach the fake desktop!
+    // R2 B8: `computer_batch` takes a screenshot (`win_mode=0` + `rebind_on_windows`), then fails
+    // `press_key` (`fail_next_key`) -> returned `isError=true` result MUST strip the old image
+    // and empty-screen hint while keeping the `actions[1] failed:` diagnostic and replacement notice!
+    std::fs::write(state_dir.join("win_mode"), "0").unwrap();
+    let lz_b8c = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+    let sv_b8c = CuaServer::new_lazy(lz_b8c.clone(), SessionPolicy::resolve(&*lz_b8c), 320, false);
+    call_lazy(&sv_b8c, "get_focused", json!({})).await.unwrap();
+    let sdir_b8c = std::path::PathBuf::from(std::fs::read_to_string(state_dir.join("last_sdir")).unwrap());
+    std::fs::write(state_dir.join("rebind_on_windows"), "1").unwrap();
+    std::fs::write(state_dir.join("fail_next_key"), "1").unwrap();
+    let batch_res = call_lazy(
+        &sv_b8c,
+        "computer_batch",
+        json!({
+            "actions": [
+                { "action": "screenshot" },
+                { "action": "press_key", "key": "Return" }
+            ]
+        }),
+    )
+    .await
+    .expect("computer_batch returns CallToolResult::error");
+    assert_eq!(batch_res.is_error, Some(true));
+    assert!(
+        batch_res.content.iter().all(|c| c.as_image().is_none()),
+        "failed computer_batch leaked stale screenshot image after rebind: {:?}",
+        batch_res.content
+    );
+    let batch_texts: Vec<&str> =
+        batch_res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    let joined_bt = batch_texts.join("\n");
+    assert!(!joined_bt.contains("No app windows yet."), "leaked stale empty-screen hint: {joined_bt}");
+    assert!(joined_bt.contains("actions[1] failed:"), "missing safe action index failure: {joined_bt}");
+    assert!(
+        joined_bt.contains("Private desktop replaced. Reconnect MCP to the intended session."),
+        "missing one-shot PrivateReplaced notice: {joined_bt}"
+    );
+    lz_b8c.finish_shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&sdir_b8c);
+
+    // 7. Blocker 6 / R2 SF9 (queued `press_key` input after stdin EOF):
+    // First prove positive control (`press_key` with `{"key":"Return"}` reaches fake desktop),
+    // then hold dispatch with an in-flight call, enqueue `press_key` + close stdin, and assert
+    // ZERO `key` requests reach the fake desktop after EOF!
     {
         std::fs::write(state_dir.join("mode"), "normal").unwrap();
         let lz_q = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
         let pol_q = SessionPolicy::resolve(&*lz_q);
         let (mut cw, sr) = tokio::io::duplex(8192);
-        let (sw, mut cr) = tokio::io::duplex(8192);
+        let (sw, mut cr) = tokio::io::duplex(65536);
         let lz_q_run = lz_q.clone();
         let srv_q = tokio::spawn(async move {
             crate::mcp::serve_stdio_lazy_with_io(sr, sw, lz_q_run, pol_q, Some(320), false).await
         });
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let mut cr_lines = tokio::io::BufReader::new(&mut cr);
         cw.write_all(
             concat!(
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"q\",\"version\":\"1\"}}}\n",
                 "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"press_key\",\"arguments\":{\"key\":\"Return\"}}}\n",
             )
             .as_bytes(),
         )
         .await
         .unwrap();
-        let mut l1 = String::new();
-        cr_lines.read_line(&mut l1).await.unwrap(); // init reply
-        let mut l2 = String::new();
-        cr_lines.read_line(&mut l2).await.unwrap(); // screenshot reply (desktop now Running + Ready!)
+        async fn read_bounded(rdr: &mut tokio::io::BufReader<&mut tokio::io::DuplexStream>) -> Value {
+            use tokio::io::AsyncBufReadExt;
+            let mut s = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(3), rdr.read_line(&mut s))
+                .await
+                .expect("read_line timed out")
+                .unwrap();
+            serde_json::from_str::<Value>(&s).unwrap()
+        }
+        let r_init = read_bounded(&mut cr_lines).await;
+        assert_eq!(r_init["id"], 1);
+        let r_shot = read_bounded(&mut cr_lines).await;
+        assert_eq!(r_shot["id"], 2);
+        assert!(
+            !r_shot["result"]["isError"].as_bool().unwrap_or(false),
+            "initial screenshot failed: {r_shot}"
+        );
+        let r_pos_key = read_bounded(&mut cr_lines).await;
+        assert_eq!(r_pos_key["id"], 3);
+        assert!(
+            !r_pos_key["result"]["isError"].as_bool().unwrap_or(false),
+            "positive-control press_key failed: {r_pos_key}"
+        );
+        let pos_logged = std::fs::read_to_string(state_dir.join("requests.log")).unwrap_or_default();
+        assert!(
+            pos_logged.contains("\"key\"") && pos_logged.contains("\"Return\""),
+            "positive-control press_key never reached fake desktop! logged: {pos_logged}"
+        );
         let _ = std::fs::remove_file(state_dir.join("requests.log"));
 
-        // Pipeline a 2s `wait` (acquires `dispatch`) + queued `key` input + immediate stdin EOF!
+        // Pipeline an in-flight `wait` (acquires `dispatch`) + valid `press_key` + immediate stdin EOF!
         cw.write_all(
             concat!(
-                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\",\"arguments\":{\"duration\":2.0}}}\n",
-                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"text\":\"Return\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\",\"arguments\":{\"duration\":1.5}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"press_key\",\"arguments\":{\"key\":\"Return\"}}}\n",
             )
             .as_bytes(),
         )
@@ -2429,11 +2543,15 @@ finally:
         .unwrap();
         drop(cw); // Immediate stdin EOF!
 
-        srv_q.await.unwrap().expect("clean EOF with queued calls should exit Ok");
+        tokio::time::timeout(std::time::Duration::from_secs(4), srv_q)
+            .await
+            .expect("srv_q join timed out after stdin EOF")
+            .unwrap()
+            .expect("clean EOF with queued calls should exit Ok");
         let logged = std::fs::read_to_string(state_dir.join("requests.log")).unwrap_or_default();
         assert!(
             !logged.contains("\"key\""),
-            "queued `key` input executed after stdin EOF! logged requests: {logged}"
+            "queued `press_key` input executed after stdin EOF! logged requests: {logged}"
         );
     }
 }
