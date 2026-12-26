@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import array
 import errno
 import fcntl
 import json
@@ -11,6 +12,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -21,7 +23,11 @@ from pathlib import Path
 
 from pointer import Pointer
 from session import (
+    PEERCRED_STRUCT,
     ManagedGroup,
+    OwnedDir,
+    PinnedSocket,
+    allocate_lazy_session_dir,
     allocate_runtime_and_home,
     bind_pinned_socket,
     build_guest_env,
@@ -32,21 +38,33 @@ from session import (
     ensure_default_sigchld,
     new_app_id,
     normalize_no_resolve,
+    open_pinned_socket,
     open_session_dir,
     parse_memory_limit,
+    parse_stat_state_and_starttime,
     publish_and_wait_scope_ack,
     query_sway,
     raise_oom_score_adj,
+    read_unified_cgroup,
+    require_working_pidfd,
     stop_managed_groups,
     sweep_session_orphans,
     try_consume_scope_ack,
     validate_ancestors,
+    validate_local_deps_usr,
+    validate_tablet_preload,
     verify_scope_limits,
 )
 from tablet import Tablet
 
 SCOPE_BOOT_ENV = "_KMSCUA_SCOPE_BOOT"
 MAX_PREVIEW_BYTES = 80 << 20
+MAX_READY_LINE_BYTES = 4096
+SO_PASSCRED = getattr(socket, "SO_PASSCRED", 16)
+SCM_CREDENTIALS = getattr(socket, "SCM_CREDENTIALS", 2)
+SCM_RIGHTS = getattr(socket, "SCM_RIGHTS", 1)
+MSG_CMSG_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
+MSG_CTRUNC = getattr(socket, "MSG_CTRUNC", 8)
 
 BUS = """<busconfig>
 <listen>{address}</listen><type>session</type><auth>EXTERNAL</auth>
@@ -56,13 +74,70 @@ BUS = """<busconfig>
 </busconfig>"""
 
 
+class _SafeStderr:
+    """Wraps stderr so a broken diagnostic pipe after parent loss cannot abort cleanup."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def write(self, data: str) -> int:
+        try:
+            return self._inner.write(data)
+        except OSError:
+            return len(data)
+
+    def flush(self) -> None:
+        try:
+            self._inner.flush()
+        except OSError:
+            pass
+
+    def fileno(self) -> int:
+        return self._inner.fileno()
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def _diag(msg: str) -> None:
+    try:
+        print(msg, file=sys.stderr)
+    except OSError:
+        pass
+
+
+class _CheckedExitStack(ExitStack):
+    """Runs all registered ExitStack callbacks in LIFO order and fails closed (or logs
+    when unwinding an earlier exception) if any tracked filesystem cleanup returned False."""
+
+    def __init__(self, *, strict: bool, failures: list[str]) -> None:
+        super().__init__()
+        self._strict = strict
+        self._failures = failures
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        suppressed = super().__exit__(exc_type, exc_val, exc_tb)
+        if self._failures:
+            if exc_type is None or suppressed:
+                if self._strict:
+                    raise RuntimeError(
+                        f"incomplete private desktop filesystem cleanup: {', '.join(self._failures)}"
+                    )
+            else:
+                _diag(
+                    f"private desktop: filesystem cleanup incomplete: {', '.join(self._failures)}"
+                )
+        return suppressed
+
+
 class SignalLatch:
-    """Latches the first termination signal and wakes select() loops via a self-pipe
-    without ever raising asynchronous exceptions out of spawn or teardown paths."""
+    """Latches the first termination signal or lifetime-pipe EOF and wakes select() loops
+    via a self-pipe without ever raising asynchronous exceptions out of spawn or teardown paths."""
 
     def __init__(self) -> None:
         self.first_signal: int | None = None
         self.signal_count: int = 0
+        self.eof_seen: bool = False
         self._trace_path: str | None = os.environ.get("_KMSCUA_TEST_SIGNAL_LOG")
         self._wake_r, self._wake_w = os.pipe()
         os.set_inheritable(self._wake_r, False)
@@ -76,6 +151,14 @@ class SignalLatch:
     def wake_fd(self) -> int:
         return self._wake_r
 
+    def stopping(self) -> bool:
+        return self.first_signal is not None or self.eof_seen
+
+    def stop_exit_code(self) -> int:
+        if self.first_signal is not None:
+            return 128 + self.first_signal
+        return 0
+
     def drain_wake(self) -> None:
         if self._wake_r < 0:
             return
@@ -86,6 +169,14 @@ class SignalLatch:
             pass
         except OSError:
             pass
+
+    def record_eof(self) -> None:
+        self.eof_seen = True
+        if self._wake_w >= 0:
+            try:
+                os.write(self._wake_w, b"\x02")
+            except OSError:
+                pass
 
     def record(self, signum: int, _frame: object = None) -> None:
         sig_int = int(signum)
@@ -131,6 +222,292 @@ class SignalLatch:
                     os.close(fd)
                 except OSError:
                     pass
+
+
+class EofMonitor:
+    """Watches a lifetime pipe/socket read end on a dedicated poll thread and wakes
+    `SignalLatch` on EOF, HUP, error, or unexpected incoming bytes."""
+
+    def __init__(self, watch_fd: int, latch: SignalLatch, *, close_watch_fd: bool = True) -> None:
+        self._watch_fd = watch_fd
+        self._close_watch_fd = close_watch_fd
+        self._latch = latch
+        os.set_inheritable(self._watch_fd, False)
+        flags = fcntl.fcntl(self._watch_fd, fcntl.F_GETFL)
+        fcntl.fcntl(self._watch_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        self._stop_r, self._stop_w = os.pipe()
+        os.set_inheritable(self._stop_r, False)
+        os.set_inheritable(self._stop_w, False)
+        for fd in (self._stop_r, self._stop_w):
+            fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name="kmscua-eof", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        poller = select.poll()
+        mask = (
+            select.POLLIN
+            | select.POLLPRI
+            | select.POLLERR
+            | select.POLLHUP
+            | getattr(select, "POLLRDHUP", 0)
+        )
+        poller.register(self._stop_r, select.POLLIN)
+        poller.register(self._watch_fd, mask)
+        hup_flags = (
+            select.POLLHUP
+            | select.POLLERR
+            | select.POLLNVAL
+            | getattr(select, "POLLRDHUP", 0)
+        )
+        while True:
+            try:
+                events = poller.poll()
+            except InterruptedError:
+                continue
+            except OSError:
+                self._latch.record_eof()
+                return
+            if any(fd == self._stop_r for fd, _ in events):
+                return
+            for fd, revents in events:
+                if fd != self._watch_fd:
+                    continue
+                try:
+                    data = os.read(self._watch_fd, 64)
+                except BlockingIOError:
+                    if revents & hup_flags:
+                        self._latch.record_eof()
+                        return
+                    continue
+                except OSError:
+                    self._latch.record_eof()
+                    return
+                # Both clean EOF (b"") and unexpected bytes trigger shutdown immediately.
+                self._latch.record_eof()
+                return
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._stop_w >= 0:
+            try:
+                os.write(self._stop_w, b"\x01")
+            except OSError:
+                pass
+        self._thread.join(timeout=2.0)
+        for attr in ("_stop_r", "_stop_w"):
+            fd = getattr(self, attr, -1)
+            if fd >= 0:
+                setattr(self, attr, -1)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if self._close_watch_fd and self._watch_fd >= 0:
+            fd, self._watch_fd = self._watch_fd, -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class RegisteredRuns:
+    """Tracks pidfds for `control DIR run -- PROGRAM` peers verified before `execvpe`
+    so a process paused between registration and exec cannot outlive session teardown."""
+
+    def __init__(self) -> None:
+        self._entries: list[tuple[int, int, bytes]] = []
+
+    @staticmethod
+    def _read_bounded_proc(path: Path, limit: int = 16384) -> bytes | None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            return os.read(fd, limit)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def _entry_is_alive(
+        cls, pfd: int, pid: int, ticks: bytes, *, proc_root: Path = Path("/proc")
+    ) -> bool:
+        poller = select.poll()
+        poller.register(pfd, select.POLLIN)
+        try:
+            if poller.poll(0):
+                return False
+        except OSError:
+            return False
+        raw_stat = cls._read_bounded_proc(proc_root / str(pid) / "stat")
+        if not raw_stat:
+            return False
+        parsed = parse_stat_state_and_starttime(raw_stat)
+        if parsed is None:
+            return False
+        state, cur_ticks, _sid = parsed
+        if cur_ticks != ticks or state in (b"Z", b"X", b"x"):
+            return False
+        return True
+
+    def prune(self, *, proc_root: Path = Path("/proc")) -> None:
+        kept: list[tuple[int, int, bytes]] = []
+        for pfd, pid, ticks in self._entries:
+            if self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root):
+                kept.append((pfd, pid, ticks))
+            else:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+        self._entries = kept
+
+    def register(
+        self,
+        client: socket.socket,
+        *,
+        scope_unit: str | None,
+        latch: SignalLatch,
+        proc_root: Path = Path("/proc"),
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
+    ) -> None:
+        if latch.stopping():
+            raise AbortedBySignal()
+        uid = os.getuid()
+        raw_cred = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEERCRED_STRUCT.size)
+        peer_pid, peer_uid, _ = PEERCRED_STRUCT.unpack(raw_cred)
+        if peer_uid != uid or peer_pid <= 0 or peer_pid == os.getpid():
+            raise ValueError("invalid peer credentials for launch registration")
+        open_fn = getattr(os, "pidfd_open", None)
+        if open_fn is None:
+            raise RuntimeError("pidfd_open unavailable for launch registration")
+        pfd = open_fn(peer_pid, 0)
+        os.set_inheritable(pfd, False)
+        try:
+            st = os.stat(proc_root / str(peer_pid))
+            if st.st_uid != uid:
+                raise ValueError("launch registration peer UID mismatch")
+            raw_stat = self._read_bounded_proc(proc_root / str(peer_pid) / "stat")
+            parsed = parse_stat_state_and_starttime(raw_stat or b"")
+            if parsed is None:
+                raise RuntimeError("cannot verify launch registration peer stat")
+            state, ticks, sid = parsed
+            if state in (b"Z", b"X", b"x") or sid <= 0:
+                raise RuntimeError("launch registration peer is not an active session process")
+            if scope_unit is not None:
+                peer_rel = read_unified_cgroup(peer_pid, proc_root=proc_root)
+                if Path(peer_rel).name != scope_unit:
+                    raise RuntimeError(
+                        f"launch registration peer is not inside scope {scope_unit}"
+                    )
+                if not (cgroup_root / peer_rel.lstrip("/")).is_dir():
+                    raise RuntimeError(f"scope cgroup directory missing for {scope_unit}")
+            if latch.stopping():
+                raise AbortedBySignal()
+            self.prune(proc_root=proc_root)
+            self._entries.append((pfd, peer_pid, ticks))
+        except BaseException:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+            raise
+
+    def stop_all(
+        self,
+        *,
+        grace_s: float = 0.8,
+        deadline: float | None = None,
+        proc_root: Path = Path("/proc"),
+    ) -> bool:
+        if not self._entries:
+            return True
+        send_fn = getattr(signal, "pidfd_send_signal", None)
+        now = time.monotonic()
+        hard_deadline = (now + 3.0) if deadline is None else deadline
+        term_deadline = min(now + grace_s, hard_deadline)
+        ok = True
+        try:
+            if send_fn is None:
+                return False
+            for pfd, pid, ticks in self._entries:
+                if not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root):
+                    continue
+                try:
+                    send_fn(pfd, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError as err:
+                    if err.errno != errno.ESRCH:
+                        ok = False
+
+            while time.monotonic() < term_deadline:
+                if all(
+                    not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root)
+                    for pfd, pid, ticks in self._entries
+                ):
+                    break
+                time.sleep(min(0.025, max(0.005, term_deadline - time.monotonic())))
+
+            for pfd, pid, ticks in self._entries:
+                if not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root):
+                    continue
+                try:
+                    send_fn(pfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as err:
+                    if err.errno != errno.ESRCH:
+                        ok = False
+
+            wait_until = min(hard_deadline, time.monotonic() + 0.5)
+            while time.monotonic() < wait_until:
+                if all(
+                    not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root)
+                    for pfd, pid, ticks in self._entries
+                ):
+                    break
+                time.sleep(min(0.02, max(0.005, wait_until - time.monotonic())))
+
+            if any(
+                self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root)
+                for pfd, pid, ticks in self._entries
+            ):
+                ok = False
+            return ok
+        finally:
+            entries, self._entries = self._entries, []
+            for pfd, _, _ in entries:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+
+
+def _maybe_test_barrier(stage: str, latch: SignalLatch) -> None:
+    want = os.environ.get("_KMSCUA_TEST_BARRIER_STAGE")
+    bdir_raw = os.environ.get("_KMSCUA_TEST_BARRIER_DIR")
+    if not want or not bdir_raw or want != stage:
+        return
+    bdir = Path(bdir_raw)
+    reached = bdir / f"{stage}.reached"
+    hold = bdir / f"{stage}.hold"
+    try:
+        reached.write_text(f"{os.getpid()}\n")
+    except OSError:
+        return
+    until = time.monotonic() + 5.0
+    while hold.exists() and time.monotonic() < until and not latch.stopping():
+        readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
+        if readable:
+            latch.drain_wake()
 
 
 class AbortedBySignal(Exception):
@@ -329,7 +706,7 @@ def read_client_body(
     client.setblocking(False)
     chunks = bytearray()
     while len(chunks) <= limit:
-        if latch is not None and latch.first_signal is not None:
+        if latch is not None and latch.stopping():
             raise AbortedBySignal()
         left = deadline - time.monotonic()
         if left <= 0:
@@ -340,7 +717,7 @@ def read_client_body(
         readable, _, _ = select.select(rlist, [], [], left)
         if latch is not None and latch.wake_fd in readable:
             latch.drain_wake()
-        if latch is not None and latch.first_signal is not None:
+        if latch is not None and latch.stopping():
             raise AbortedBySignal()
         if client not in readable:
             raise TimeoutError("private control client read timed out")
@@ -352,6 +729,118 @@ def read_client_body(
             return bytes(chunks)
         chunks.extend(part)
     raise ValueError("private control request too large")
+
+
+def _run_interruptible(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    data: bytes | None = None,
+    timeout: float = 5.0,
+    latch: SignalLatch | None = None,
+) -> bytes:
+    if latch is not None and latch.stopping():
+        raise AbortedBySignal()
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    group = ManagedGroup(proc)
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    for fd in (out_fd, err_fd):
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    in_fd = -1
+    in_view = memoryview(data) if data is not None else memoryview(b"")
+    in_off = 0
+    if proc.stdin is not None:
+        if len(in_view) == 0:
+            proc.stdin.close()
+        else:
+            in_fd = proc.stdin.fileno()
+            fl = fcntl.fcntl(in_fd, fcntl.F_GETFL)
+            fcntl.fcntl(in_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+
+    out_buf = bytearray()
+    err_buf = bytearray()
+    out_open = True
+    err_open = True
+    try:
+        while out_open or err_open or in_fd >= 0:
+            if latch is not None and latch.stopping():
+                raise AbortedBySignal()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            rlist: list[int] = []
+            if out_open:
+                rlist.append(out_fd)
+            if err_open:
+                rlist.append(err_fd)
+            if latch is not None and latch.wake_fd >= 0:
+                rlist.append(latch.wake_fd)
+            wlist = [in_fd] if in_fd >= 0 else []
+            readable, writable, _ = select.select(rlist, wlist, [], min(0.1, left))
+            if latch is not None and latch.wake_fd in readable:
+                latch.drain_wake()
+            if latch is not None and latch.stopping():
+                raise AbortedBySignal()
+            if in_fd in writable and in_fd >= 0:
+                try:
+                    n = os.write(in_fd, in_view[in_off:])
+                except BlockingIOError:
+                    n = 0
+                except BrokenPipeError:
+                    in_fd = -1
+                    proc.stdin.close()
+                    n = 0
+                if n > 0:
+                    in_off += n
+                    if in_off >= len(in_view):
+                        in_fd = -1
+                        proc.stdin.close()
+            for rfd, target, mark_closed in (
+                (out_fd, out_buf, "out"),
+                (err_fd, err_buf, "err"),
+            ):
+                if rfd in readable:
+                    try:
+                        chunk = os.read(rfd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        if mark_closed == "out":
+                            out_open = False
+                        else:
+                            err_open = False
+                    else:
+                        target.extend(chunk)
+        rc = group.reap(timeout=max(0.1, deadline - time.monotonic()))
+        if rc is None:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if rc != 0:
+            raise subprocess.CalledProcessError(
+                rc, cmd, output=bytes(out_buf), stderr=bytes(err_buf)
+            )
+        return bytes(out_buf)
+    except BaseException:
+        if group.reaped_code is None and not group.lost_ownership:
+            stop_managed_groups([group], grace_s=0.05, deadline=time.monotonic() + 0.5)
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def focused(node):
@@ -424,21 +913,32 @@ def chord(value, x11=False):
     return [*args, "-k", name]
 
 
-def xwayland_display(env, runtime):
+def xwayland_display(env, runtime, *, latch: SignalLatch | None = None):
     path = runtime / "display"
-    subprocess.run(
+    _run_interruptible(
         ["swaymsg", "-s", env["SWAYSOCK"], "-q", "exec", f"printenv DISPLAY > {path}"],
         env=env,
-        check=True,
-        timeout=5,
+        timeout=5.0,
+        latch=latch,
     )
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
+        if latch is not None and latch.stopping():
+            raise AbortedBySignal()
         if path.is_file():
             display = path.read_text().strip()
             if re.fullmatch(r":[0-9]+", display):
                 return display
-        time.sleep(0.02)
+        if latch is not None and latch.wake_fd >= 0:
+            readable, _, _ = select.select(
+                [latch.wake_fd], [], [], min(0.02, max(0.005, deadline - time.monotonic()))
+            )
+            if readable:
+                latch.drain_wake()
+        else:
+            time.sleep(0.02)
+    if latch is not None and latch.stopping():
+        raise AbortedBySignal()
     raise RuntimeError("private Sway did not provide an Xwayland display")
 
 
@@ -454,17 +954,36 @@ def serve(
     pointer,
     app_env_payload: bytes,
     latch: SignalLatch,
+    *,
+    lazy_session: bool = False,
+    registered_runs: RegisteredRuns | None = None,
+    scope_unit: str | None = None,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> int:
     def run(*cmd, data=None):
-        return subprocess.run(
-            cmd, input=data, capture_output=True, env=env, timeout=5, check=True
-        ).stdout
+        return _run_interruptible(
+            [str(c) for c in cmd], env=env, data=data, timeout=5.0, latch=latch
+        )
 
     def query(kind: str, *, deadline: float):
-        return query_sway(env["SWAYSOCK"], kind, deadline=deadline)
+        return query_sway(
+            env["SWAYSOCK"],
+            kind,
+            deadline=deadline,
+            stop_fd=latch.wake_fd,
+            stop_check=latch.stopping,
+        )
 
     def geometry(*, deadline: float):
-        check_geometry(env["SWAYSOCK"], width, height, deadline=deadline)
+        check_geometry(
+            env["SWAYSOCK"],
+            width,
+            height,
+            deadline=deadline,
+            stop_fd=latch.wake_fd,
+            stop_check=latch.stopping,
+        )
 
     def x11_focused(*, deadline: float):
         if "DISPLAY" not in env:
@@ -472,7 +991,7 @@ def serve(
         return (focused(query("get_tree", deadline=deadline)) or {}).get("shell") == "xwayland"
 
     def check_live() -> None:
-        if latch.first_signal is not None:
+        if latch.stopping():
             raise AbortedBySignal()
 
     def request(args, client):
@@ -484,6 +1003,17 @@ def serve(
             geometry(deadline=win_deadline)
             tree = query("get_tree", deadline=win_deadline)
             return json.dumps({"count": count_sway_windows(tree)}, separators=(",", ":")).encode() + b"\n"
+        if args == ["register-run"]:
+            if not lazy_session or registered_runs is None:
+                raise ValueError("invalid private desktop command or arguments")
+            registered_runs.register(
+                client,
+                scope_unit=scope_unit,
+                latch=latch,
+                proc_root=proc_root,
+                cgroup_root=cgroup_root,
+            )
+            return b"OK\n"
 
         ipc_deadline = time.monotonic() + 2.0
         geometry(deadline=ipc_deadline)
@@ -497,9 +1027,11 @@ def serve(
         check_live()
         match args:
             case ["info"]:
-                info = {"backend": "sway", "width": width, "height": height}
+                info: dict[str, object] = {"backend": "sway", "width": width, "height": height}
                 if tablet:
                     info["tablet"] = True
+                if lazy_session:
+                    info["register_run"] = True
                 return json.dumps(info).encode() + b"\n"
             case ["app-env"]:
                 return app_env_payload
@@ -529,7 +1061,7 @@ def serve(
                     body,
                     client,
                     stop_fd=latch.wake_fd,
-                    stop_check=lambda: latch.first_signal is not None,
+                    stop_check=latch.stopping,
                 )
             case ["key", key]:
                 is_x11 = x11_focused(deadline=ipc_deadline)
@@ -551,8 +1083,12 @@ def serve(
 
     server.setblocking(False)
     while True:
-        if latch.first_signal is not None:
-            return 128 + latch.first_signal
+        if latch.stopping():
+            try:
+                server.close()
+            except OSError:
+                pass
+            return latch.stop_exit_code()
         app = owner_fn()
         if app is not None:
             owner_rc = app.exited_status()
@@ -563,14 +1099,22 @@ def serve(
         readable, _, _ = select.select([server, latch.wake_fd], [], [], 0.05)
         if latch.wake_fd in readable:
             latch.drain_wake()
-        if latch.first_signal is not None:
-            return 128 + latch.first_signal
+        if latch.stopping():
+            try:
+                server.close()
+            except OSError:
+                pass
+            return latch.stop_exit_code()
         if server not in readable:
             continue
         try:
             client, _ = server.accept()
         except BlockingIOError:
             continue
+        except OSError:
+            if latch.stopping():
+                return latch.stop_exit_code()
+            raise
         with client:
             try:
                 body = read_client_body(client, limit=512 * 1024, timeout=3.0, latch=latch)
@@ -580,10 +1124,18 @@ def serve(
                 client.settimeout(3)
                 result = b"+" + request(parsed, client)
             except AbortedBySignal:
-                return 128 + (latch.first_signal or signal.SIGTERM)
+                try:
+                    server.close()
+                except OSError:
+                    pass
+                return latch.stop_exit_code()
             except (ValueError, subprocess.SubprocessError, OSError, RuntimeError, struct.error) as error:
-                if latch.first_signal is not None:
-                    return 128 + latch.first_signal
+                if latch.stopping():
+                    try:
+                        server.close()
+                    except OSError:
+                        pass
+                    return latch.stop_exit_code()
                 result = b"-" + str(error).encode()
             try:
                 client.setblocking(True)
@@ -636,6 +1188,137 @@ def _terminate_scoped_child_bounded(child: subprocess.Popen, *, grace_s: float, 
     return True
 
 
+def _build_ready_line(
+    *,
+    session_dir: OwnedDir,
+    control_dev: int,
+    control_ino: int,
+    width: int,
+    height: int,
+    tablet: bool,
+    xwayland: bool,
+) -> bytes:
+    line = (
+        json.dumps(
+            {
+                "v": 1,
+                "dir": str(session_dir.path),
+                "dir_dev": session_dir.dev,
+                "dir_ino": session_dir.ino,
+                "control_dev": control_dev,
+                "control_ino": control_ino,
+                "width": width,
+                "height": height,
+                "tablet": bool(tablet),
+                "xwayland": bool(xwayland),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+    if len(line) > MAX_READY_LINE_BYTES:
+        raise RuntimeError("lazy readiness record exceeds 4096-byte budget")
+    return line
+
+
+def _validate_inner_ready_line(
+    raw: bytes,
+    *,
+    session_dir: OwnedDir,
+    control_pin: PinnedSocket,
+    width: int,
+    height: int,
+    tablet: bool,
+    xwayland: bool,
+) -> bytes:
+    if not raw or len(raw) > MAX_READY_LINE_BYTES or not raw.endswith(b"\n") or b"\n" in raw[:-1]:
+        raise RuntimeError("invalid or oversized inner lazy readiness record")
+    try:
+        rec = json.loads(raw[:-1].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise RuntimeError(f"malformed inner lazy readiness JSON: {err}") from err
+    expected = {
+        "v": 1,
+        "dir": str(session_dir.path),
+        "dir_dev": session_dir.dev,
+        "dir_ino": session_dir.ino,
+        "control_dev": control_pin.dev,
+        "control_ino": control_pin.ino,
+        "width": width,
+        "height": height,
+        "tablet": bool(tablet),
+        "xwayland": bool(xwayland),
+    }
+    if not isinstance(rec, dict) or any(type(rec.get(k)) is not type(v) or rec.get(k) != v for k, v in expected.items()) or rec.keys() != expected.keys():
+        raise RuntimeError("inner lazy readiness record mismatch")
+    return raw
+
+
+def _write_ready_and_close(ready_fd: int, line: bytes) -> bool:
+    """Write single bounded readiness line and close `ready_fd`. Returns False on EPIPE."""
+    try:
+        view = memoryview(line)
+        written = 0
+        while written < len(view):
+            try:
+                n = os.write(ready_fd, view[written:])
+            except BrokenPipeError:
+                return False
+            except OSError as err:
+                if err.errno == errno.EPIPE:
+                    return False
+                raise
+            if n <= 0:
+                return False
+            written += n
+        return True
+    finally:
+        try:
+            os.close(ready_fd)
+        except OSError:
+            pass
+
+
+def _probe_scoped_manager(
+    *, cgroup_root: Path, latch: SignalLatch
+) -> tuple[str, str, bool]:
+    if not (cgroup_root / "cgroup.controllers").is_file():
+        raise RuntimeError("--memory-max requires unified cgroup v2 (/sys/fs/cgroup/cgroup.controllers)")
+    systemd_run = shutil.which("systemd-run")
+    systemctl = shutil.which("systemctl")
+    if not systemd_run or not systemctl:
+        raise RuntimeError("--memory-max requires systemd-run and systemctl in PATH")
+    try:
+        _run_interruptible(
+            [systemctl, "--user", "--no-ask-password", "show", "--property=Version"],
+            env=dict(os.environ),
+            timeout=3.0,
+            latch=latch,
+        )
+    except AbortedBySignal:
+        raise
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            "user systemd manager unavailable or blocked; omit --memory-max to run uncapped"
+        ) from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"user systemd manager unavailable for --memory-max: {error}") from error
+
+    try:
+        help_raw = _run_interruptible(
+            [systemd_run, "--help"],
+            env=dict(os.environ),
+            timeout=2.0,
+            latch=latch,
+        )
+    except AbortedBySignal:
+        raise
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"cannot inspect systemd-run capabilities: {error}") from error
+    has_expand_no = b"--expand-environment" in help_raw
+    return systemd_run, systemctl, has_expand_no
+
+
 def supervise_scoped_launch(
     raw_dir: Path,
     max_norm: str,
@@ -644,6 +1327,7 @@ def supervise_scoped_launch(
     swap_bytes: int | None,
     *,
     latch: SignalLatch,
+    forward_eof: bool = False,
 ) -> int:
     ensure_default_sigchld()
     uid = os.getuid()
@@ -653,43 +1337,19 @@ def supervise_scoped_launch(
     proc_root = Path(os.environ.get("_KMSCUA_TEST_PROC_ROOT", "/proc"))
     shutdown_budget_s = float(os.environ.get("_KMSCUA_TEST_SCOPE_SHUTDOWN_S", "6.5"))
 
-    if not (cgroup_root / "cgroup.controllers").is_file():
-        raise RuntimeError("--memory-max requires unified cgroup v2 (/sys/fs/cgroup/cgroup.controllers)")
-    systemd_run = shutil.which("systemd-run")
-    systemctl = shutil.which("systemctl")
-    if not systemd_run or not systemctl:
-        raise RuntimeError("--memory-max requires systemd-run and systemctl in PATH")
     try:
-        probe = subprocess.run(
-            [systemctl, "--user", "--no-ask-password", "show", "--property=Version"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3.0,
-            check=False,
+        systemd_run, systemctl, has_expand_no = _probe_scoped_manager(
+            cgroup_root=cgroup_root, latch=latch
         )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"user systemd manager unavailable for --memory-max: {error}") from error
-    if probe.returncode != 0:
-        raise RuntimeError("user systemd manager unavailable or blocked; omit --memory-max to run uncapped")
-
-    try:
-        help_out = subprocess.run(
-            [systemd_run, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        ).stdout
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f"cannot inspect systemd-run capabilities: {error}") from error
-    has_expand_no = "--expand-environment" in help_out
+    except AbortedBySignal:
+        return latch.stop_exit_code()
 
     forwarded = strip_memory_args(sys.argv[1:])
     if not has_expand_no and any("$" in arg for arg in forwarded):
         raise RuntimeError("systemd-run lacks --expand-environment=no and argv contains '$'")
 
-    if latch.first_signal is not None:
-        return 128 + latch.first_signal
+    if latch.stopping():
+        return latch.stop_exit_code()
 
     app_id = new_app_id()
     unit = f"cua-{app_id}.scope"
@@ -721,11 +1381,23 @@ def supervise_scoped_launch(
         *(["-p", f"MemorySwapMax={swap_norm}"] if swap_norm is not None else []),
         "--",
         sys.executable,
+        "-E",
+        "-s",
+        "-B",
         str(Path(__file__).resolve()),
         *forwarded,
     ]
     child_env = dict(os.environ, **{SCOPE_BOOT_ENV: boot_payload})
-    child = subprocess.Popen(cmd, env=child_env)
+    eof_pipe_w = -1
+    if forward_eof:
+        eof_pipe_r, eof_pipe_w = os.pipe()
+        os.set_inheritable(eof_pipe_w, False)
+        try:
+            child = subprocess.Popen(cmd, env=child_env, stdin=eof_pipe_r, close_fds=True)
+        finally:
+            os.close(eof_pipe_r)
+    else:
+        child = subprocess.Popen(cmd, env=child_env)
     verified_unit: str | None = None
     verified_cg_dir: Path | None = None
     verified_marker_id: tuple[int, int] | None = None
@@ -734,6 +1406,15 @@ def supervise_scoped_launch(
     shutdown_deadline: float | None = None
     forwarded_signals = 0
     cleanup_ok = True
+
+    def _close_eof_pipe_w() -> None:
+        nonlocal eof_pipe_w
+        if eof_pipe_w >= 0:
+            fd, eof_pipe_w = eof_pipe_w, -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _record_verified(
         u_name: str,
@@ -753,8 +1434,9 @@ def supervise_scoped_launch(
 
     def _sync_signal(budget_s: float) -> None:
         nonlocal shutdown_deadline, forwarded_signals
-        if latch.first_signal is not None and shutdown_deadline is None:
+        if latch.stopping() and shutdown_deadline is None:
             shutdown_deadline = time.monotonic() + budget_s
+            _close_eof_pipe_w()
         if latch.signal_count > forwarded_signals:
             forwarded_signals = latch.signal_count
             sig = latch.first_signal or signal.SIGTERM
@@ -772,9 +1454,11 @@ def supervise_scoped_launch(
             if rc is not None:
                 if latch.first_signal is not None:
                     return 128 + latch.first_signal
+                if latch.eof_seen and rc == 0:
+                    return 0
                 return rc if rc >= 0 else 128 - rc
             if shutdown_deadline is not None and time.monotonic() >= shutdown_deadline:
-                return 128 + (latch.first_signal or signal.SIGTERM)
+                return latch.stop_exit_code() if latch.eof_seen and latch.first_signal is None else (128 + (latch.first_signal or signal.SIGTERM))
             consumed = try_consume_scope_ack(
                 norm_dir,
                 token=token,
@@ -800,11 +1484,11 @@ def supervise_scoped_launch(
             _sync_signal(shutdown_budget_s)
             rc = child.poll()
             if rc is not None:
+                if latch.first_signal is not None and rc == 0:
+                    return 128 + latch.first_signal
                 return rc if rc >= 0 else 128 - rc
             if shutdown_deadline is not None and time.monotonic() >= shutdown_deadline:
-                # Inner launcher did not exit within shutdown budget (e.g., SIGSTOPped);
-                # escalate in finally and return the signal code if scope cleanup succeeds.
-                return 128 + (latch.first_signal or signal.SIGTERM)
+                return latch.stop_exit_code() if latch.eof_seen and latch.first_signal is None else (128 + (latch.first_signal or signal.SIGTERM))
             wait_s = 0.05
             if shutdown_deadline is not None:
                 wait_s = min(wait_s, max(0.005, shutdown_deadline - time.monotonic()))
@@ -812,6 +1496,7 @@ def supervise_scoped_launch(
             if readable:
                 latch.drain_wake()
     finally:
+        _close_eof_pipe_w()
         cleanup_deadline = time.monotonic() + 4.5
         stage_error: BaseException | None = None
         marker_error: BaseException | None = None
@@ -858,66 +1543,624 @@ def supervise_scoped_launch(
 
         if sys.exc_info()[0] is not None:
             if stage_error is not None:
-                try:
-                    print(
-                        f"private desktop: scope cleanup error after failure: {stage_error}",
-                        file=sys.stderr,
-                    )
-                except OSError:
-                    pass
+                _diag(f"private desktop: scope cleanup error after failure: {stage_error}")
             elif not cleanup_ok:
-                try:
-                    print(
-                        f"private desktop: failed to clean up transient scope {verified_unit or unit}",
-                        file=sys.stderr,
-                    )
-                except OSError:
-                    pass
+                _diag(f"private desktop: failed to clean up transient scope {verified_unit or unit}")
             if marker_error is not None:
-                try:
-                    print(
-                        f"private desktop: scope marker cleanup error: {marker_error}",
-                        file=sys.stderr,
-                    )
-                except OSError:
-                    pass
+                _diag(f"private desktop: scope marker cleanup error: {marker_error}")
         else:
             if stage_error is not None:
                 if marker_error is not None:
-                    try:
-                        print(
-                            f"private desktop: scope marker cleanup error: {marker_error}",
-                            file=sys.stderr,
-                        )
-                    except OSError:
-                        pass
+                    _diag(f"private desktop: scope marker cleanup error: {marker_error}")
                 raise stage_error
             if marker_error is not None:
                 if not cleanup_ok:
-                    try:
-                        print(
-                            f"private desktop: failed to clean up transient scope {verified_unit or unit}",
-                            file=sys.stderr,
-                        )
-                    except OSError:
-                        pass
+                    _diag(f"private desktop: failed to clean up transient scope {verified_unit or unit}")
                 raise marker_error
             if not cleanup_ok:
                 raise RuntimeError(f"failed to clean up transient scope {verified_unit or unit}")
+
+
+def supervise_scoped_launch_lazy(
+    *,
+    width: int,
+    height: int,
+    tablet: bool,
+    xwayland: bool,
+    max_norm: str,
+    max_bytes: int,
+    swap_norm: str | None,
+    swap_bytes: int | None,
+    ready_fd: int,
+    latch: SignalLatch,
+) -> int:
+    """Outer unscoped owner for `--lazy-session --exit-on-stdin-eof --memory-max`.
+
+    Allocates and holds all filesystem locks and pins outside the cgroup scope, watches
+    Rust's stdin pipe via `latch`, transfers unlistened bound sockets over a private
+    `AF_UNIX` `SOCK_SEQPACKET` relay only after verifying `SO_PASSCRED` + cgroup limits/leaf,
+    validates and forwards READY once, and guarantees scope + filesystem teardown on EOF,
+    signal, or scoped OOM kill."""
+    ensure_default_sigchld()
+    uid = os.getuid()
+    cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
+    proc_root = Path(os.environ.get("_KMSCUA_TEST_PROC_ROOT", "/proc"))
+    shutdown_budget_s = float(os.environ.get("_KMSCUA_TEST_SCOPE_SHUTDOWN_S", "6.5"))
+
+    local = Path(__file__).resolve().parent / ".deps/usr"
+    validate_local_deps_usr(local, uid=uid)
+    if tablet:
+        validate_tablet_preload(local.parent / "tablet.so", uid=uid)
+    require_working_pidfd(proc_root=proc_root)
+
+    def _close_ready() -> None:
+        nonlocal ready_fd
+        if ready_fd >= 0:
+            fd, ready_fd = ready_fd, -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    fs_failures: list[str] = []
+
+    def _track_fs(label: str, fn) -> None:
+        try:
+            if fn() is False:
+                fs_failures.append(label)
+        except BaseException as err:
+            fs_failures.append(f"{label} ({err})")
+
+    try:
+        _maybe_test_barrier("pre_alloc", latch)
+        if latch.stopping():
+            return latch.stop_exit_code()
+        try:
+            systemd_run, systemctl, has_expand_no = _probe_scoped_manager(
+                cgroup_root=cgroup_root, latch=latch
+            )
+        except AbortedBySignal:
+            return latch.stop_exit_code()
+
+        forwarded = strip_memory_args(sys.argv[1:])
+        if not has_expand_no and any("$" in arg for arg in forwarded):
+            raise RuntimeError("systemd-run lacks --expand-environment=no and argv contains '$'")
+        if latch.stopping():
+            return latch.stop_exit_code()
+
+        with _CheckedExitStack(strict=True, failures=fs_failures) as resources:
+            session_dir = allocate_lazy_session_dir()
+            resources.callback(_track_fs, "session_dir", session_dir.remove_empty_if_created)
+            control_sock, control_pin = bind_pinned_socket(session_dir, "control.sock")
+            resources.callback(_track_fs, "control.sock", control_pin.unlink_if_same)
+            resources.callback(control_sock.close)
+            preview_sock, preview_pin = bind_pinned_socket(session_dir, "preview.sock")
+            resources.callback(_track_fs, "preview.sock", preview_pin.unlink_if_same)
+            resources.callback(preview_sock.close)
+            runtime_dir, home_dir = allocate_runtime_and_home()
+            resources.callback(_track_fs, "runtime_dir", runtime_dir.remove_tree_if_same)
+            resources.callback(_track_fs, "home_dir", home_dir.remove_tree_if_same)
+
+            _maybe_test_barrier("post_alloc", latch)
+            if latch.stopping():
+                return latch.stop_exit_code()
+
+            app_id = new_app_id()
+            unit = f"cua-{app_id}.scope"
+            token = secrets.token_hex(8)
+            boot_payload = json.dumps(
+                {
+                    "mode": "lazy_relay",
+                    "id": app_id,
+                    "unit": unit,
+                    "max_bytes": max_bytes,
+                    "swap_bytes": swap_bytes,
+                    "token": token,
+                },
+                separators=(",", ":"),
+            )
+            outer_relay, inner_relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            os.set_inheritable(outer_relay.fileno(), False)
+            outer_relay.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
+            outer_relay.setblocking(False)
+            outer_relay_open = True
+
+            def _close_outer_relay() -> None:
+                nonlocal outer_relay_open
+                if outer_relay_open:
+                    outer_relay_open = False
+                    try:
+                        outer_relay.close()
+                    except OSError:
+                        pass
+
+            resources.callback(_close_outer_relay)
+
+            cmd = [
+                systemd_run,
+                "--user",
+                "--no-ask-password",
+                "--quiet",
+                "--scope",
+                "--collect",
+                f"--unit={unit}",
+                "--description=kmscua private desktop",
+                *(["--expand-environment=no"] if has_expand_no else []),
+                "-p",
+                "Delegate=yes",
+                "-p",
+                f"MemoryMax={max_norm}",
+                *(["-p", f"MemorySwapMax={swap_norm}"] if swap_norm is not None else []),
+                "--",
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                str(Path(__file__).resolve()),
+                *forwarded,
+            ]
+            child_env = dict(os.environ, **{SCOPE_BOOT_ENV: boot_payload})
+            try:
+                child = subprocess.Popen(
+                    cmd,
+                    env=child_env,
+                    stdin=inner_relay.fileno(),
+                    stdout=2,
+                    stderr=2,
+                    close_fds=True,
+                )
+            finally:
+                inner_relay.close()
+
+            verified_unit: str | None = None
+            verified_cg_dir: Path | None = None
+            shutdown_deadline: float | None = None
+            forwarded_signals = 0
+            cleanup_ok = True
+
+            def _sync_stop(budget_s: float) -> None:
+                nonlocal shutdown_deadline, forwarded_signals
+                if latch.stopping() and shutdown_deadline is None:
+                    shutdown_deadline = time.monotonic() + budget_s
+                    _close_outer_relay()
+                if latch.signal_count > forwarded_signals:
+                    forwarded_signals = latch.signal_count
+                    sig = latch.first_signal or signal.SIGTERM
+                    if child.poll() is None:
+                        try:
+                            child.send_signal(sig)
+                        except ProcessLookupError:
+                            pass
+
+            try:
+                _maybe_test_barrier("relay_pre_verify", latch)
+                ack_deadline = time.monotonic() + 5.0
+                while True:
+                    _sync_stop(min(1.5, shutdown_budget_s))
+                    rc = child.poll()
+                    if rc is not None:
+                        if latch.stopping():
+                            return latch.stop_exit_code()
+                        raise RuntimeError(
+                            f"scoped inner launcher exited ({rc}) before relay verification"
+                        )
+                    if shutdown_deadline is not None:
+                        if time.monotonic() >= shutdown_deadline:
+                            return latch.stop_exit_code()
+                        wait_s = max(0.005, min(0.05, shutdown_deadline - time.monotonic()))
+                        readable, _, _ = select.select([latch.wake_fd], [], [], wait_s)
+                        if readable:
+                            latch.drain_wake()
+                        continue
+
+                    now = time.monotonic()
+                    if now >= ack_deadline:
+                        raise RuntimeError("timed out waiting for scoped relay handshake")
+                    rlist = [latch.wake_fd] + ([outer_relay] if outer_relay_open else [])
+                    readable, _, _ = select.select(
+                        rlist, [], [], min(0.05, max(0.005, ack_deadline - now))
+                    )
+                    if latch.wake_fd in readable:
+                        latch.drain_wake()
+                    _sync_stop(min(1.5, shutdown_budget_s))
+                    if shutdown_deadline is not None or outer_relay not in readable:
+                        continue
+
+                    try:
+                        msg, ancdata, flags, _ = outer_relay.recvmsg(
+                            4096, socket.CMSG_SPACE(PEERCRED_STRUCT.size)
+                        )
+                    except BlockingIOError:
+                        continue
+                    if not msg:
+                        if latch.stopping():
+                            return latch.stop_exit_code()
+                        raise RuntimeError("scoped relay closed before verification")
+                    if flags & MSG_CTRUNC:
+                        raise RuntimeError("truncated control message on scoped relay")
+
+                    creds: tuple[int, int, int] | None = None
+                    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                        if (
+                            cmsg_level == socket.SOL_SOCKET
+                            and cmsg_type == SCM_CREDENTIALS
+                            and len(cmsg_data) >= PEERCRED_STRUCT.size
+                        ):
+                            creds = PEERCRED_STRUCT.unpack(cmsg_data[: PEERCRED_STRUCT.size])
+                            break
+                    if creds is None:
+                        raise RuntimeError("missing kernel peer credentials on scoped relay")
+                    peer_pid, peer_uid, _ = creds
+                    if peer_uid != uid or peer_pid <= 0:
+                        raise RuntimeError("scoped relay peer credential mismatch")
+                    if os.stat(proc_root / str(peer_pid)).st_uid != uid:
+                        raise RuntimeError("scoped relay peer PID owner mismatch")
+                    try:
+                        hello = json.loads(msg.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+                        raise RuntimeError(f"malformed scoped relay hello: {err}") from err
+                    if (
+                        not isinstance(hello, dict)
+                        or hello.get("type") != "hello"
+                        or hello.get("token") != token
+                        or hello.get("unit") != unit
+                    ):
+                        raise RuntimeError("scoped relay handshake payload mismatch")
+                    inner_rel = read_unified_cgroup(peer_pid, proc_root=proc_root)
+                    if Path(inner_rel).name != unit:
+                        raise RuntimeError(
+                            f"scoped inner cgroup {inner_rel} does not match expected {unit}"
+                        )
+                    verified_cg = cgroup_root / inner_rel.lstrip("/")
+                    if not verified_cg.is_dir():
+                        raise RuntimeError(f"verified scope cgroup missing: {verified_cg}")
+
+                    if (
+                        not session_dir.matches_path()
+                        or not control_pin.matches()
+                        or not preview_pin.matches()
+                        or not runtime_dir.matches_path()
+                        or not home_dir.matches_path()
+                    ):
+                        raise RuntimeError("session paths changed before scoped relay transfer")
+
+                    verified_unit = unit
+                    verified_cg_dir = verified_cg
+
+                    ack_body = json.dumps(
+                        {
+                            "type": "ack",
+                            "dir": str(session_dir.path),
+                            "dir_id": [session_dir.dev, session_dir.ino],
+                            "control_id": [control_pin.dev, control_pin.ino],
+                            "preview_id": [preview_pin.dev, preview_pin.ino],
+                            "runtime": str(runtime_dir.path),
+                            "runtime_id": [runtime_dir.dev, runtime_dir.ino],
+                            "home": str(home_dir.path),
+                            "home_id": [home_dir.dev, home_dir.ino],
+                        },
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    fds_arr = array.array("i", [control_sock.fileno(), preview_sock.fileno()])
+                    _, writable, _ = select.select([], [outer_relay], [], 2.0)
+                    if not writable:
+                        raise TimeoutError("timed out sending scoped relay acknowledgement")
+                    outer_relay.sendmsg(
+                        [ack_body], [(socket.SOL_SOCKET, SCM_RIGHTS, fds_arr)]
+                    )
+                    control_sock.close()
+                    preview_sock.close()
+                    break
+
+                _maybe_test_barrier("relay_post_verify", latch)
+
+                # Wait for inner READY packet and forward to Rust's readiness FD.
+                ready_deadline = time.monotonic() + 25.0
+                while True:
+                    _sync_stop(shutdown_budget_s)
+                    rc = child.poll()
+                    if rc is not None:
+                        if latch.stopping():
+                            return latch.stop_exit_code()
+                        raise RuntimeError(
+                            f"scoped inner launcher exited ({rc}) before readiness"
+                        )
+                    if shutdown_deadline is not None:
+                        if time.monotonic() >= shutdown_deadline:
+                            return latch.stop_exit_code()
+                        wait_s = max(0.005, min(0.05, shutdown_deadline - time.monotonic()))
+                        readable, _, _ = select.select([latch.wake_fd], [], [], wait_s)
+                        if readable:
+                            latch.drain_wake()
+                        continue
+
+                    now = time.monotonic()
+                    if now >= ready_deadline:
+                        raise RuntimeError("timed out waiting for scoped inner desktop readiness")
+                    rlist = [latch.wake_fd] + ([outer_relay] if outer_relay_open else [])
+                    readable, _, _ = select.select(
+                        rlist, [], [], min(0.05, max(0.005, ready_deadline - now))
+                    )
+                    if latch.wake_fd in readable:
+                        latch.drain_wake()
+                    _sync_stop(shutdown_budget_s)
+                    if shutdown_deadline is not None or outer_relay not in readable:
+                        continue
+                    try:
+                        ready_pkt = outer_relay.recv(MAX_READY_LINE_BYTES + 256)
+                    except BlockingIOError:
+                        continue
+                    if not ready_pkt:
+                        if latch.stopping():
+                            return latch.stop_exit_code()
+                        raise RuntimeError("scoped relay closed before readiness")
+                    validated_ready = _validate_inner_ready_line(
+                        ready_pkt,
+                        session_dir=session_dir,
+                        control_pin=control_pin,
+                        width=width,
+                        height=height,
+                        tablet=tablet,
+                        xwayland=xwayland,
+                    )
+                    rfd, ready_fd = ready_fd, -1
+                    if not _write_ready_and_close(rfd, validated_ready):
+                        latch.record_eof()
+                        _sync_stop(shutdown_budget_s)
+                    break
+
+                # Supervise running scoped inner desktop until EOF, signal, or unexpected exit.
+                while True:
+                    _sync_stop(shutdown_budget_s)
+                    rc = child.poll()
+                    if rc is not None:
+                        if latch.first_signal is not None:
+                            return 128 + latch.first_signal
+                        if latch.eof_seen and rc == 0:
+                            return 0
+                        return rc if rc > 0 else (128 - rc if rc < 0 else 1)
+                    if shutdown_deadline is not None and time.monotonic() >= shutdown_deadline:
+                        return latch.stop_exit_code()
+                    wait_s = 0.05
+                    if shutdown_deadline is not None:
+                        wait_s = min(wait_s, max(0.005, shutdown_deadline - time.monotonic()))
+                    rlist = [latch.wake_fd] + ([outer_relay] if outer_relay_open else [])
+                    readable, _, _ = select.select(rlist, [], [], wait_s)
+                    if latch.wake_fd in readable:
+                        latch.drain_wake()
+                    if outer_relay_open and outer_relay in readable:
+                        try:
+                            extra = outer_relay.recv(256)
+                        except BlockingIOError:
+                            extra = None
+                        except OSError:
+                            extra = b""
+                        if extra == b"":
+                            _close_outer_relay()
+                        elif extra:
+                            _close_outer_relay()
+                            raise RuntimeError("unexpected post-ready message on scoped relay")
+            finally:
+                _close_ready()
+                _close_outer_relay()
+                cleanup_deadline = time.monotonic() + 4.5
+                stage_error: BaseException | None = None
+
+                try:
+                    grace = 0.8 if shutdown_deadline is not None else 1.5
+                    if child.poll() is None:
+                        try:
+                            child.wait(timeout=grace)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if verified_cg_dir is not None and child.poll() is None and verified_cg_dir.is_dir():
+                        kill_knob = verified_cg_dir / "cgroup.kill"
+                        if kill_knob.is_file():
+                            try:
+                                kill_knob.write_text("1\n")
+                            except OSError:
+                                pass
+                    if not _terminate_scoped_child_bounded(child, grace_s=0.2, kill_wait_s=1.5):
+                        cleanup_ok = False
+                except BaseException as err:
+                    cleanup_ok = False
+                    stage_error = stage_error or err
+
+                try:
+                    if not cleanup_verified_scope(
+                        verified_unit,
+                        verified_cg_dir,
+                        systemctl=systemctl,
+                        deadline=cleanup_deadline,
+                    ):
+                        cleanup_ok = False
+                except BaseException as err:
+                    cleanup_ok = False
+                    stage_error = stage_error or err
+
+                if sys.exc_info()[0] is not None:
+                    if stage_error is not None:
+                        _diag(f"private desktop: scope cleanup error after failure: {stage_error}")
+                    elif not cleanup_ok:
+                        _diag(
+                            f"private desktop: failed to clean up transient scope {verified_unit or unit}"
+                        )
+                else:
+                    if stage_error is not None:
+                        raise stage_error
+                    if not cleanup_ok:
+                        raise RuntimeError(
+                            f"failed to clean up transient scope {verified_unit or unit}"
+                        )
+
+        return latch.stop_exit_code()
+    finally:
+        _close_ready()
+
+
+def _receive_lazy_relay_handles(
+    relay_sock: socket.socket,
+    *,
+    token: str,
+    unit: str,
+    latch: SignalLatch,
+) -> tuple[OwnedDir, OwnedDir, OwnedDir, socket.socket, PinnedSocket, socket.socket, PinnedSocket]:
+    """Perform inner half of the lazy scoped `SOCK_SEQPACKET` handshake, verifying
+    transferred directory and socket `(dev, ino)` identities without a second flock."""
+    hello = json.dumps({"type": "hello", "token": token, "unit": unit}, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    relay_sock.setblocking(True)
+    relay_sock.settimeout(2.0)
+    relay_sock.sendall(hello)
+    relay_sock.setblocking(False)
+
+    deadline = time.monotonic() + 5.0
+    msg = b""
+    ancdata = []
+    flags = 0
+    while True:
+        if latch.stopping():
+            raise AbortedBySignal()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError("timed out waiting for outer scoped relay acknowledgement")
+        readable, _, _ = select.select([relay_sock, latch.wake_fd], [], [], min(0.05, left))
+        if latch.wake_fd in readable:
+            latch.drain_wake()
+        if latch.stopping():
+            raise AbortedBySignal()
+        if relay_sock not in readable:
+            continue
+        try:
+            msg, ancdata, flags, _ = relay_sock.recvmsg(
+                8192,
+                socket.CMSG_SPACE(array.array("i", [0, 0]).itemsize * 2),
+                MSG_CMSG_CLOEXEC,
+            )
+        except BlockingIOError:
+            continue
+        break
+
+    if not msg:
+        raise AbortedBySignal() if latch.stopping() else RuntimeError(
+            "outer scoped relay closed before acknowledgement"
+        )
+
+    rec_fds: list[int] = []
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == SCM_RIGHTS:
+            arr = array.array("i")
+            arr.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % arr.itemsize)])
+            rec_fds.extend(arr)
+    for fd in rec_fds:
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+
+    session_dir: OwnedDir | None = None
+    runtime_dir: OwnedDir | None = None
+    home_dir: OwnedDir | None = None
+    control_sock: socket.socket | None = None
+    control_pin: PinnedSocket | None = None
+    preview_sock: socket.socket | None = None
+    preview_pin: PinnedSocket | None = None
+    try:
+        if (flags & MSG_CTRUNC) or len(rec_fds) != 2:
+            raise RuntimeError("invalid FD transfer in outer scoped relay acknowledgement")
+        fd_ctrl, fd_prev = rec_fds
+        rec_fds = []
+        control_sock = socket.socket(fileno=fd_ctrl)
+        preview_sock = socket.socket(fileno=fd_prev)
+
+        ack = json.loads(msg.decode("utf-8"))
+        if not isinstance(ack, dict) or ack.get("type") != "ack":
+            raise RuntimeError("invalid outer scoped relay acknowledgement payload")
+
+        session_dir = open_session_dir(Path(ack["dir"]), create=False, lock=False)
+        runtime_dir = open_session_dir(
+            Path(ack["runtime"]), create=False, lock=False, check_sockets=False
+        )
+        home_dir = open_session_dir(
+            Path(ack["home"]), create=False, lock=False, check_sockets=False
+        )
+        if [session_dir.dev, session_dir.ino] != ack.get("dir_id"):
+            raise RuntimeError("borrowed session directory identity mismatch")
+        if [runtime_dir.dev, runtime_dir.ino] != ack.get("runtime_id"):
+            raise RuntimeError("borrowed runtime directory identity mismatch")
+        if [home_dir.dev, home_dir.ino] != ack.get("home_id"):
+            raise RuntimeError("borrowed home directory identity mismatch")
+
+        uid = os.getuid()
+        ctrl_st = os.fstat(control_sock.fileno())
+        prev_st = os.fstat(preview_sock.fileno())
+        control_pin = open_pinned_socket(session_dir, "control.sock")
+        preview_pin = open_pinned_socket(session_dir, "preview.sock")
+        if (
+            not stat.S_ISSOCK(ctrl_st.st_mode)
+            or ctrl_st.st_uid != uid
+            or control_sock.getsockname() != str(control_pin.path)
+            or [control_pin.dev, control_pin.ino] != ack.get("control_id")
+        ):
+            raise RuntimeError("transferred control socket identity mismatch")
+        if (
+            not stat.S_ISSOCK(prev_st.st_mode)
+            or prev_st.st_uid != uid
+            or preview_sock.getsockname() != str(preview_pin.path)
+            or [preview_pin.dev, preview_pin.ino] != ack.get("preview_id")
+        ):
+            raise RuntimeError("transferred preview socket identity mismatch")
+        return (
+            session_dir,
+            runtime_dir,
+            home_dir,
+            control_sock,
+            control_pin,
+            preview_sock,
+            preview_pin,
+        )
+    except BaseException:
+        for fd in rec_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for pin_obj in (control_pin, preview_pin):
+            if pin_obj is not None:
+                pin_obj.close()
+        for sock_obj in (control_sock, preview_sock):
+            if sock_obj is not None:
+                try:
+                    sock_obj.close()
+                except OSError:
+                    pass
+        for dir_obj in (home_dir, runtime_dir, session_dir):
+            if dir_obj is not None:
+                dir_obj.close()
+        raise
 
 
 def main(latch: SignalLatch | None = None) -> int:
     ensure_default_sigchld()
     own_latch = latch is None
     active_latch = SignalLatch().install() if latch is None else latch
+    eof_monitor: EofMonitor | None = None
+
+    def _attach_eof(mon: EofMonitor) -> None:
+        nonlocal eof_monitor
+        eof_monitor = mon
+
     try:
-        return _main_with_latch(active_latch)
+        return _main_with_latch(active_latch, register_eof_monitor=_attach_eof)
     finally:
+        if eof_monitor is not None:
+            eof_monitor.close()
         if own_latch:
             active_latch.close()
 
 
-def _main_with_latch(latch: SignalLatch) -> int:
+def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
     raw_scope_boot = os.environ.pop(SCOPE_BOOT_ENV, None)
     parser = argparse.ArgumentParser(
         usage=(
@@ -926,7 +2169,7 @@ def _main_with_latch(latch: SignalLatch) -> int:
             "[--mcp /ABS/PATH/TO/CUA [--max-side PIXELS] | -- PROGRAM [ARG...]]"
         )
     )
-    parser.add_argument("directory", type=Path)
+    parser.add_argument("directory", nargs="?", type=Path, default=None)
     parser.add_argument("--size", default="1280x720")
     parser.add_argument("--tablet", action="store_true", help="enable the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="enable a private X11 display")
@@ -934,6 +2177,8 @@ def _main_with_latch(latch: SignalLatch) -> int:
     parser.add_argument("--memory-swap-max", help="optional cgroup v2 MemorySwapMax cap (0, MiB or GiB)")
     parser.add_argument("--mcp", type=Path, help="supervise `cua --private DIR mcp` on stdio")
     parser.add_argument("--max-side", type=int, help="forward --max-side to `cua mcp`")
+    parser.add_argument("--lazy-session", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--exit-on-stdin-eof", action="store_true", help=argparse.SUPPRESS)
     if "--" in sys.argv:
         split = sys.argv.index("--")
         if split == len(sys.argv) - 1:
@@ -943,6 +2188,19 @@ def _main_with_latch(latch: SignalLatch) -> int:
     else:
         args = parser.parse_args(sys.argv[1:])
         app_argv = None
+
+    if args.lazy_session:
+        if not args.exit_on_stdin_eof:
+            parser.error("--lazy-session requires --exit-on-stdin-eof")
+        if args.directory is not None:
+            parser.error("--lazy-session does not accept a positional session directory")
+        if args.mcp is not None or app_argv is not None:
+            parser.error("--lazy-session cannot be combined with --mcp or -- PROGRAM")
+    elif args.directory is None:
+        parser.error("the following arguments are required: directory")
+
+    if args.exit_on_stdin_eof and args.mcp is not None:
+        parser.error("cannot combine --exit-on-stdin-eof with --mcp")
     if args.mcp is not None and app_argv is not None:
         parser.error("cannot combine --mcp with -- PROGRAM")
     if args.max_side is not None:
@@ -967,336 +2225,602 @@ def _main_with_latch(latch: SignalLatch) -> int:
         except ValueError as error:
             parser.error(str(error))
 
-    width, height = map(int, args.size.lower().split("x"))
+    try:
+        parts = args.size.lower().split("x")
+        if len(parts) != 2 or not all(p.isascii() and p.isdigit() for p in parts):
+            raise ValueError("invalid size")
+        width, height = int(parts[0]), int(parts[1])
+    except ValueError:
+        parser.error("expected --size WIDTHxHEIGHT")
     if not (160 <= width <= 4096 and 120 <= height <= 4096):
         parser.error("size outside 160x120..4096x4096")
 
-    if max_parsed is not None and raw_scope_boot is None:
-        return supervise_scoped_launch(
-            args.directory,
-            max_parsed[0],
-            max_parsed[1],
-            swap_parsed[0] if swap_parsed is not None else None,
-            swap_parsed[1] if swap_parsed is not None else None,
-            latch=latch,
-        )
+    scope_boot: dict | None = json.loads(raw_scope_boot) if raw_scope_boot is not None else None
+    is_lazy_relay_inner = bool(scope_boot and scope_boot.get("mode") == "lazy_relay")
 
-    scope_boot: dict | None = None
-    scope_unit: str | None = None
-    if raw_scope_boot is not None:
-        scope_boot = json.loads(raw_scope_boot)
-        scope_unit = scope_boot["unit"]
-        cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
-        proc_root = Path(os.environ.get("_KMSCUA_TEST_PROC_ROOT", "/proc"))
-        _rel, eff_max, eff_swap = verify_scope_limits(
-            scope_unit,
-            int(scope_boot["max_bytes"]),
-            scope_boot["swap_bytes"],
-            proc_root=proc_root,
-            cgroup_root=cgroup_root,
-        )
-        raise_oom_score_adj(300)
-        swap_note = f", memory.swap.max={eff_swap}" if eff_swap is not None else ""
-        print(
-            f"private desktop: scope {scope_unit} verified (memory.max={eff_max}{swap_note})",
-            file=sys.stderr,
-        )
-    os.umask(0o077)
-    try:
-        session_dir = open_session_dir(args.directory, create=True, lock=True)
-    except ValueError as error:
-        parser.error(str(error))
-
-    mcp_stdio: tuple[int, int] | None = None
-    if mcp_exe is not None:
-        in_fd = os.dup(0)
-        out_fd = os.dup(1)
-        os.set_inheritable(in_fd, False)
-        os.set_inheritable(out_fd, False)
-        mcp_stdio = (in_fd, out_fd)
+    # Privately capture lifetime stdin FD 0 and lazy readiness stdout FD 1 BEFORE any allocation
+    # or child launch so no guest or helper ever inherits them.
+    ready_fd = -1
+    inner_relay_sock: socket.socket | None = None
+    if args.exit_on_stdin_eof:
+        try:
+            st0 = os.fstat(0)
+        except OSError as error:
+            parser.error(f"cannot inspect stdin for --exit-on-stdin-eof: {error}")
+        if not (stat.S_ISFIFO(st0.st_mode) or stat.S_ISSOCK(st0.st_mode)):
+            parser.error("--exit-on-stdin-eof requires a pipe or Unix socket on stdin")
+        dup0 = os.dup(0)
+        os.set_inheritable(dup0, False)
         devnull = os.open(os.devnull, os.O_RDONLY)
         try:
             os.dup2(devnull, 0)
         finally:
             os.close(devnull)
-        sys.stdout.flush()
-        os.dup2(2, 1)
-        sys.stdout = sys.stderr
 
-    with ExitStack() as resources:
-        if mcp_stdio is not None:
+        if args.lazy_session and not is_lazy_relay_inner:
+            ready_fd = os.dup(1)
+            os.set_inheritable(ready_fd, False)
+            sys.stdout.flush()
+            os.dup2(2, 1)
+            sys.stdout = sys.stderr
 
-            def _close_unused_mcp_stdio():
-                nonlocal mcp_stdio
-                if mcp_stdio is not None:
-                    for fd in mcp_stdio:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                    mcp_stdio = None
+        if not isinstance(sys.stderr, _SafeStderr):
+            sys.stderr = _SafeStderr(sys.stderr)
+            if args.lazy_session:
+                sys.stdout = sys.stderr
 
-            resources.callback(_close_unused_mcp_stdio)
-        resources.callback(session_dir.remove_empty_if_created)
-        if scope_boot is not None:
-            publish_and_wait_scope_ack(
-                session_dir,
-                token=scope_boot["token"],
-                unit=scope_boot["unit"],
-            )
-        server, control_pin = bind_pinned_socket(session_dir, "control.sock")
-        resources.enter_context(server)
-        resources.callback(control_pin.unlink_if_same)
-        preview, preview_pin = bind_pinned_socket(session_dir, "preview.sock")
-        resources.enter_context(preview)
-        resources.callback(preview_pin.unlink_if_same)
-        runtime_dir, home_dir = allocate_runtime_and_home()
-        resources.callback(runtime_dir.remove_tree_if_same)
-        resources.callback(home_dir.remove_tree_if_same)
-        runtime = runtime_dir.path
-        local = Path(__file__).resolve().parent / ".deps/usr"
-        env = build_guest_env(runtime=runtime, home=home_dir.path, local_deps=local)
-        for tool in ("sway", "swaymsg", "grim", "wtype", "dbus-daemon"):
-            if not shutil.which(tool, path=env["PATH"]):
-                parser.error(f"missing {tool} in PATH")
+        if is_lazy_relay_inner:
+            # Keep handshake and EOF monitoring split until the SEQPACKET handshake finishes!
+            inner_relay_sock = socket.socket(fileno=dup0)
+        else:
+            mon = EofMonitor(dup0, latch, close_watch_fd=True)
+            if register_eof_monitor is not None:
+                register_eof_monitor(mon)
 
-        def spawn_group(*cmd, child_env=env, pass_fds=()):
-            proc = subprocess.Popen(
-                cmd,
-                env=child_env,
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                pass_fds=pass_fds,
-            )
-            return ManagedGroup(proc)
-
-        if args.xwayland and not shutil.which("Xwayland", path=env["PATH"]):
-            parser.error("missing Xwayland in PATH")
-        app_id = scope_boot["id"] if scope_boot is not None else new_app_id()
-        config = runtime / "sway.conf"
-        config.write_text(
-            f"xwayland {'force' if args.xwayland else 'disable'}\nswaybg_command -\ndefault_border none\n"
-            f"output HEADLESS-1 mode {width}x{height} pos 0 0 scale 1\n"
-        )
-        sway: ManagedGroup | None = None
-        bus: ManagedGroup | None = None
-        app: ManagedGroup | None = None
-        preview_srv: PreviewServer | None = None
-        exit_rc = 0
-        startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
-        if startup_hold_file:
-            hold_until = time.monotonic() + 3.0
-            while os.path.exists(startup_hold_file) and time.monotonic() < hold_until:
-                readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
-                if readable:
-                    latch.drain_wake()
-        try:
-            if latch.first_signal is not None:
-                exit_rc = 128 + latch.first_signal
-                return exit_rc
-            tablet = None
-            if args.tablet:
-                helper = local.parent / "tablet.so"
-                if not helper.is_file():
-                    parser.error("run private-desktop/build-tablet before using --tablet")
-                channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-                resources.enter_context(channel)
-                with child:
-                    fd = child.fileno()
-                    sway = spawn_group(
-                        "sway",
-                        "--unsupported-gpu",
-                        "-c",
-                        str(config),
-                        pass_fds=(fd,),
-                        child_env=dict(env, LD_PRELOAD=str(helper), KMSCUA_TABLET_FD=str(fd)),
-                    )
-                tablet = Tablet(channel, width, height)
-            else:
-                sway = spawn_group("sway", "--unsupported-gpu", "-c", str(config))
-            ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
-            bus_config = runtime / "bus.conf"
-            bus_config.write_text(BUS.format(address=env["DBUS_SESSION_BUS_ADDRESS"]))
-            bus = spawn_group("dbus-daemon", "--nofork", f"--config-file={bus_config}")
-
-            startup_deadline = time.monotonic() + 8.0
-            displays: list[Path] = []
-            while time.monotonic() < startup_deadline:
-                if latch.first_signal is not None:
-                    exit_rc = 128 + latch.first_signal
-                    return exit_rc
-                if sway.exited_status() is not None or bus.exited_status() is not None:
-                    raise RuntimeError("private compositor or session bus failed at startup")
-                displays = [p for p in runtime.glob("wayland-*") if p.is_socket()]
-                if len(displays) == 1 and ipc.is_socket() and (runtime / "bus").is_socket():
-                    probe_deadline = min(startup_deadline, time.monotonic() + 0.5)
-                    try:
-                        check_geometry(str(ipc), width, height, deadline=probe_deadline)
-                        break
-                    except (OSError, RuntimeError, ValueError, struct.error):
-                        pass
-                wait_s = min(0.02, max(0.005, startup_deadline - time.monotonic()))
-                readable, _, _ = select.select([latch.wake_fd], [], [], wait_s)
-                if readable:
-                    latch.drain_wake()
-            else:
-                if latch.first_signal is not None:
-                    exit_rc = 128 + latch.first_signal
-                    return exit_rc
-                raise RuntimeError("private compositor startup timeout")
-
-            env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
-            pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
-            if args.xwayland:
-                env["DISPLAY"] = xwayland_display(env, runtime)
-                if shutil.which("xdotool", path=env["PATH"]):
-                    subprocess.run(["xdotool", "keyup", "Shift_L"], env=env, timeout=5, check=True)
-                for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
-                    del env[key]
-
-            if latch.first_signal is not None:
-                exit_rc = 128 + latch.first_signal
-                return exit_rc
-
-            app_env_payload = (
-                json.dumps(
-                    {
-                        "v": 1,
-                        "id": app_id,
-                        "runtime": str(runtime),
-                        "home": str(home_dir.path),
-                        "wayland": Path(env["WAYLAND_DISPLAY"]).name,
-                        "sway": Path(env["SWAYSOCK"]).name,
-                        "dbus": "bus",
-                        "display": env.get("DISPLAY"),
-                        "scope": scope_unit,
-                    },
-                    separators=(",", ":"),
-                ).encode()
-                + b"\n"
-            )
-            preview.listen(2)
-            preview_srv = PreviewServer(preview, env)
-            preview_srv.start()
-            server.listen(8)
-
-            if mcp_exe is not None:
-                assert mcp_stdio is not None
-                in_fd, out_fd = mcp_stdio
-                mcp_stdio = None
-                cua_env = {
-                    k: os.environ[k]
-                    for k in ("PATH", "USER", "LANG", "LC_ALL", "TZ", "RUST_LOG")
-                    if k in os.environ
-                }
-                cua_env["HOME"] = str(home_dir.path)
-                cua_env["XDG_RUNTIME_DIR"] = str(runtime)
-                cua_cmd = [str(mcp_exe), "--private", str(session_dir.path), "mcp"]
-                if args.max_side is not None:
-                    cua_cmd.extend(["--max-side", str(args.max_side)])
-                try:
-                    proc = subprocess.Popen(
-                        cua_cmd,
-                        env=cua_env,
-                        stdin=in_fd,
-                        stdout=out_fd,
-                        stderr=2,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                    app = ManagedGroup(proc)
-                finally:
-                    os.close(in_fd)
-                    os.close(out_fd)
-            elif app_argv is not None:
-                guest_env = dict(env, KMSCUA_APP_ID=app_id)
-                app = spawn_group(*app_argv, child_env=guest_env)
-
-            exit_rc = serve(
-                server,
-                env,
-                sway,
-                bus,
-                lambda: app,
-                width,
-                height,
-                tablet,
-                pointer,
-                app_env_payload,
-                latch,
-            )
-            if app is not None and latch.first_signal is None and app.reaped_code is not None:
-                exit_rc = app.reaped_code
-            return exit_rc
-        finally:
-            teardown_deadline = time.monotonic() + 5.0
-            cleanup_ok = True
-            stage_error: BaseException | None = None
-
+    def _close_ready_if_open() -> None:
+        nonlocal ready_fd
+        if ready_fd >= 0:
+            fd, ready_fd = ready_fd, -1
             try:
-                server.close()
+                os.close(fd)
             except OSError:
                 pass
 
-            if preview_srv is not None:
+    try:
+        if max_parsed is not None and scope_boot is None:
+            if args.lazy_session:
+                rfd, ready_fd = ready_fd, -1
+                return supervise_scoped_launch_lazy(
+                    width=width,
+                    height=height,
+                    tablet=args.tablet,
+                    xwayland=args.xwayland,
+                    max_norm=max_parsed[0],
+                    max_bytes=max_parsed[1],
+                    swap_norm=swap_parsed[0] if swap_parsed is not None else None,
+                    swap_bytes=swap_parsed[1] if swap_parsed is not None else None,
+                    ready_fd=rfd,
+                    latch=latch,
+                )
+            assert args.directory is not None
+            return supervise_scoped_launch(
+                args.directory,
+                max_parsed[0],
+                max_parsed[1],
+                swap_parsed[0] if swap_parsed is not None else None,
+                swap_parsed[1] if swap_parsed is not None else None,
+                latch=latch,
+                forward_eof=args.exit_on_stdin_eof,
+            )
+
+        cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
+        proc_root = Path(os.environ.get("_KMSCUA_TEST_PROC_ROOT", "/proc"))
+        scope_unit: str | None = None
+        if scope_boot is not None:
+            scope_unit = scope_boot["unit"]
+            _rel, eff_max, eff_swap = verify_scope_limits(
+                scope_unit,
+                int(scope_boot["max_bytes"]),
+                scope_boot["swap_bytes"],
+                proc_root=proc_root,
+                cgroup_root=cgroup_root,
+            )
+            raise_oom_score_adj(300)
+            swap_note = f", memory.swap.max={eff_swap}" if eff_swap is not None else ""
+            _diag(f"private desktop: scope {scope_unit} verified (memory.max={eff_max}{swap_note})")
+
+        local = Path(__file__).resolve().parent / ".deps/usr"
+        try:
+            validate_local_deps_usr(local)
+            if args.tablet:
+                validate_tablet_preload(local.parent / "tablet.so")
+        except ValueError as error:
+            parser.error(str(error))
+
+        if args.lazy_session:
+            require_working_pidfd(proc_root=proc_root)
+
+        _maybe_test_barrier("pre_alloc", latch)
+        if latch.stopping():
+            return latch.stop_exit_code()
+
+        os.umask(0o077)
+        mcp_stdio: tuple[int, int] | None = None
+        if mcp_exe is not None:
+            in_fd = os.dup(0)
+            out_fd = os.dup(1)
+            os.set_inheritable(in_fd, False)
+            os.set_inheritable(out_fd, False)
+            mcp_stdio = (in_fd, out_fd)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            try:
+                os.dup2(devnull, 0)
+            finally:
+                os.close(devnull)
+            sys.stdout.flush()
+            os.dup2(2, 1)
+            sys.stdout = sys.stderr
+
+        fs_failures: list[str] = []
+
+        def _track_fs(label: str, fn) -> None:
+            try:
+                if fn() is False:
+                    fs_failures.append(label)
+            except BaseException as err:
+                fs_failures.append(f"{label} ({err})")
+
+        with _CheckedExitStack(strict=args.lazy_session, failures=fs_failures) as resources:
+            if inner_relay_sock is not None:
+                resources.enter_context(inner_relay_sock)
+            if mcp_stdio is not None:
+
+                def _close_unused_mcp_stdio():
+                    nonlocal mcp_stdio
+                    if mcp_stdio is not None:
+                        for fd in mcp_stdio:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                        mcp_stdio = None
+
+                resources.callback(_close_unused_mcp_stdio)
+
+            control_pin: PinnedSocket | None = None
+            if is_lazy_relay_inner:
+                assert inner_relay_sock is not None and scope_boot is not None
                 try:
-                    if not preview_srv.stop(min(teardown_deadline, time.monotonic() + 1.5)):
-                        cleanup_ok = False
-                except BaseException as err:
-                    cleanup_ok = False
-                    stage_error = stage_error or err
+                    (
+                        session_dir,
+                        runtime_dir,
+                        home_dir,
+                        server,
+                        control_pin,
+                        preview,
+                        preview_pin,
+                    ) = _receive_lazy_relay_handles(
+                        inner_relay_sock,
+                        token=scope_boot["token"],
+                        unit=scope_boot["unit"],
+                        latch=latch,
+                    )
+                except AbortedBySignal:
+                    return latch.stop_exit_code()
+                resources.callback(session_dir.close)
+                resources.callback(runtime_dir.close)
+                resources.callback(home_dir.close)
+                resources.callback(control_pin.close)
+                resources.callback(preview_pin.close)
+                resources.enter_context(server)
+                resources.enter_context(preview)
+                # Handshake is complete: arm inner EOF monitor on a duplicate of the relay FD!
+                relay_watch_fd = os.dup(inner_relay_sock.fileno())
+                os.set_inheritable(relay_watch_fd, False)
+                mon = EofMonitor(relay_watch_fd, latch, close_watch_fd=True)
+                if register_eof_monitor is not None:
+                    register_eof_monitor(mon)
             else:
+                if args.lazy_session:
+                    session_dir = allocate_lazy_session_dir()
+                else:
+                    assert args.directory is not None
+                    try:
+                        session_dir = open_session_dir(args.directory, create=True, lock=True)
+                    except ValueError as error:
+                        parser.error(str(error))
+                resources.callback(_track_fs, "session_dir", session_dir.remove_empty_if_created)
+                if scope_boot is not None:
+                    publish_and_wait_scope_ack(
+                        session_dir,
+                        token=scope_boot["token"],
+                        unit=scope_boot["unit"],
+                    )
+                server, control_pin = bind_pinned_socket(session_dir, "control.sock")
+                resources.enter_context(server)
+                resources.callback(_track_fs, "control.sock", control_pin.unlink_if_same)
+                preview, preview_pin = bind_pinned_socket(session_dir, "preview.sock")
+                resources.enter_context(preview)
+                resources.callback(_track_fs, "preview.sock", preview_pin.unlink_if_same)
+                runtime_dir, home_dir = allocate_runtime_and_home()
+                resources.callback(_track_fs, "runtime_dir", runtime_dir.remove_tree_if_same)
+                resources.callback(_track_fs, "home_dir", home_dir.remove_tree_if_same)
+
+            _maybe_test_barrier("post_alloc", latch)
+            if latch.stopping():
+                return latch.stop_exit_code()
+
+            runtime = runtime_dir.path
+            app_id = scope_boot["id"] if scope_boot is not None else new_app_id()
+            # Give infrastructure descendants session markers (`KMSCUA_APP_ID` + `XDG_RUNTIME_DIR`)
+            # while excluding managed leaders from pre-infra sweeps and rescanning after infra stop.
+            env = build_guest_env(
+                runtime=runtime,
+                home=home_dir.path,
+                local_deps=local,
+                app_id=app_id,
+            )
+            for tool in ("sway", "swaymsg", "grim", "wtype", "dbus-daemon"):
+                if not shutil.which(tool, path=env["PATH"]):
+                    parser.error(f"missing {tool} in PATH")
+
+            def spawn_group(*cmd, child_env=env, pass_fds=()):
+                proc = subprocess.Popen(
+                    cmd,
+                    env=child_env,
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    pass_fds=pass_fds,
+                )
+                return ManagedGroup(proc)
+
+            if args.xwayland and not shutil.which("Xwayland", path=env["PATH"]):
+                parser.error("missing Xwayland in PATH")
+            config = runtime / "sway.conf"
+            config.write_text(
+                f"xwayland {'force' if args.xwayland else 'disable'}\nswaybg_command -\ndefault_border none\n"
+                f"output HEADLESS-1 mode {width}x{height} pos 0 0 scale 1\n"
+            )
+            sway: ManagedGroup | None = None
+            bus: ManagedGroup | None = None
+            app: ManagedGroup | None = None
+            preview_srv: PreviewServer | None = None
+            registered_runs = RegisteredRuns() if args.lazy_session else None
+            exit_rc = 0
+            startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
+            if startup_hold_file:
+                hold_until = time.monotonic() + 3.0
+                while (
+                    os.path.exists(startup_hold_file)
+                    and time.monotonic() < hold_until
+                    and not latch.stopping()
+                ):
+                    readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
+                    if readable:
+                        latch.drain_wake()
+            _maybe_test_barrier("pre_sway", latch)
+            try:
+                if latch.stopping():
+                    exit_rc = latch.stop_exit_code()
+                    return exit_rc
+                tablet = None
+                if args.tablet:
+                    helper = validate_tablet_preload(local.parent / "tablet.so")
+                    channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                    resources.enter_context(channel)
+                    with child:
+                        fd = child.fileno()
+                        sway = spawn_group(
+                            "sway",
+                            "--unsupported-gpu",
+                            "-c",
+                            str(config),
+                            pass_fds=(fd,),
+                            child_env=dict(env, LD_PRELOAD=str(helper), KMSCUA_TABLET_FD=str(fd)),
+                        )
+                    if latch.stopping():
+                        return latch.stop_exit_code()
+                    tablet = Tablet(
+                        channel,
+                        width,
+                        height,
+                        stop_fd=latch.wake_fd,
+                        stop_check=latch.stopping,
+                    )
+                else:
+                    sway = spawn_group("sway", "--unsupported-gpu", "-c", str(config))
+                if latch.stopping():
+                    return latch.stop_exit_code()
+                ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+                bus_config = runtime / "bus.conf"
+                bus_config.write_text(BUS.format(address=env["DBUS_SESSION_BUS_ADDRESS"]))
+                bus = spawn_group("dbus-daemon", "--nofork", f"--config-file={bus_config}")
+
+                startup_deadline = time.monotonic() + 8.0
+                displays: list[Path] = []
+                while time.monotonic() < startup_deadline:
+                    if latch.stopping():
+                        return latch.stop_exit_code()
+                    if sway.exited_status() is not None or bus.exited_status() is not None:
+                        raise RuntimeError("private compositor or session bus failed at startup")
+                    displays = [p for p in runtime.glob("wayland-*") if p.is_socket()]
+                    if len(displays) == 1 and ipc.is_socket() and (runtime / "bus").is_socket():
+                        probe_deadline = min(startup_deadline, time.monotonic() + 0.5)
+                        try:
+                            check_geometry(
+                                str(ipc),
+                                width,
+                                height,
+                                deadline=probe_deadline,
+                                stop_fd=latch.wake_fd,
+                                stop_check=latch.stopping,
+                            )
+                            break
+                        except (OSError, RuntimeError, ValueError, struct.error):
+                            if latch.stopping():
+                                return latch.stop_exit_code()
+                    wait_s = min(0.02, max(0.005, startup_deadline - time.monotonic()))
+                    readable, _, _ = select.select([latch.wake_fd], [], [], wait_s)
+                    if readable:
+                        latch.drain_wake()
+                else:
+                    if latch.stopping():
+                        return latch.stop_exit_code()
+                    raise RuntimeError("private compositor startup timeout")
+
+                _maybe_test_barrier("post_sway", latch)
+                if latch.stopping():
+                    return latch.stop_exit_code()
+
+                env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
+                pointer = Pointer(
+                    env["WAYLAND_DISPLAY"],
+                    width,
+                    height,
+                    stop_fd=latch.wake_fd,
+                    stop_check=latch.stopping,
+                )
+                if args.xwayland:
+                    try:
+                        env["DISPLAY"] = xwayland_display(env, runtime, latch=latch)
+                        xdotool_bin = shutil.which("xdotool", path=env["PATH"])
+                        if xdotool_bin:
+                            _run_interruptible(
+                                [xdotool_bin, "keyup", "Shift_L"],
+                                env=env,
+                                timeout=5.0,
+                                latch=latch,
+                            )
+                    except AbortedBySignal:
+                        return latch.stop_exit_code()
+                    for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
+                        env.pop(key, None)
+
+                if latch.stopping():
+                    return latch.stop_exit_code()
+
+                app_env_payload = (
+                    json.dumps(
+                        {
+                            "v": 1,
+                            "id": app_id,
+                            "runtime": str(runtime),
+                            "home": str(home_dir.path),
+                            "wayland": Path(env["WAYLAND_DISPLAY"]).name,
+                            "sway": Path(env["SWAYSOCK"]).name,
+                            "dbus": "bus",
+                            "display": env.get("DISPLAY"),
+                            "scope": scope_unit,
+                        },
+                        separators=(",", ":"),
+                    ).encode()
+                    + b"\n"
+                )
+                preview.listen(2)
+                preview_srv = PreviewServer(preview, env)
+                preview_srv.start()
+                server.listen(8)
+
+                _maybe_test_barrier("pre_ready", latch)
+                if latch.stopping():
+                    return latch.stop_exit_code()
+
+                if args.lazy_session:
+                    if control_pin is not None:
+                        c_dev, c_ino = control_pin.dev, control_pin.ino
+                    else:
+                        cst = os.fstat(server.fileno())
+                        c_dev, c_ino = cst.st_dev, cst.st_ino
+                    ready_line = _build_ready_line(
+                        session_dir=session_dir,
+                        control_dev=c_dev,
+                        control_ino=c_ino,
+                        width=width,
+                        height=height,
+                        tablet=args.tablet,
+                        xwayland=args.xwayland,
+                    )
+                    if is_lazy_relay_inner:
+                        assert inner_relay_sock is not None
+                        try:
+                            _, writable, _ = select.select([], [inner_relay_sock], [], 2.0)
+                            if not writable:
+                                raise TimeoutError("timed out sending lazy readiness on relay")
+                            inner_relay_sock.send(ready_line)
+                        except OSError:
+                            latch.record_eof()
+                            return latch.stop_exit_code()
+                    else:
+                        rfd, ready_fd = ready_fd, -1
+                        if not _write_ready_and_close(rfd, ready_line):
+                            latch.record_eof()
+                            return latch.stop_exit_code()
+
+                if mcp_exe is not None:
+                    assert mcp_stdio is not None
+                    in_fd, out_fd = mcp_stdio
+                    mcp_stdio = None
+                    cua_env = {
+                        k: os.environ[k]
+                        for k in ("PATH", "USER", "LANG", "LC_ALL", "TZ", "RUST_LOG")
+                        if k in os.environ
+                    }
+                    cua_env["HOME"] = str(home_dir.path)
+                    cua_env["XDG_RUNTIME_DIR"] = str(runtime)
+                    cua_cmd = [str(mcp_exe), "--private", str(session_dir.path), "mcp"]
+                    if args.max_side is not None:
+                        cua_cmd.extend(["--max-side", str(args.max_side)])
+                    try:
+                        proc = subprocess.Popen(
+                            cua_cmd,
+                            env=cua_env,
+                            stdin=in_fd,
+                            stdout=out_fd,
+                            stderr=2,
+                            start_new_session=True,
+                            close_fds=True,
+                        )
+                        app = ManagedGroup(proc)
+                    finally:
+                        os.close(in_fd)
+                        os.close(out_fd)
+                elif app_argv is not None:
+                    guest_env = dict(env, KMSCUA_APP_ID=app_id)
+                    app = spawn_group(*app_argv, child_env=guest_env)
+
+                exit_rc = serve(
+                    server,
+                    env,
+                    sway,
+                    bus,
+                    lambda: app,
+                    width,
+                    height,
+                    tablet,
+                    pointer,
+                    app_env_payload,
+                    latch,
+                    lazy_session=args.lazy_session,
+                    registered_runs=registered_runs,
+                    scope_unit=scope_unit,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                )
+                if app is not None and not latch.stopping() and app.reaped_code is not None:
+                    exit_rc = app.reaped_code
+                return exit_rc
+            finally:
+                _close_ready_if_open()
+                teardown_deadline = time.monotonic() + 6.0
+                cleanup_ok = True
+                stage_error: BaseException | None = None
+
                 try:
-                    preview.close()
+                    server.close()
                 except OSError:
                     pass
 
-            if app is not None:
+                if preview_srv is not None:
+                    try:
+                        if not preview_srv.stop(min(teardown_deadline, time.monotonic() + 1.5)):
+                            cleanup_ok = False
+                    except BaseException as err:
+                        cleanup_ok = False
+                        stage_error = stage_error or err
+                else:
+                    try:
+                        preview.close()
+                    except OSError:
+                        pass
+
+                if app is not None:
+                    try:
+                        owner_ok = stop_managed_groups(
+                            [app],
+                            grace_s=1.5 if mcp_exe is not None else 1.0,
+                            deadline=teardown_deadline,
+                        )
+                        if not owner_ok or app.lost_ownership:
+                            cleanup_ok = False
+                    except BaseException as err:
+                        cleanup_ok = False
+                        stage_error = stage_error or err
+
+                if registered_runs is not None:
+                    try:
+                        reg_ok = registered_runs.stop_all(
+                            grace_s=0.8,
+                            deadline=min(teardown_deadline, time.monotonic() + 1.6),
+                            proc_root=proc_root,
+                        )
+                        if not reg_ok:
+                            cleanup_ok = False
+                    except BaseException as err:
+                        cleanup_ok = False
+                        stage_error = stage_error or err
+
                 try:
-                    owner_ok = stop_managed_groups(
-                        [app],
-                        grace_s=1.5 if mcp_exe is not None else 1.0,
-                        deadline=teardown_deadline,
+                    infra_pids = {g.pid for g in (sway, bus) if g is not None}
+                    sweep_ok = sweep_session_orphans(
+                        app_id,
+                        runtime,
+                        exclude_pids=infra_pids,
+                        grace_s=0.8,
+                        deadline=min(teardown_deadline, time.monotonic() + 1.8),
+                        proc_root=proc_root,
+                        require_pidfd=args.lazy_session,
                     )
-                    if not owner_ok or app.lost_ownership:
+                    if not sweep_ok:
                         cleanup_ok = False
                 except BaseException as err:
                     cleanup_ok = False
                     stage_error = stage_error or err
 
-            try:
-                infra_pids = {g.pid for g in (sway, bus) if g is not None}
-                sweep_ok = sweep_session_orphans(
-                    app_id,
-                    runtime,
-                    exclude_pids=infra_pids,
-                    grace_s=1.0,
-                    deadline=min(teardown_deadline, time.monotonic() + 2.0),
-                )
-                if not sweep_ok:
+                try:
+                    infra = [g for g in (sway, bus) if g is not None]
+                    infra_ok = stop_managed_groups(infra, grace_s=0.8, deadline=teardown_deadline)
+                    if not infra_ok:
+                        cleanup_ok = False
+                except BaseException as err:
                     cleanup_ok = False
-            except BaseException as err:
-                cleanup_ok = False
-                stage_error = stage_error or err
+                    stage_error = stage_error or err
 
-            try:
-                infra = [g for g in (sway, bus) if g is not None]
-                infra_ok = stop_managed_groups(infra, grace_s=1.0, deadline=teardown_deadline)
-                if not infra_ok:
+                # Final rescan after Sway/Xwayland and D-Bus leaders exit so any marked
+                # infrastructure descendants or late forks are revalidated and reaped.
+                try:
+                    rescan_ok = sweep_session_orphans(
+                        app_id,
+                        runtime,
+                        exclude_pids=set(),
+                        grace_s=0.2,
+                        deadline=min(teardown_deadline, time.monotonic() + 0.8),
+                        proc_root=proc_root,
+                        require_pidfd=args.lazy_session,
+                    )
+                    if not rescan_ok:
+                        cleanup_ok = False
+                except BaseException as err:
                     cleanup_ok = False
-            except BaseException as err:
-                cleanup_ok = False
-                stage_error = stage_error or err
+                    stage_error = stage_error or err
 
-            if sys.exc_info()[0] is None:
-                if stage_error is not None:
-                    raise stage_error
-                if not cleanup_ok:
-                    raise RuntimeError("incomplete private desktop process cleanup")
+                if sys.exc_info()[0] is None:
+                    if stage_error is not None:
+                        raise stage_error
+                    if not cleanup_ok:
+                        raise RuntimeError("incomplete private desktop process cleanup")
+                elif stage_error is not None or not cleanup_ok:
+                    _diag(
+                        f"private desktop: process cleanup incomplete after failure ({stage_error or 'substage returned False'})"
+                    )
+
+        return exit_rc
+    finally:
+        _close_ready_if_open()
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
-        sys.exit(f"private desktop: {error}")
+        _diag(f"private desktop: {error}")
+        sys.exit(1)

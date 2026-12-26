@@ -29,14 +29,28 @@ def parse_stroke(body, width, height):
     return eraser, samples
 
 class Tablet:
-    def __init__(self, channel, width, height):
+    def __init__(self, channel, width, height, *, stop_fd=None, stop_check=None):
         self.channel = channel
         self.width = width
         self.height = height
-        channel.settimeout(5)
+        deadline = time.monotonic() + 5.0
+        while True:
+            if stop_check is not None and stop_check():
+                raise RuntimeError("tablet cancelled: private desktop stopping")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("private tablet initialization timed out")
+            rlist = [channel]
+            if stop_fd is not None and stop_fd >= 0:
+                rlist.append(stop_fd)
+            readable, _, _ = select.select(rlist, [], [], left)
+            if stop_check is not None and stop_check():
+                raise RuntimeError("tablet cancelled: private desktop stopping")
+            if channel in readable:
+                break
+        channel.settimeout(1)
         if channel.recv(256) != b"ready":
             raise RuntimeError("private tablet did not initialize")
-        channel.settimeout(1)
 
     def send(self, event):
         self.channel.sendall(event.encode("ascii"))

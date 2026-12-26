@@ -71,6 +71,17 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
         info = validate_app_env(raw_reply)
         if info["scope"] is not None:
             join_verified_scope(info["scope"], peer_pid, pin)
+
+        raw_info, info_peer = send_request(pin, ["info"], timeout=5.0, max_bytes=1024)
+        if info_peer != peer_pid:
+            raise RuntimeError("private desktop peer changed during launch preparation")
+        try:
+            srv_info = json.loads(raw_info.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"malformed info response: {error}") from error
+        if not isinstance(srv_info, dict):
+            raise ValueError("invalid info response")
+
         local_deps = Path(__file__).resolve().parent / ".deps/usr"
         runtime = info["runtime"]
         guest_env = build_guest_env(
@@ -83,6 +94,12 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
             display=info["display"],
             app_id=info["id"],
         )
+        if srv_info.get("register_run") is True:
+            reg_reply, reg_peer = send_request(
+                pin, ["register-run"], timeout=5.0, max_bytes=64
+            )
+            if reg_peer != peer_pid or reg_reply != b"OK\n":
+                raise RuntimeError("private desktop refused launch registration")
         pin.require_match()
     finally:
         if pin is not None:

@@ -332,6 +332,7 @@ def test(directory, tablet, xwayland):
     check_idle_and_local_run(launch_env, xwayland)
     if not xwayland:
         check_memory_scope(launch_env)
+    check_lazy_lifetime_and_relay(launch_env, xwayland, tablet)
     if cua:
         check_mcp_owner_mode(cua, launch_env, xwayland)
 
@@ -2522,6 +2523,681 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
                 p3.kill()
                 p3.wait()
     print("Passed: --mcp owner mode, stalled preview cleanup, concurrent isolation and crash cleanup")
+
+
+def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
+    from session import (
+        open_pinned_socket,
+        open_session_dir,
+        sweep_session_orphans,
+        validate_local_deps_usr,
+    )
+
+    # 1. Argument, stdin, strict pidfd/procfs, and .deps/usr validation checks.
+    with tempfile.TemporaryDirectory() as td:
+        os.chmod(td, 0o700)
+        dummy_dir = Path(td) / "dummy"
+        for bad_args in (
+            [HERE / "start", "--lazy-session"],
+            [HERE / "start", dummy_dir, "--lazy-session", "--exit-on-stdin-eof"],
+            [HERE / "start", "--lazy-session", "--exit-on-stdin-eof", "--", "true"],
+        ):
+            r = subprocess.run(
+                [sys.executable, "-E", "-s", "-B", *map(str, bad_args)],
+                env=base_env,
+                stdin=subprocess.PIPE,
+                capture_output=True,
+                timeout=5,
+            )
+            assert r.returncode != 0, bad_args
+
+        # /dev/null or regular file on stdin must be rejected upfront for --exit-on-stdin-eof!
+        r_devnull = subprocess.run(
+            [sys.executable, "-E", "-s", "-B", str(HERE / "start"), "--lazy-session", "--exit-on-stdin-eof"],
+            env=base_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+        )
+        assert r_devnull.returncode != 0 and b"pipe or Unix socket" in r_devnull.stderr, r_devnull.stderr
+
+        reg_stdin = Path(td) / "regular.in"
+        reg_stdin.write_text("hi")
+        with reg_stdin.open("rb") as rf:
+            r_reg = subprocess.run(
+                [sys.executable, "-E", "-s", "-B", str(HERE / "start"), "--lazy-session", "--exit-on-stdin-eof"],
+                env=base_env,
+                stdin=rf,
+                capture_output=True,
+                timeout=5,
+            )
+        assert r_reg.returncode != 0 and b"pipe or Unix socket" in r_reg.stderr, r_reg.stderr
+
+        # Strict require_pidfd=True fails closed on missing pidfd, ENOSYS, or unreadable proc_root!
+        fake_proc = Path(td) / "fake-proc"
+        fake_proc.mkdir()
+        pdir = fake_proc / "101"
+        pdir.mkdir()
+        (pdir / "environ").write_bytes(b"KMSCUA_APP_ID=" + b"a" * 32 + b"\0XDG_RUNTIME_DIR=/tmp/r\0")
+        (pdir / "stat").write_bytes(b"101 (c) S 1 101 101 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555 0 0")
+        assert not sweep_session_orphans(
+            "a" * 32,
+            Path("/tmp/r"),
+            proc_root=fake_proc,
+            pidfd_open=None,
+            pidfd_send=None,
+            require_pidfd=True,
+        )
+        assert not sweep_session_orphans(
+            "a" * 32,
+            Path("/tmp/r"),
+            proc_root=fake_proc,
+            pidfd_open=lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSYS, "blocked")),
+            pidfd_send=lambda *_: None,
+            require_pidfd=True,
+        )
+        assert not sweep_session_orphans(
+            "a" * 32,
+            Path("/tmp/r"),
+            proc_root=Path(td) / "nonexistent-proc",
+            require_pidfd=True,
+        )
+
+        # Unsafe .deps/usr symlink targeting a world-writable directory is rejected!
+        unsafe_target = Path(td) / "world-writable-usr"
+        unsafe_target.mkdir(mode=0o777)
+        os.chmod(unsafe_target, 0o777)
+        fake_helper = Path(td) / "helper"
+        (fake_helper / ".deps").mkdir(parents=True, mode=0o755)
+        (fake_helper / ".deps" / "usr").symlink_to(unsafe_target)
+        try:
+            validate_local_deps_usr(fake_helper / ".deps" / "usr")
+        except ValueError as verr:
+            assert "writable" in str(verr), verr
+        else:
+            raise AssertionError("accepted world-writable .deps/usr target!")
+
+    # 2. Pipe EOF (and unexpected bytes) at every startup barrier + EPIPE on readiness + broken stderr!
+    def _snapshot_auto_dirs(xdg_dir: Path) -> set[Path]:
+        items = set(xdg_dir.glob("cua-*")) | set(Path("/tmp").glob("cua-home-*")) | set(Path("/tmp").glob("cua-rt-*")) | set(Path("/tmp").glob("cua-s-*"))
+        return items
+
+    with tempfile.TemporaryDirectory() as xdg_td, tempfile.TemporaryDirectory() as b_td:
+        os.chmod(xdg_td, 0o700)
+        xdg_path = Path(xdg_td)
+        barrier_env = dict(base_env, XDG_RUNTIME_DIR=xdg_td, _KMSCUA_TEST_BARRIER_DIR=b_td)
+        lazy_flags = ["--lazy-session", "--exit-on-stdin-eof", "--size", "640x480"]
+        if xwayland:
+            lazy_flags.append("--xwayland")
+        if tablet:
+            lazy_flags.append("--tablet")
+
+        for idx, stage in enumerate(("pre_alloc", "post_alloc", "pre_sway", "post_sway", "pre_ready")):
+            before_dirs = _snapshot_auto_dirs(xdg_path)
+            hold_f = Path(b_td) / f"{stage}.hold"
+            reached_f = Path(b_td) / f"{stage}.reached"
+            reached_f.unlink(missing_ok=True)
+            hold_f.write_text("hold")
+            proc = subprocess.Popen(
+                [sys.executable, "-E", "-s", "-B", str(HERE / "start"), *lazy_flags],
+                env=dict(barrier_env, _KMSCUA_TEST_BARRIER_STAGE=stage),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                until = time.monotonic() + 10.0
+                while not reached_f.is_file():
+                    assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                    assert time.monotonic() < until, f"timed out waiting for barrier {stage}"
+                    time.sleep(0.01)
+                assert proc.stdin is not None and proc.stdout is not None
+                # Alternate between clean pipe EOF and unexpected bytes on stdin!
+                if idx % 2 == 1:
+                    proc.stdin.write(b"X")
+                    proc.stdin.flush()
+                else:
+                    proc.stdin.close()
+                rc = proc.wait(timeout=8.0)
+                out_bytes = proc.stdout.read()
+                assert rc == 0, f"barrier {stage} exited {rc}: {proc.stderr.read() if proc.stderr else b''}"
+                assert out_bytes == b"", f"premature READY bytes at {stage}: {out_bytes!r}"
+            finally:
+                hold_f.unlink(missing_ok=True)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            leaked = _snapshot_auto_dirs(xdg_path) - before_dirs
+            assert not leaked, f"barrier {stage} leaked paths: {leaked}"
+
+        # Readiness EPIPE (closing stdout reader before pre_ready releases) + broken stderr pipe
+        # both exit 0 cleanly with zero leaked directories!
+        before_epipe = _snapshot_auto_dirs(xdg_path)
+        hold_r = Path(b_td) / "pre_ready.hold"
+        reached_r = Path(b_td) / "pre_ready.reached"
+        reached_r.unlink(missing_ok=True)
+        hold_r.write_text("hold")
+        proc_ep = subprocess.Popen(
+            [sys.executable, "-E", "-s", "-B", str(HERE / "start"), *lazy_flags],
+            env=dict(barrier_env, _KMSCUA_TEST_BARRIER_STAGE="pre_ready"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            until = time.monotonic() + 10.0
+            while not reached_r.is_file():
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            assert proc_ep.stdout is not None and proc_ep.stderr is not None
+            proc_ep.stdout.close()
+            proc_ep.stderr.close()
+            hold_r.unlink(missing_ok=True)
+            assert proc_ep.wait(timeout=8.0) == 0
+        finally:
+            hold_r.unlink(missing_ok=True)
+            if proc_ep.poll() is None:
+                proc_ep.kill()
+                proc_ep.wait()
+        assert not (_snapshot_auto_dirs(xdg_path) - before_epipe), "readiness EPIPE leaked paths!"
+
+    # 3. Live uncapped `--lazy-session --exit-on-stdin-eof` with READY verification, late-exec
+    # `register-run` pause race, fragmented request, stalled preview, pen stroke (if tablet),
+    # detached marked grandchild, bystander survival, and non-empty session_dir failure reporting!
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        with tempfile.TemporaryDirectory() as xdg_td:
+            os.chmod(xdg_td, 0o700)
+            env_live = dict(base_env, XDG_RUNTIME_DIR=xdg_td)
+            lazy_flags = ["--lazy-session", "--exit-on-stdin-eof", "--size", "640x480"]
+            if xwayland:
+                lazy_flags.append("--xwayland")
+            if tablet:
+                lazy_flags.append("--tablet")
+            proc = subprocess.Popen(
+                [sys.executable, "-E", "-s", "-B", str(HERE / "start"), *lazy_flags],
+                env=env_live,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            paused_reg_proc = None
+            frag_sock = None
+            pen_sock = None
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                assert select.select([proc.stdout], [], [], 15.0)[0], "timed out waiting for READY line"
+                ready_raw = proc.stdout.readline()
+                assert ready_raw.endswith(b"\n") and len(ready_raw) <= 4096
+                # Readiness FD MUST close immediately after the single READY line!
+                assert proc.stdout.read() == b"", "readiness channel remained open or emitted extra bytes!"
+                ready = json.loads(ready_raw.decode("utf-8"))
+                assert ready["v"] == 1
+                assert (ready["width"], ready["height"]) == (640, 480)
+                assert ready["tablet"] is bool(tablet) and ready["xwayland"] is bool(xwayland)
+                sdir = Path(ready["dir"])
+                st_dir = os.lstat(sdir)
+                st_ctrl = os.lstat(sdir / "control.sock")
+                assert (st_dir.st_dev, st_dir.st_ino) == (ready["dir_dev"], ready["dir_ino"])
+                assert (st_ctrl.st_dev, st_ctrl.st_ino) == (ready["control_dev"], ready["control_ino"])
+
+                info = json.loads(subprocess.check_output([HERE / "control", sdir, "info"], timeout=5))
+                assert info.get("register_run") is True, info
+                app_env = json.loads(subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5))
+                runtime_path = Path(app_env["runtime"])
+                home_path = Path(app_env["home"])
+                sway_pid = int(app_env["sway"].split(".")[2])
+
+                # 3a. Late-exec race: simulate a `control run` peer that registers via `register-run`
+                # and then pauses BEFORE setting KMSCUA_APP_ID / calling execvpe!
+                reg_ready_file = Path(xdg_td) / "paused-reg.pid"
+                late_exec_code = (
+                    "import json, pathlib, socket, sys, time\n"
+                    f"sys.path.insert(0, {str(HERE)!r})\n"
+                    "from session import open_session_dir, open_pinned_socket\n"
+                    "sd = open_session_dir(pathlib.Path(sys.argv[1]), create=False, lock=False)\n"
+                    "pin = open_pinned_socket(sd, 'control.sock')\n"
+                    "cli, _ = pin.connect(timeout=5.0)\n"
+                    "with cli:\n"
+                    "    cli.sendall(b'[\"register-run\"]')\n"
+                    "    cli.shutdown(socket.SHUT_WR)\n"
+                    "    assert cli.recv(64) == b'+OK\\n'\n"
+                    "pin.close(); sd.close()\n"
+                    "pathlib.Path(sys.argv[2]).write_text(str(__import__('os').getpid()))\n"
+                    "time.sleep(30)\n"
+                )
+                paused_reg_proc = subprocess.Popen(
+                    [sys.executable, "-E", "-s", "-B", "-c", late_exec_code, str(sdir), str(reg_ready_file)],
+                    start_new_session=True,
+                )
+                until = time.monotonic() + 4.0
+                while not reg_ready_file.is_file() or not reg_ready_file.read_text().strip():
+                    assert time.monotonic() < until, "late-exec peer never registered"
+                    time.sleep(0.01)
+                paused_reg_pid = int(reg_ready_file.read_text().strip())
+
+                # 3b. Real `control DIR run --` spawning a detached double-forked marked grandchild:
+                orphan_pid_file = Path(xdg_td) / "lazy-orphan.pid"
+                detach_code = (
+                    "import os, time\n"
+                    "if os.fork() == 0:\n"
+                    "    os.setsid()\n"
+                    "    if os.fork() == 0:\n"
+                    f"        open({str(orphan_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    "        time.sleep(30)\n"
+                    "    os._exit(0)\n"
+                )
+                subprocess.run(
+                    [HERE / "control", sdir, "run", "--", sys.executable, "-c", detach_code],
+                    check=True,
+                    timeout=10,
+                )
+                until = time.monotonic() + 4.0
+                while not orphan_pid_file.is_file() or not orphan_pid_file.read_text().strip():
+                    assert time.monotonic() < until
+                    time.sleep(0.01)
+                orphan_pid = int(orphan_pid_file.read_text().strip())
+
+                # 3c. Open a fragmented control request (and an active pen stroke if --tablet) right before EOF!
+                frag_sock = socket.socket(socket.AF_UNIX)
+                frag_sock.connect(str(sdir / "control.sock"))
+                frag_sock.sendall(b'["move","10",')
+                if tablet:
+                    pen_sock = socket.socket(socket.AF_UNIX)
+                    pen_sock.connect(str(sdir / "control.sock"))
+                    long_pen = json.dumps(
+                        {"eraser": False, "samples": [[0, 10, 10, 0.5, 0, 0], [8_000_000, 100, 100, 0.8, 0, 0]]}
+                    )
+                    pen_sock.sendall(json.dumps(["pen", long_pen]).encode())
+                    pen_sock.shutdown(socket.SHUT_WR)
+                    time.sleep(0.12)
+
+                t0 = time.monotonic()
+                proc.stdin.close()
+                rc = proc.wait(timeout=10.0)
+                assert rc == 0, f"lazy start exited {rc}: {proc.stderr.read() if proc.stderr else b''}"
+                assert time.monotonic() - t0 < 6.0
+                assert paused_reg_proc.wait(timeout=2.0) != 0, "paused pre-exec peer survived!"
+                assert not Path(f"/proc/{paused_reg_pid}").exists()
+                assert not Path(f"/proc/{orphan_pid}").exists(), "detached orphan survived lazy EOF!"
+                assert not Path(f"/proc/{sway_pid}").exists(), "sway survived lazy EOF!"
+                assert not sdir.exists(), f"auto session_dir {sdir} survived!"
+                assert not runtime_path.exists(), f"runtime_dir {runtime_path} survived!"
+                assert not home_path.exists(), f"home_dir {home_path} survived!"
+                assert bystander.poll() is None, "bystander killed!"
+            finally:
+                for s_obj in (frag_sock, pen_sock):
+                    if s_obj is not None:
+                        s_obj.close()
+                if paused_reg_proc is not None and paused_reg_proc.poll() is None:
+                    paused_reg_proc.kill()
+                    paused_reg_proc.wait()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+            # 3d. Non-empty session_dir check: placing a foreign file inside lazy session_dir causes
+            # `remove_empty_if_created()` to return False, NEVER recursively deletes the foreign file,
+            # and makes lazy `start` exit nonzero!
+            proc_ne = subprocess.Popen(
+                [sys.executable, "-E", "-s", "-B", str(HERE / "start"), "--lazy-session", "--exit-on-stdin-eof", "--size", "640x480"],
+                env=env_live,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            sdir_ne = None
+            try:
+                assert proc_ne.stdout is not None and proc_ne.stdin is not None
+                assert select.select([proc_ne.stdout], [], [], 15.0)[0]
+                ready_ne = json.loads(proc_ne.stdout.readline().decode("utf-8"))
+                sdir_ne = Path(ready_ne["dir"])
+                foreign = sdir_ne / "keep-foreign.txt"
+                foreign.write_text("never-rmtree-session-dir")
+                proc_ne.stdin.close()
+                rc_ne = proc_ne.wait(timeout=8.0)
+                assert rc_ne != 0, "non-empty lazy session_dir must report cleanup failure!"
+                assert foreign.read_text() == "never-rmtree-session-dir", "foreign file inside DIR deleted!"
+            finally:
+                if proc_ne.poll() is None:
+                    proc_ne.kill()
+                    proc_ne.wait()
+                if sdir_ne is not None and sdir_ne.exists():
+                    shutil.rmtree(sdir_ne, ignore_errors=True)
+    finally:
+        bystander.kill()
+        bystander.wait()
+
+    if xwayland:
+        print("Passed: lazy lifetime barriers, READY v1, late-exec pidfd registration and Xwayland EOF teardown")
+        return
+
+    # 4. Capped `--lazy-session --exit-on-stdin-eof --memory-max`: stubbed relay fault tests + live scope!
+    with tempfile.TemporaryDirectory() as td:
+        os.chmod(td, 0o700)
+        td_p = Path(td)
+        fake_cg = td_p / "cg-v2"
+        fake_cg.mkdir()
+        (fake_cg / "cgroup.controllers").write_text("memory pids\n")
+        stop_log = td_p / "systemctl-stops.log"
+        stub_bin = td_p / "stub-bin"
+        stub_bin.mkdir()
+
+        (stub_bin / "systemctl").write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "if 'stop' in sys.argv:\n"
+            f"    open({str(stop_log)!r}, 'a').write(sys.argv[-1] + '\\n')\n"
+            f"    cg = pathlib.Path({str(fake_cg)!r}) / 'user.slice' / sys.argv[-1]\n"
+            "    __import__('shutil').rmtree(cg, ignore_errors=True)\n"
+            "sys.exit(0)\n"
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+
+        # 4a. Unverified relay loss / wrong token / wrong cgroup leaf NEVER calls `systemctl stop`
+        # and leaves zero `cua-*` directories!
+        for mode_case in ("drop_before_verify", "bad_token", "wrong_cgroup"):
+            (stub_bin / "systemd-run").write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, socket, sys\n"
+                "if '--help' in sys.argv:\n"
+                "    print('systemd-run --expand-environment=no')\n"
+                "    sys.exit(0)\n"
+                "boot = json.loads(os.environ['_KMSCUA_SCOPE_BOOT'])\n"
+                f"mode = {mode_case!r}\n"
+                "if mode == 'drop_before_verify':\n"
+                "    sys.exit(2)\n"
+                "pid = os.getpid()\n"
+                f"pdir = pathlib.Path({str(td_p / 'proc-stub')!r}) / str(pid)\n"
+                "pdir.mkdir(parents=True, exist_ok=True)\n"
+                "unit_leaf = 'other.scope' if mode == 'wrong_cgroup' else boot['unit']\n"
+                "(pdir / 'cgroup').write_text('0::/user.slice/' + unit_leaf + '\\n')\n"
+                f"cg = pathlib.Path({str(fake_cg)!r}) / 'user.slice' / unit_leaf\n"
+                "cg.mkdir(parents=True, exist_ok=True)\n"
+                "s = socket.socket(fileno=os.dup(0))\n"
+                "tok = '0000000000000000' if mode == 'bad_token' else boot['token']\n"
+                "s.sendall(json.dumps({'type': 'hello', 'token': tok, 'unit': boot['unit']}).encode())\n"
+                "s.close()\n"
+                "sys.exit(1)\n"
+            )
+            (stub_bin / "systemd-run").chmod(0o755)
+            # Copy self stat into proc-stub/self/stat so require_working_pidfd succeeds:
+            (td_p / "proc-stub" / "self").mkdir(parents=True, exist_ok=True)
+            (td_p / "proc-stub" / "self" / "stat").write_bytes(Path("/proc/self/stat").read_bytes())
+
+            xdg_case = td_p / f"xdg-{mode_case}"
+            xdg_case.mkdir(mode=0o700)
+            stop_log.unlink(missing_ok=True)
+            p_bad = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-E",
+                    "-s",
+                    "-B",
+                    str(HERE / "start"),
+                    "--lazy-session",
+                    "--exit-on-stdin-eof",
+                    "--memory-max",
+                    "512M",
+                ],
+                env=dict(
+                    base_env,
+                    XDG_RUNTIME_DIR=str(xdg_case),
+                    PATH=f"{stub_bin}:{os.environ.get('PATH', '')}",
+                    _KMSCUA_TEST_CGROUP_ROOT=str(fake_cg),
+                    _KMSCUA_TEST_PROC_ROOT=str(td_p / "proc-stub"),
+                ),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                rc_bad = p_bad.wait(timeout=8.0)
+                out_bad = p_bad.stdout.read() if p_bad.stdout else b""
+                err_bad = p_bad.stderr.read() if p_bad.stderr else b""
+            finally:
+                if p_bad.stdin:
+                    p_bad.stdin.close()
+                if p_bad.poll() is None:
+                    p_bad.kill()
+                    p_bad.wait()
+            assert rc_bad != 0, (mode_case, err_bad)
+            assert out_bad == b"", (mode_case, out_bad)
+            assert not stop_log.exists(), f"{mode_case} stopped an unverified unit: {stop_log.read_text()}"
+            assert list(xdg_case.iterdir()) == [], f"{mode_case} leaked xdg entries: {list(xdg_case.iterdir())}"
+
+        # 4b. Post-verification SIGSTOPped inner under lazy relay: outer escalates on pipe EOF,
+        # stops the verified unit once, and cleans up all paths!
+        stopped_pid_file = td_p / "lazy-stopped.pid"
+        (stub_bin / "systemd-run").write_text(
+            f"#!{sys.executable}\n"
+            "import array, json, os, pathlib, signal, socket, sys, time\n"
+            "if '--help' in sys.argv:\n"
+            "    print('systemd-run --expand-environment=no')\n"
+            "    sys.exit(0)\n"
+            "boot = json.loads(os.environ['_KMSCUA_SCOPE_BOOT'])\n"
+            "pid = os.getpid()\n"
+            f"pdir = pathlib.Path({str(td_p / 'proc-stub')!r}) / str(pid)\n"
+            "pdir.mkdir(parents=True, exist_ok=True)\n"
+            "(pdir / 'cgroup').write_text('0::/user.slice/' + boot['unit'] + '\\n')\n"
+            f"cg = pathlib.Path({str(fake_cg)!r}) / 'user.slice' / boot['unit']\n"
+            "cg.mkdir(parents=True, exist_ok=True)\n"
+            "(cg / 'cgroup.procs').write_text(str(pid) + '\\n')\n"
+            "(cg / 'cgroup.events').write_text('populated 1\\nfrozen 0\\n')\n"
+            "s = socket.socket(fileno=os.dup(0))\n"
+            "s.sendall(json.dumps({'type': 'hello', 'token': boot['token'], 'unit': boot['unit']}).encode())\n"
+            "msg, anc, _, _ = s.recvmsg(4096, socket.CMSG_SPACE(16))\n"
+            "ack = json.loads(msg.decode())\n"
+            "ready = json.dumps({'v':1,'dir':ack['dir'],'dir_dev':ack['dir_id'][0],'dir_ino':ack['dir_id'][1],'control_dev':ack['control_id'][0],'control_ino':ack['control_id'][1],'width':640,'height':480,'tablet':False,'xwayland':False}, separators=(',',':')).encode() + b'\\n'\n"
+            "s.sendall(ready)\n"
+            f"pathlib.Path({str(stopped_pid_file)!r}).write_text(str(pid))\n"
+            "os.kill(pid, signal.SIGSTOP)\n"
+            "time.sleep(30)\n"
+        )
+        (stub_bin / "systemd-run").chmod(0o755)
+        xdg_stop = td_p / "xdg-stop"
+        xdg_stop.mkdir(mode=0o700)
+        stop_log.unlink(missing_ok=True)
+        p_lstop = subprocess.Popen(
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                str(HERE / "start"),
+                "--lazy-session",
+                "--exit-on-stdin-eof",
+                "--size",
+                "640x480",
+                "--memory-max",
+                "512M",
+            ],
+            env=dict(
+                base_env,
+                XDG_RUNTIME_DIR=str(xdg_stop),
+                PATH=f"{stub_bin}:{os.environ.get('PATH', '')}",
+                _KMSCUA_TEST_CGROUP_ROOT=str(fake_cg),
+                _KMSCUA_TEST_PROC_ROOT=str(td_p / "proc-stub"),
+                _KMSCUA_TEST_SCOPE_SHUTDOWN_S="0.35",
+            ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert p_lstop.stdout is not None and p_lstop.stdin is not None
+            assert select.select([p_lstop.stdout], [], [], 5.0)[0]
+            rline = json.loads(p_lstop.stdout.readline().decode())
+            sdir_lstop = Path(rline["dir"])
+            until = time.monotonic() + 3.0
+            while not stopped_pid_file.is_file() or not stopped_pid_file.read_text().strip():
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            spid = int(stopped_pid_file.read_text().strip())
+            p_lstop.stdin.close()
+            rc_lstop = p_lstop.wait(timeout=6.0)
+            assert rc_lstop == 0, (rc_lstop, p_lstop.stderr.read() if p_lstop.stderr else b"")
+            assert not Path(f"/proc/{spid}").exists(), "SIGSTOPped lazy inner survived!"
+            assert stop_log.is_file() and len(stop_log.read_text().splitlines()) == 1
+            assert not sdir_lstop.exists() and list(xdg_stop.iterdir()) == []
+        finally:
+            if p_lstop.poll() is None:
+                p_lstop.kill()
+                p_lstop.wait()
+
+    # 4c. Live cgroup v2 `--lazy-session --exit-on-stdin-eof --memory-max 512M --memory-swap-max 0`
+    # test (both clean pipe EOF AND simulated scoped inner SIGKILL/OOM)!
+    systemctl_bin = shutil.which("systemctl")
+    systemd_run_bin = shutil.which("systemd-run")
+    scope_env = dict(base_env)
+    for keep_key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if keep_key in os.environ:
+            scope_env[keep_key] = os.environ[keep_key]
+        else:
+            scope_env.pop(keep_key, None)
+
+    live_cap = False
+    has_swap_zero = False
+    if systemctl_bin and systemd_run_bin and Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        probe = subprocess.run(
+            [systemctl_bin, "--user", "--no-ask-password", "show", "--property=Version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        if probe.returncode == 0:
+            p_unit = f"cua-lazyprobe-{os.getpid()}.scope"
+            cp = subprocess.run(
+                [
+                    systemd_run_bin,
+                    "--user",
+                    "--no-ask-password",
+                    "--quiet",
+                    "--scope",
+                    "--collect",
+                    f"--unit={p_unit}",
+                    "-p",
+                    "Delegate=yes",
+                    "-p",
+                    "MemoryMax=128M",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import pathlib; rel=pathlib.Path('/proc/self/cgroup').read_text().strip().split('0::',1)[1]; cg=pathlib.Path('/sys/fs/cgroup')/rel.lstrip('/'); print(int((cg/'memory.max').is_file()), int((cg/'memory.swap.max').is_file()))",
+                ],
+                env=scope_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if cp.returncode == 0 and cp.stdout.strip().startswith("1 "):
+                live_cap = True
+                has_swap_zero = cp.stdout.strip() == "1 1"
+
+    if not live_cap:
+        print("Passed: lazy lifetime barriers, READY v1, late-exec pidfd and stubbed relay")
+        print("Skipped: live capped lazy relay integration (user cgroup v2 memory scope unavailable)")
+        return
+
+    swap_flags = ["--memory-swap-max", "0"] if has_swap_zero else []
+    for kill_mode in ("eof", "inner_sigkill"):
+        p_cap = subprocess.Popen(
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                str(HERE / "start"),
+                "--lazy-session",
+                "--exit-on-stdin-eof",
+                "--size",
+                "640x480",
+                "--memory-max",
+                "512M",
+                *swap_flags,
+            ],
+            env=scope_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert p_cap.stdout is not None and p_cap.stdin is not None
+            assert select.select([p_cap.stdout], [], [], 15.0)[0], (
+                p_cap.stderr.read() if p_cap.stderr else b""
+            )
+            ready = json.loads(p_cap.stdout.readline().decode("utf-8"))
+            assert p_cap.stdout.read() == b""
+            sdir = Path(ready["dir"])
+            app_env = json.loads(subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5))
+            unit_name = app_env["scope"]
+            assert unit_name == f"cua-{app_env['id']}.scope"
+            rt_path = Path(app_env["runtime"])
+            home_path = Path(app_env["home"])
+            sway_pid = int(app_env["sway"].split(".")[2])
+
+            # Verify control.sock SO_PEERCRED reports the scoped inner PID (not unscoped outer)!
+            sd_check = open_session_dir(sdir, create=False, lock=False)
+            pin_check = open_pinned_socket(sd_check, "control.sock")
+            try:
+                cli_c, scoped_peer_pid = pin_check.connect(timeout=5.0)
+                cli_c.close()
+            finally:
+                pin_check.close()
+                sd_check.close()
+            assert scoped_peer_pid != p_cap.pid, "control.sock peer PID was outer unscoped supervisor!"
+            peer_cg = Path(f"/proc/{scoped_peer_pid}/cgroup").read_text().strip()
+            assert peer_cg.endswith(f"/{unit_name}"), peer_cg
+            cg_dir = Path("/sys/fs/cgroup") / peer_cg.split("0::", 1)[1].lstrip("/")
+            assert int((cg_dir / "memory.max").read_text().strip()) == 512 << 20
+            if has_swap_zero:
+                assert int((cg_dir / "memory.swap.max").read_text().strip()) == 0
+
+            # Verify `control DIR run --` migrates into the scope and registers cleanly!
+            guest_cg = subprocess.check_output(
+                [
+                    HERE / "control",
+                    sdir,
+                    "run",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import pathlib; print(pathlib.Path('/proc/self/cgroup').read_text().strip())",
+                ],
+                env=scope_env,
+                text=True,
+                timeout=10,
+            ).strip()
+            assert guest_cg == peer_cg, (guest_cg, peer_cg)
+
+            if kill_mode == "eof":
+                p_cap.stdin.close()
+                assert p_cap.wait(timeout=10.0) == 0
+            else:
+                # Simulate scoped OOM / SIGKILL of inner launcher: outer must survive, drain scope,
+                # remove all filesystem paths, and exit nonzero!
+                os.kill(scoped_peer_pid, signal.SIGKILL)
+                assert p_cap.wait(timeout=10.0) != 0
+
+            until = time.monotonic() + 3.0
+            while cg_dir.exists() and time.monotonic() < until:
+                time.sleep(0.05)
+            assert not cg_dir.exists(), f"scope cgroup {cg_dir} lingered ({kill_mode})"
+            assert not Path(f"/proc/{sway_pid}").exists(), f"sway survived ({kill_mode})"
+            assert not sdir.exists(), f"session_dir {sdir} survived ({kill_mode})"
+            assert not rt_path.exists(), f"runtime_dir {rt_path} survived ({kill_mode})"
+            assert not home_path.exists(), f"home_dir {home_path} survived ({kill_mode})"
+        finally:
+            if p_cap.poll() is None:
+                p_cap.kill()
+                p_cap.wait()
+
+    print("Passed: lazy lifetime barriers, READY v1, late-exec pidfd, stubbed & live SEQPACKET scoped relay")
 
 
 def check_chrome_pipe_probe(xwayland):

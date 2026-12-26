@@ -39,6 +39,13 @@ REQUIRED_APP_ENV_KEYS = frozenset(
 GUEST_BASE_ENV = ("PATH", "USER", "LANG", "LC_ALL", "TZ")
 
 
+def _log_stderr(msg: str) -> None:
+    try:
+        print(msg, file=sys.stderr)
+    except OSError:
+        pass
+
+
 def ensure_default_sigchld() -> None:
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
@@ -177,35 +184,38 @@ class OwnedDir:
             fd, self.fd = self.fd, -1
             os.close(fd)
 
-    def remove_tree_if_same(self, *, _before_walk=None) -> None:
+    def remove_tree_if_same(self, *, _before_walk=None) -> bool:
         try:
             if self.fd < 0:
-                return
+                return True
             if not self.matches_path():
                 if os.path.lexists(self.path):
-                    print(
-                        f"private desktop: leaving replaced runtime path untouched: {self.path}",
-                        file=sys.stderr,
-                    )
-                return
+                    _log_stderr(f"private desktop: leaving replaced runtime path untouched: {self.path}")
+                    return False
+                return True
             if _before_walk is not None:
                 _before_walk()
             _rmtree_fd(self.fd)
             if not _rmdir_if_same_leaf(self.path, self.dev, self.ino):
                 if os.path.lexists(self.path):
-                    print(
-                        f"private desktop: leaving replaced runtime path untouched: {self.path}",
-                        file=sys.stderr,
-                    )
+                    _log_stderr(f"private desktop: leaving replaced runtime path untouched: {self.path}")
+                return False
+            return True
         except FileNotFoundError:
-            pass
+            return True
         finally:
             self.close()
 
-    def remove_empty_if_created(self) -> None:
+    def remove_empty_if_created(self) -> bool:
         try:
             if self.created and self.locked and self.fd >= 0:
-                _rmdir_if_same_leaf(self.path, self.dev, self.ino)
+                ok = _rmdir_if_same_leaf(self.path, self.dev, self.ino)
+                if not ok and os.path.lexists(self.path):
+                    _log_stderr(
+                        f"private desktop: leaving non-empty or replaced session directory untouched: {self.path}"
+                    )
+                return ok
+            return True
         finally:
             self.close()
 
@@ -335,6 +345,74 @@ def _usable_xdg_runtime_base() -> Path | None:
         return None
 
 
+def allocate_lazy_session_dir() -> OwnedDir:
+    """Allocate a fresh, exclusive, flock-locked mode-0700 session directory whose
+    control.sock and preview.sock paths both fit within the 107-byte AF_UNIX limit."""
+    uid = os.getuid()
+    os.umask(0o077)
+    bases: list[Path] = []
+    xdg_base = _usable_xdg_runtime_base()
+    if xdg_base is not None:
+        sample = xdg_base / f"cua-s-{'0' * 16}"
+        if (
+            len(os.fsencode(sample / "control.sock")) <= MAX_UNIX_PATH
+            and len(os.fsencode(sample / "preview.sock")) <= MAX_UNIX_PATH
+        ):
+            bases.append(xdg_base)
+    bases.append(Path("/tmp"))
+
+    last_error: BaseException | None = None
+    for base in bases:
+        try:
+            validate_ancestors(base, uid, allow_missing_leaf=False)
+        except (OSError, ValueError) as err:
+            last_error = err
+            continue
+        for _ in range(32):
+            candidate = base / f"cua-s-{secrets.token_hex(8)}"
+            text = str(candidate)
+            if not SAFE_PATH_RE.fullmatch(text) or ".." in candidate.parts:
+                raise ValueError(f"unsafe generated session path: {candidate}")
+            check_unix_path(candidate / "control.sock")
+            check_unix_path(candidate / "preview.sock")
+            try:
+                os.mkdir(candidate, 0o700)
+            except FileExistsError:
+                continue
+            except OSError as err:
+                last_error = err
+                break
+            fd = -1
+            have_lock = False
+            st = None
+            try:
+                fd = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                os.fchmod(fd, 0o700)
+                st = os.fstat(fd)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
+                    raise RuntimeError(f"generated session directory has unexpected mode: {candidate}")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                have_lock = True
+                lst = os.lstat(candidate)
+                if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
+                    raise RuntimeError(f"generated session directory changed during open: {candidate}")
+                return OwnedDir(
+                    path=candidate,
+                    fd=fd,
+                    dev=st.st_dev,
+                    ino=st.st_ino,
+                    created=True,
+                    locked=True,
+                )
+            except BaseException:
+                if have_lock and st is not None:
+                    _rmdir_if_same_leaf(candidate, st.st_dev, st.st_ino)
+                if fd >= 0:
+                    os.close(fd)
+                raise
+    raise RuntimeError(f"unable to allocate lazy private session directory: {last_error}")
+
+
 def allocate_runtime_and_home() -> tuple[OwnedDir, OwnedDir]:
     xdg_base = _usable_xdg_runtime_base()
     runtime: OwnedDir | None = None
@@ -392,24 +470,22 @@ class PinnedSocket:
             fd, self.fd = self.fd, -1
             os.close(fd)
 
-    def unlink_if_same(self) -> None:
+    def unlink_if_same(self) -> bool:
         try:
             if self.owner_dir.fd < 0:
-                return
+                return True
             try:
                 cur = os.stat(self.name, dir_fd=self.owner_dir.fd, follow_symlinks=False)
             except FileNotFoundError:
-                return
+                return True
             if (cur.st_dev, cur.st_ino) == (self.dev, self.ino):
                 try:
                     os.unlink(self.name, dir_fd=self.owner_dir.fd)
                 except FileNotFoundError:
                     pass
-            else:
-                print(
-                    f"private desktop: leaving replaced socket untouched: {self.path}",
-                    file=sys.stderr,
-                )
+                return True
+            _log_stderr(f"private desktop: leaving replaced socket untouched: {self.path}")
+            return False
         finally:
             self.close()
 
@@ -498,15 +574,29 @@ def open_pinned_socket(owner_dir: OwnedDir, name: str) -> PinnedSocket:
     )
 
 
-def _sendall_until(sock: socket.socket, payload: bytes, deadline: float) -> None:
+def _sendall_until(
+    sock: socket.socket,
+    payload: bytes,
+    deadline: float,
+    *,
+    stop_fd: int = -1,
+    stop_check=None,
+) -> None:
     view = memoryview(payload)
     sent = 0
     while sent < len(view):
+        if stop_check is not None and stop_check():
+            raise RuntimeError("Sway IPC cancelled: private desktop stopping")
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("Sway IPC write timed out")
-        _, writable, _ = select.select([], [sock], [], left)
+        rlist = [stop_fd] if stop_fd >= 0 else []
+        readable, writable, _ = select.select(rlist, [sock], [], left)
+        if readable and stop_check is not None and stop_check():
+            raise RuntimeError("Sway IPC cancelled: private desktop stopping")
         if not writable:
+            if stop_check is not None and stop_check():
+                raise RuntimeError("Sway IPC cancelled: private desktop stopping")
             raise TimeoutError("Sway IPC write timed out")
         try:
             n = sock.send(view[sent:])
@@ -517,15 +607,31 @@ def _sendall_until(sock: socket.socket, payload: bytes, deadline: float) -> None
         sent += n
 
 
-def _recv_exact_until(sock: socket.socket, size: int, deadline: float) -> bytes:
+def _recv_exact_until(
+    sock: socket.socket,
+    size: int,
+    deadline: float,
+    *,
+    stop_fd: int = -1,
+    stop_check=None,
+) -> bytes:
     buf = bytearray()
     while len(buf) < size:
+        if stop_check is not None and stop_check():
+            raise RuntimeError("Sway IPC cancelled: private desktop stopping")
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("Sway IPC read timed out")
-        readable, _, _ = select.select([sock], [], [], left)
-        if not readable:
-            raise TimeoutError("Sway IPC read timed out")
+        rlist = [sock]
+        if stop_fd >= 0:
+            rlist.append(stop_fd)
+        readable, _, _ = select.select(rlist, [], [], left)
+        if stop_check is not None and stop_check():
+            raise RuntimeError("Sway IPC cancelled: private desktop stopping")
+        if sock not in readable:
+            if not readable:
+                raise TimeoutError("Sway IPC read timed out")
+            continue
         try:
             chunk = sock.recv(min(65536, size - len(buf)))
         except BlockingIOError:
@@ -542,9 +648,13 @@ def query_sway(
     *,
     deadline: float | None = None,
     timeout: float = 2.0,
+    stop_fd: int = -1,
+    stop_check=None,
 ):
     opcode = {"get_outputs": 3, "get_tree": 4}[kind]
     eff_deadline = (time.monotonic() + timeout) if deadline is None else deadline
+    if stop_check is not None and stop_check():
+        raise RuntimeError("Sway IPC cancelled: private desktop stopping")
     with socket.socket(socket.AF_UNIX) as ipc:
         left = eff_deadline - time.monotonic()
         if left <= 0:
@@ -552,12 +662,30 @@ def query_sway(
         ipc.settimeout(left)
         ipc.connect(swaysock)
         ipc.setblocking(False)
-        _sendall_until(ipc, SWAY_IPC_HEADER.pack(b"i3-ipc", 0, opcode), eff_deadline)
-        raw_hdr = _recv_exact_until(ipc, SWAY_IPC_HEADER.size, eff_deadline)
+        _sendall_until(
+            ipc,
+            SWAY_IPC_HEADER.pack(b"i3-ipc", 0, opcode),
+            eff_deadline,
+            stop_fd=stop_fd,
+            stop_check=stop_check,
+        )
+        raw_hdr = _recv_exact_until(
+            ipc,
+            SWAY_IPC_HEADER.size,
+            eff_deadline,
+            stop_fd=stop_fd,
+            stop_check=stop_check,
+        )
         magic, size, reply = SWAY_IPC_HEADER.unpack(raw_hdr)
         if magic != b"i3-ipc" or reply != opcode or size > (8 << 20):
             raise RuntimeError("invalid Sway reply")
-        raw_body = _recv_exact_until(ipc, size, eff_deadline)
+        raw_body = _recv_exact_until(
+            ipc,
+            size,
+            eff_deadline,
+            stop_fd=stop_fd,
+            stop_check=stop_check,
+        )
         return json.loads(raw_body)
 
 
@@ -567,8 +695,16 @@ def check_geometry(
     height: int,
     *,
     deadline: float | None = None,
+    stop_fd: int = -1,
+    stop_check=None,
 ) -> None:
-    outputs = query_sway(swaysock, "get_outputs", deadline=deadline)
+    outputs = query_sway(
+        swaysock,
+        "get_outputs",
+        deadline=deadline,
+        stop_fd=stop_fd,
+        stop_check=stop_check,
+    )
     rect = {"x": 0, "y": 0, "width": width, "height": height}
     if (
         not isinstance(outputs, list)
@@ -583,11 +719,87 @@ def check_geometry(
         raise RuntimeError("unexpected private output geometry")
 
 
+def validate_local_deps_usr(local_deps: Path | None, *, uid: int | None = None) -> Path | None:
+    """Validate optional development `.deps/usr` directory or symlink and its canonical target.
+    Returns the validated canonical `usr` directory if present, or None if absent; raises
+    ValueError on unsafe ownership, writable permissions, or non-directory targets."""
+    if local_deps is None:
+        return None
+    my_uid = os.getuid() if uid is None else uid
+    deps_parent = local_deps.parent
+    try:
+        pst = os.lstat(deps_parent)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        raise ValueError(f"unsafe .deps directory entry: {deps_parent}")
+    if pst.st_uid not in (0, my_uid) or (pst.st_mode & 0o022):
+        raise ValueError(f"untrusted ownership or writable mode on {deps_parent}")
+
+    try:
+        ust = os.lstat(local_deps)
+    except FileNotFoundError:
+        return None
+    if ust.st_uid not in (0, my_uid):
+        raise ValueError(f"untrusted owner on {local_deps}")
+    if not stat.S_ISLNK(ust.st_mode) and not stat.S_ISDIR(ust.st_mode):
+        raise ValueError(f"expected directory or symlink at {local_deps}")
+
+    real_usr = Path(os.path.realpath(local_deps))
+    validate_ancestors(real_usr, my_uid, allow_missing_leaf=False)
+    rst = os.lstat(real_usr)
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        raise ValueError(f"canonical .deps/usr target is not a directory: {real_usr}")
+    if rst.st_uid not in (0, my_uid) or (rst.st_mode & 0o022):
+        raise ValueError(f"untrusted ownership or writable mode on {real_usr}")
+    if pst.st_uid == 0 and my_uid != 0 and rst.st_uid != 0:
+        raise ValueError(f"root-owned helper tree cannot reference non-root .deps/usr: {real_usr}")
+
+    for sub in ("bin", "lib"):
+        sub_path = real_usr / sub
+        try:
+            sst = os.lstat(sub_path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+            raise ValueError(f"unsafe .deps/usr/{sub} entry: {sub_path}")
+        if sst.st_uid not in (0, my_uid) or (sst.st_mode & 0o022):
+            raise ValueError(f"untrusted ownership or writable mode on {sub_path}")
+        if pst.st_uid == 0 and my_uid != 0 and sst.st_uid != 0:
+            raise ValueError(f"root-owned helper tree requires root-owned {sub_path}")
+    return real_usr
+
+
+def validate_tablet_preload(helper: Path, *, uid: int | None = None) -> Path:
+    my_uid = os.getuid() if uid is None else uid
+    deps_parent = helper.parent
+    try:
+        pst = os.lstat(deps_parent)
+    except FileNotFoundError as err:
+        raise ValueError("run private-desktop/build-tablet before using --tablet") from err
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        raise ValueError(f"unsafe .deps directory entry: {deps_parent}")
+    if pst.st_uid not in (0, my_uid) or (pst.st_mode & 0o022):
+        raise ValueError(f"untrusted ownership or writable mode on {deps_parent}")
+    validate_ancestors(Path(os.path.realpath(deps_parent)), my_uid, allow_missing_leaf=False)
+    try:
+        hst = os.lstat(helper)
+    except FileNotFoundError as err:
+        raise ValueError("run private-desktop/build-tablet before using --tablet") from err
+    if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
+        raise ValueError(f"tablet preload helper must be a regular file (no symlinks): {helper}")
+    if hst.st_uid not in (0, my_uid) or (hst.st_mode & 0o022):
+        raise ValueError(f"untrusted ownership or writable mode on {helper}")
+    if pst.st_uid == 0 and my_uid != 0 and hst.st_uid != 0:
+        raise ValueError(f"root-owned helper tree requires root-owned {helper}")
+    return helper
+
+
 def build_guest_env(
     *,
     runtime: Path,
     home: Path,
-    local_deps: Path,
+    local_deps: Path | None,
     dbus_name: str = "bus",
     wayland_path: Path | None = None,
     sway_path: Path | None = None,
@@ -595,6 +807,7 @@ def build_guest_env(
     app_id: str | None = None,
     base_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    validated_deps = validate_local_deps_usr(local_deps)
     src = os.environ if base_env is None else base_env
     env = {k: src[k] for k in GUEST_BASE_ENV if k in src}
     env.update(
@@ -613,10 +826,10 @@ def build_guest_env(
         WLR_HEADLESS_OUTPUTS="1",
         WLR_LIBINPUT_NO_DEVICES="1",
     )
-    if local_deps.is_dir():
+    if validated_deps is not None:
         path_tail = env.get("PATH", "")
-        env["PATH"] = f"{local_deps}/bin:{path_tail}" if path_tail else f"{local_deps}/bin"
-        env["LD_LIBRARY_PATH"] = str(local_deps / "lib")
+        env["PATH"] = f"{validated_deps}/bin:{path_tail}" if path_tail else f"{validated_deps}/bin"
+        env["LD_LIBRARY_PATH"] = str(validated_deps / "lib")
     if sway_path is not None:
         env["SWAYSOCK"] = str(sway_path)
     if wayland_path is not None:
@@ -1391,15 +1604,39 @@ def stop_managed_groups(
     return ok
 
 
-def parse_stat_starttime(stat_bytes: bytes) -> bytes | None:
+def parse_stat_state_and_starttime(stat_bytes: bytes) -> tuple[bytes, bytes, int] | None:
     idx = stat_bytes.rfind(b")")
     if idx < 0:
         return None
     fields = stat_bytes[idx + 1 :].split()
     if len(fields) <= 19:
         return None
+    state = fields[0]
+    sid_raw = fields[3]
     ticks = fields[19]
-    return ticks if ticks.isdigit() else None
+    if not ticks.isdigit() or not sid_raw.lstrip(b"-").isdigit():
+        return None
+    return state, ticks, int(sid_raw)
+
+
+def parse_stat_starttime(stat_bytes: bytes) -> bytes | None:
+    parsed = parse_stat_state_and_starttime(stat_bytes)
+    return parsed[1] if parsed is not None else None
+
+
+def require_working_pidfd(*, proc_root: Path = Path("/proc")) -> None:
+    open_fn = getattr(os, "pidfd_open", None)
+    send_fn = getattr(signal, "pidfd_send_signal", None)
+    if open_fn is None or send_fn is None:
+        raise RuntimeError("lazy private desktop requires Linux pidfd_open and pidfd_send_signal")
+    raw_stat = _read_bounded(proc_root / "self" / "stat", limit=16384)
+    if not raw_stat or parse_stat_state_and_starttime(raw_stat) is None:
+        raise RuntimeError(f"lazy private desktop requires readable procfs stat under {proc_root}")
+    try:
+        fd = open_fn(os.getpid(), 0)
+    except OSError as err:
+        raise RuntimeError(f"lazy private desktop requires working pidfd_open: {err}") from err
+    os.close(fd)
 
 
 def _read_bounded(path: Path, limit: int = 262144) -> bytes | None:
@@ -1455,6 +1692,7 @@ def scan_session_orphans(
     uid: int | None = None,
     exclude_pids: set[int] | None = None,
     proc_root: Path = Path("/proc"),
+    strict_proc: bool = False,
 ) -> dict[int, bytes]:
     my_uid = os.getuid() if uid is None else uid
     skip = {os.getpid()} | (exclude_pids or set())
@@ -1464,6 +1702,8 @@ def scan_session_orphans(
     try:
         names = os.listdir(proc_root)
     except OSError:
+        if strict_proc:
+            raise
         return found
     for entry in names:
         if not entry.isdigit():
@@ -1543,18 +1783,27 @@ def sweep_session_orphans(
     pidfd_open=_DEFAULT_FN,
     pidfd_send=_DEFAULT_FN,
     scan_fn=None,
+    require_pidfd: bool = False,
 ) -> bool:
     open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
     send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is _DEFAULT_FN else pidfd_send
     if open_fn is None or send_fn is None:
-        print("private desktop: pidfd unavailable; skipping detached orphan sweep", file=sys.stderr)
+        if require_pidfd:
+            _log_stderr("private desktop: pidfd unavailable; refusing lazy session teardown success")
+            return False
+        _log_stderr("private desktop: pidfd unavailable; skipping detached orphan sweep")
         return True
 
-    do_scan = (
-        (lambda: scan_session_orphans(app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root))
-        if scan_fn is None
-        else scan_fn
-    )
+    def _default_scan() -> dict[int, bytes]:
+        return scan_session_orphans(
+            app_id,
+            runtime,
+            exclude_pids=exclude_pids,
+            proc_root=proc_root,
+            strict_proc=require_pidfd,
+        )
+
+    do_scan = _default_scan if scan_fn is None else scan_fn
 
     now = time.monotonic()
     hard_deadline = (now + 3.0) if deadline is None else deadline
@@ -1565,92 +1814,100 @@ def sweep_session_orphans(
 
     # Require at least two consecutive empty scans separated by a brief settle interval so a
     # marked parent that forked and exited mid-listdir(/proc) cannot hide its child from teardown.
-    while True:
-        procs = do_scan()
-        if not procs:
-            consecutive_empty += 1
-            if consecutive_empty >= 2:
-                return True
-        else:
-            consecutive_empty = 0
-            for pid, ticks in procs.items():
-                if termed.get(pid) == ticks:
-                    continue
-                try:
-                    signal_verified_orphan(
-                        pid,
-                        ticks,
-                        signal.SIGTERM,
-                        app_id=app_id,
-                        runtime=runtime,
-                        proc_root=proc_root,
-                        pidfd_open=open_fn,
-                        pidfd_send=send_fn,
-                    )
-                    termed[pid] = ticks
-                except OSError as error:
-                    if error.errno == errno.ENOSYS:
-                        print(
-                            "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep",
-                            file=sys.stderr,
+    try:
+        while True:
+            procs = do_scan()
+            if not procs:
+                consecutive_empty += 1
+                if consecutive_empty >= 2:
+                    return True
+            else:
+                consecutive_empty = 0
+                for pid, ticks in procs.items():
+                    if termed.get(pid) == ticks:
+                        continue
+                    try:
+                        signal_verified_orphan(
+                            pid,
+                            ticks,
+                            signal.SIGTERM,
+                            app_id=app_id,
+                            runtime=runtime,
+                            proc_root=proc_root,
+                            pidfd_open=open_fn,
+                            pidfd_send=send_fn,
                         )
-                        return True
-                    if not warned_blocked:
-                        warned_blocked = True
-                        print(f"private desktop: pidfd signal warning: {error}", file=sys.stderr)
-        if time.monotonic() >= term_deadline:
-            break
-        sleep_s = 0.03 if not procs else min(0.08, max(0.01, term_deadline - time.monotonic()))
-        time.sleep(min(sleep_s, max(0.005, term_deadline - time.monotonic())))
+                        termed[pid] = ticks
+                    except OSError as error:
+                        if error.errno == errno.ENOSYS:
+                            if require_pidfd:
+                                _log_stderr(
+                                    "private desktop: pidfd blocked by kernel/sandbox; lazy sweep failed"
+                                )
+                                return False
+                            _log_stderr(
+                                "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep"
+                            )
+                            return True
+                        if not warned_blocked:
+                            warned_blocked = True
+                            _log_stderr(f"private desktop: pidfd signal warning: {error}")
+                        if require_pidfd and error.errno in (errno.EPERM, errno.EACCES):
+                            return False
+            if time.monotonic() >= term_deadline:
+                break
+            sleep_s = 0.03 if not procs else min(0.08, max(0.01, term_deadline - time.monotonic()))
+            time.sleep(min(sleep_s, max(0.005, term_deadline - time.monotonic())))
 
-    consecutive_empty = 0
-    for attempt in range(2):
-        if time.monotonic() >= hard_deadline:
-            break
-        procs = do_scan()
-        if not procs:
-            consecutive_empty += 1
-            if consecutive_empty >= 2:
-                return True
-        else:
-            consecutive_empty = 0
-            for pid, ticks in procs.items():
-                try:
-                    signal_verified_orphan(
-                        pid,
-                        ticks,
-                        signal.SIGKILL,
-                        app_id=app_id,
-                        runtime=runtime,
-                        proc_root=proc_root,
-                        pidfd_open=open_fn,
-                        pidfd_send=send_fn,
-                    )
-                except OSError:
-                    pass
-        if attempt == 0 and time.monotonic() + 0.03 < hard_deadline:
-            time.sleep(min(0.05, max(0.01, hard_deadline - time.monotonic())))
+        consecutive_empty = 0
+        for attempt in range(2):
+            if time.monotonic() >= hard_deadline:
+                break
+            procs = do_scan()
+            if not procs:
+                consecutive_empty += 1
+                if consecutive_empty >= 2:
+                    return True
+            else:
+                consecutive_empty = 0
+                for pid, ticks in procs.items():
+                    try:
+                        signal_verified_orphan(
+                            pid,
+                            ticks,
+                            signal.SIGKILL,
+                            app_id=app_id,
+                            runtime=runtime,
+                            proc_root=proc_root,
+                            pidfd_open=open_fn,
+                            pidfd_send=send_fn,
+                        )
+                    except OSError:
+                        if require_pidfd:
+                            return False
+            if attempt == 0 and time.monotonic() + 0.03 < hard_deadline:
+                time.sleep(min(0.05, max(0.01, hard_deadline - time.monotonic())))
 
-    # Allow freshly SIGKILLed processes time within budget to finish exiting and leave /proc.
-    wait_until = min(hard_deadline, time.monotonic() + 0.35)
-    consecutive_empty = 0
-    remaining: dict[int, bytes] = {}
-    while True:
-        remaining = do_scan()
-        if not remaining:
-            consecutive_empty += 1
-            if consecutive_empty >= 2 or time.monotonic() >= wait_until:
-                return True
-        else:
-            consecutive_empty = 0
-        if time.monotonic() >= wait_until:
-            break
-        time.sleep(min(0.02, max(0.005, wait_until - time.monotonic())))
+        # Allow freshly SIGKILLed processes time within budget to finish exiting and leave /proc.
+        wait_until = min(hard_deadline, time.monotonic() + 0.35)
+        consecutive_empty = 0
+        remaining: dict[int, bytes] = {}
+        while True:
+            remaining = do_scan()
+            if not remaining:
+                consecutive_empty += 1
+                if consecutive_empty >= 2 or time.monotonic() >= wait_until:
+                    return True
+            else:
+                consecutive_empty = 0
+            if time.monotonic() >= wait_until:
+                break
+            time.sleep(min(0.02, max(0.005, wait_until - time.monotonic())))
+    except OSError as error:
+        _log_stderr(f"private desktop: orphan scan failed: {error}")
+        return not require_pidfd
 
     if remaining:
-        print(
-            f"private desktop: {len(remaining)} detached process(es) survived teardown",
-            file=sys.stderr,
-        )
+        _log_stderr(f"private desktop: {len(remaining)} detached process(es) survived teardown")
         return False
     return True
