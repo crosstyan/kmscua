@@ -11,6 +11,7 @@ from pathlib import Path
 from session import (
     MAX_APP_ENV_BYTES,
     build_guest_env,
+    join_verified_scope,
     open_pinned_socket,
     open_session_dir,
     validate_app_env,
@@ -64,12 +65,12 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
     pin = None
     try:
         pin = open_pinned_socket(session_dir, "control.sock")
-        raw_reply, _peer_pid = send_request(
+        raw_reply, peer_pid = send_request(
             pin, ["app-env"], timeout=5.0, max_bytes=MAX_APP_ENV_BYTES
         )
         info = validate_app_env(raw_reply)
         if info["scope"] is not None:
-            raise RuntimeError(f"unsupported private scope {info['scope']}")
+            join_verified_scope(info["scope"], peer_pid, pin)
         local_deps = Path(__file__).resolve().parent / ".deps/usr"
         runtime = info["runtime"]
         guest_env = build_guest_env(

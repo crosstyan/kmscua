@@ -25,11 +25,19 @@ from session import (
     bind_pinned_socket,
     build_guest_env,
     new_app_id,
+    normalize_no_resolve,
     open_session_dir,
+    parse_memory_limit,
+    raise_oom_score_adj,
+    read_unified_cgroup,
     stop_managed_groups,
     sweep_session_orphans,
+    validate_ancestors,
+    verify_scope_limits,
 )
 from tablet import Tablet
+
+SCOPE_BOOT_ENV = "_KMSCUA_SCOPE_BOOT"
 
 BUS = """<busconfig>
 <listen>{address}</listen><type>session</type><auth>EXTERNAL</auth>
@@ -282,10 +290,233 @@ def serve(server, env, sway, bus, owner_fn, width, height, tablet, pointer, app_
             except OSError:
                 pass
 
+def strip_memory_args(raw_argv: list[str]) -> list[str]:
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        head, tail = raw_argv[:sep], raw_argv[sep:]
+    else:
+        head, tail = raw_argv, []
+    cleaned: list[str] = []
+    skip_next = False
+    for item in head:
+        if skip_next:
+            skip_next = False
+            continue
+        if item in ("--memory-max", "--memory-swap-max"):
+            skip_next = True
+            continue
+        if item.startswith("--memory-max=") or item.startswith("--memory-swap-max="):
+            continue
+        cleaned.append(item)
+    return cleaned + tail
+
+
+def supervise_scoped_launch(
+    raw_dir: Path,
+    max_norm: str,
+    max_bytes: int,
+    swap_norm: str | None,
+    swap_bytes: int | None,
+) -> int:
+    import secrets
+
+    uid = os.getuid()
+    norm_dir = normalize_no_resolve(raw_dir)
+    validate_ancestors(norm_dir, uid, allow_missing_leaf=True)
+    cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
+    if not (cgroup_root / "cgroup.controllers").is_file():
+        raise RuntimeError("--memory-max requires unified cgroup v2 (/sys/fs/cgroup/cgroup.controllers)")
+    systemd_run = shutil.which("systemd-run")
+    systemctl = shutil.which("systemctl")
+    if not systemd_run or not systemctl:
+        raise RuntimeError("--memory-max requires systemd-run and systemctl in PATH")
+    try:
+        probe = subprocess.run(
+            [systemctl, "--user", "--no-ask-password", "show", "--property=Version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"user systemd manager unavailable for --memory-max: {error}") from error
+    if probe.returncode != 0:
+        raise RuntimeError("user systemd manager unavailable or blocked; omit --memory-max to run uncapped")
+
+    try:
+        help_out = subprocess.run(
+            [systemd_run, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"cannot inspect systemd-run capabilities: {error}") from error
+    has_expand_no = "--expand-environment" in help_out
+
+    forwarded = strip_memory_args(sys.argv[1:])
+    if not has_expand_no and any("$" in arg for arg in forwarded):
+        raise RuntimeError("systemd-run lacks --expand-environment=no and argv contains '$'")
+
+    app_id = new_app_id()
+    unit = f"cua-{app_id}.scope"
+    token = secrets.token_hex(8)
+    boot_payload = json.dumps(
+        {
+            "id": app_id,
+            "unit": unit,
+            "max_bytes": max_bytes,
+            "swap_bytes": swap_bytes,
+            "token": token,
+        },
+        separators=(",", ":"),
+    )
+    cmd = [
+        systemd_run,
+        "--user",
+        "--no-ask-password",
+        "--quiet",
+        "--scope",
+        "--collect",
+        f"--unit={unit}",
+        "--description=kmscua private desktop",
+        *(["--expand-environment=no"] if has_expand_no else []),
+        "-p",
+        "Delegate=yes",
+        "-p",
+        f"MemoryMax={max_norm}",
+        *(["-p", f"MemorySwapMax={swap_norm}"] if swap_norm is not None else []),
+        "--",
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *forwarded,
+    ]
+    child_env = dict(os.environ, **{SCOPE_BOOT_ENV: boot_payload})
+    child = subprocess.Popen(cmd, env=child_env)
+    marker_path = norm_dir / f".scope-{token}"
+    verified_unit: str | None = None
+    verified_cg_dir: Path | None = None
+
+    def _forward_sig(signum, _frame):
+        if child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+    prev_handlers = {
+        sig: signal.signal(sig, _forward_sig)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    }
+    try:
+        ack_deadline = time.monotonic() + 5.0
+        while time.monotonic() < ack_deadline:
+            rc = child.poll()
+            if rc is not None:
+                return rc if rc >= 0 else 128 - rc
+            if os.path.lexists(marker_path):
+                fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
+                        raise RuntimeError("invalid scope handshake file permissions")
+                    data = json.loads(os.read(fd, 4096).decode("utf-8"))
+                finally:
+                    os.close(fd)
+                inner_pid = data.get("pid")
+                inner_unit = data.get("unit")
+                if not isinstance(inner_pid, int) or inner_pid <= 0 or inner_unit != unit:
+                    raise RuntimeError("scope handshake payload mismatch")
+                if os.stat(f"/proc/{inner_pid}").st_uid != uid:
+                    raise RuntimeError("scope handshake PID owner mismatch")
+                inner_rel = read_unified_cgroup(inner_pid)
+                if Path(inner_rel).name != unit:
+                    raise RuntimeError(f"inner launcher cgroup {inner_rel} does not match {unit}")
+                verified_unit = unit
+                verified_cg_dir = cgroup_root / inner_rel.lstrip("/")
+                os.unlink(marker_path)
+                break
+            time.sleep(0.02)
+        else:
+            child.terminate()
+            try:
+                child.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            raise RuntimeError("timed out waiting for inner scope verification handshake")
+
+        rc = child.wait()
+        return rc if rc >= 0 else 128 - rc
+    finally:
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        if verified_cg_dir is not None and verified_cg_dir.is_dir():
+            kill_knob = verified_cg_dir / "cgroup.kill"
+            if kill_knob.is_file():
+                try:
+                    kill_knob.write_text("1\n")
+                except OSError:
+                    pass
+        if verified_unit is not None and verified_cg_dir is not None and verified_cg_dir.is_dir():
+            try:
+                subprocess.run(
+                    [systemctl, "--user", "--no-ask-password", "stop", verified_unit],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def acknowledge_inner_scope(session_dir, boot: dict) -> None:
+    marker_name = f".scope-{boot['token']}"
+    payload = json.dumps(
+        {"pid": os.getpid(), "unit": boot["unit"]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    fd = os.open(
+        marker_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=session_dir.fd,
+    )
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.stat(marker_name, dir_fd=session_dir.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            time.sleep(0.02)
+        raise RuntimeError("outer scope supervisor did not acknowledge startup")
+    finally:
+        try:
+            os.unlink(marker_name, dir_fd=session_dir.fd)
+        except FileNotFoundError:
+            pass
+
+
 def main():
+    raw_scope_boot = os.environ.pop(SCOPE_BOOT_ENV, None)
     parser = argparse.ArgumentParser(
         usage=(
             "start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] "
+            "[--memory-max SIZE [--memory-swap-max SIZE]] "
             "[--mcp /ABS/PATH/TO/CUA [--max-side PIXELS] | -- PROGRAM [ARG...]]"
         )
     )
@@ -293,6 +524,8 @@ def main():
     parser.add_argument("--size", default="1280x720")
     parser.add_argument("--tablet", action="store_true", help="enable the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="enable a private X11 display")
+    parser.add_argument("--memory-max", help="optional cgroup v2 MemoryMax cap (e.g. 512M or 4G)")
+    parser.add_argument("--memory-swap-max", help="optional cgroup v2 MemorySwapMax cap (0, MiB or GiB)")
     parser.add_argument("--mcp", type=Path, help="supervise `cua --private DIR mcp` on stdio")
     parser.add_argument("--max-side", type=int, help="forward --max-side to `cua mcp`")
     if "--" in sys.argv:
@@ -316,9 +549,49 @@ def main():
         if not args.mcp.is_absolute() or not args.mcp.is_file() or not os.access(args.mcp, os.X_OK):
             parser.error("--mcp requires an absolute path to an executable cua binary")
         mcp_exe = args.mcp
+    if args.memory_swap_max is not None and args.memory_max is None:
+        parser.error("--memory-swap-max requires --memory-max")
+    max_parsed: tuple[str, int] | None = None
+    swap_parsed: tuple[str, int] | None = None
+    if args.memory_max is not None:
+        try:
+            max_parsed = parse_memory_limit(args.memory_max, allow_zero=False)
+            if args.memory_swap_max is not None:
+                swap_parsed = parse_memory_limit(args.memory_swap_max, allow_zero=True)
+        except ValueError as error:
+            parser.error(str(error))
+
     width, height = map(int, args.size.lower().split("x"))
     if not (160 <= width <= 4096 and 120 <= height <= 4096):
         parser.error("size outside 160x120..4096x4096")
+
+    if max_parsed is not None and raw_scope_boot is None:
+        return supervise_scoped_launch(
+            args.directory,
+            max_parsed[0],
+            max_parsed[1],
+            swap_parsed[0] if swap_parsed is not None else None,
+            swap_parsed[1] if swap_parsed is not None else None,
+        )
+
+    scope_boot: dict | None = None
+    scope_unit: str | None = None
+    if raw_scope_boot is not None:
+        scope_boot = json.loads(raw_scope_boot)
+        scope_unit = scope_boot["unit"]
+        cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
+        _rel, eff_max, eff_swap = verify_scope_limits(
+            scope_unit,
+            int(scope_boot["max_bytes"]),
+            scope_boot["swap_bytes"],
+            cgroup_root=cgroup_root,
+        )
+        raise_oom_score_adj(300)
+        swap_note = f", memory.swap.max={eff_swap}" if eff_swap is not None else ""
+        print(
+            f"private desktop: scope {scope_unit} verified (memory.max={eff_max}{swap_note})",
+            file=sys.stderr,
+        )
     os.umask(0o077)
     try:
         session_dir = open_session_dir(args.directory, create=True, lock=True)
@@ -354,6 +627,8 @@ def main():
                     mcp_stdio = None
             resources.callback(_close_unused_mcp_stdio)
         resources.callback(session_dir.remove_empty_if_created)
+        if scope_boot is not None:
+            acknowledge_inner_scope(session_dir, scope_boot)
         server, control_pin = bind_pinned_socket(session_dir, "control.sock")
         resources.enter_context(server)
         resources.callback(control_pin.unlink_if_same)
@@ -382,7 +657,7 @@ def main():
 
         if args.xwayland and not shutil.which("Xwayland", path=env["PATH"]):
             parser.error("missing Xwayland in PATH")
-        app_id = new_app_id()
+        app_id = scope_boot["id"] if scope_boot is not None else new_app_id()
         config = runtime / "sway.conf"
         config.write_text(
             f"xwayland {'force' if args.xwayland else 'disable'}\nswaybg_command -\ndefault_border none\n"
@@ -447,7 +722,7 @@ def main():
                         "sway": Path(env["SWAYSOCK"]).name,
                         "dbus": "bus",
                         "display": env.get("DISPLAY"),
-                        "scope": None,
+                        "scope": scope_unit,
                     },
                     separators=(",", ":"),
                 ).encode()

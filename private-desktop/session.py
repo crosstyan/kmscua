@@ -21,6 +21,8 @@ MAX_XDG_RUNTIME_BASE = MAX_UNIX_PATH - len("/cua-12345678/sway-ipc.4294967295.41
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 APP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 DISPLAY_RE = re.compile(r"^:[0-9]+$")
+MEM_SIZE_RE = re.compile(r"^([1-9][0-9]*)([MG])$")
+MAX_MEM_LIMIT_BYTES = 1024 << 30
 O_PATH = getattr(os, "O_PATH", 0o10000000)
 PEERCRED_STRUCT = struct.Struct("3i")
 
@@ -533,6 +535,126 @@ def validate_app_env(raw: bytes) -> dict:
         "display": display,
         "scope": scope,
     }
+
+
+def parse_memory_limit(raw: str, *, allow_zero: bool = False) -> tuple[str, int]:
+    if not isinstance(raw, str):
+        raise ValueError("expected memory size string")
+    if allow_zero and raw == "0":
+        return "0", 0
+    m = MEM_SIZE_RE.fullmatch(raw)
+    if not m:
+        allowed = "0 or positive integer with M or G" if allow_zero else "positive integer with M or G"
+        raise ValueError(f"invalid memory limit {raw!r} (expected {allowed})")
+    count = int(m.group(1))
+    scale = (1 << 20) if m.group(2) == "M" else (1 << 30)
+    total = count * scale
+    if total <= 0 or total > MAX_MEM_LIMIT_BYTES:
+        raise ValueError(f"memory limit out of range: {raw!r}")
+    return f"{count}{m.group(2)}", total
+
+
+def raise_oom_score_adj(target: int = 300) -> None:
+    try:
+        cur = int(Path("/proc/self/oom_score_adj").read_text().strip())
+        if cur < target:
+            Path("/proc/self/oom_score_adj").write_text(f"{target}\n")
+    except (OSError, ValueError):
+        pass
+
+
+def read_unified_cgroup(pid: int | str = "self", *, proc_root: Path = Path("/proc")) -> str:
+    raw = _read_bounded(proc_root / str(pid) / "cgroup", limit=16384)
+    if not raw:
+        raise RuntimeError(f"cannot read /proc/{pid}/cgroup")
+    lines = [line for line in raw.decode("utf-8", errors="replace").splitlines() if line]
+    if len(lines) != 1 or not lines[0].startswith("0::"):
+        raise RuntimeError("unified cgroup v2 hierarchy is required for --memory-max")
+    rel = lines[0][3:].strip()
+    if not rel.startswith("/") or ".." in Path(rel).parts:
+        raise RuntimeError(f"invalid unified cgroup path: {rel!r}")
+    return rel
+
+
+def verify_scope_limits(
+    unit: str,
+    want_max: int,
+    want_swap: int | None,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> tuple[str, int, int | None]:
+    rel = read_unified_cgroup("self", proc_root=proc_root)
+    if Path(rel).name != unit:
+        raise RuntimeError(f"process is not inside expected scope {unit} (got {rel})")
+    cg_dir = cgroup_root / rel.lstrip("/")
+    if not cg_dir.is_dir():
+        raise RuntimeError(f"scope cgroup directory missing: {cg_dir}")
+    try:
+        raw_max = (cg_dir / "memory.max").read_text().strip()
+    except OSError as error:
+        raise RuntimeError(f"cannot read scope memory.max: {error}") from error
+    if not raw_max.isdigit() or int(raw_max) > want_max:
+        raise RuntimeError(f"scope memory.max not enforced (expected <={want_max}, got {raw_max!r})")
+    eff_max = int(raw_max)
+    eff_swap: int | None = None
+    if want_swap is not None:
+        try:
+            raw_swap = (cg_dir / "memory.swap.max").read_text().strip()
+        except OSError as error:
+            raise RuntimeError(f"cannot read scope memory.swap.max: {error}") from error
+        if not raw_swap.isdigit() or int(raw_swap) > want_swap:
+            raise RuntimeError(
+                f"scope memory.swap.max not enforced (expected <={want_swap}, got {raw_swap!r})"
+            )
+        eff_swap = int(raw_swap)
+    return rel, eff_max, eff_swap
+
+
+def join_verified_scope(
+    expected_scope: str,
+    peer_pid: int,
+    pin: PinnedSocket,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> None:
+    uid = os.getuid()
+    if peer_pid <= 0:
+        raise RuntimeError("cannot verify scope peer PID")
+    try:
+        peer_st = os.stat(proc_root / str(peer_pid))
+    except OSError as error:
+        raise RuntimeError(f"private desktop peer exited before scope join: {error}") from error
+    if peer_st.st_uid != uid:
+        raise RuntimeError("private desktop peer UID mismatch")
+
+    peer_rel = read_unified_cgroup(peer_pid, proc_root=proc_root)
+    if Path(peer_rel).name != expected_scope:
+        raise RuntimeError(f"private desktop peer is not in expected scope {expected_scope}")
+    cg_dir = cgroup_root / peer_rel.lstrip("/")
+    procs_file = cg_dir / "cgroup.procs"
+    if not cg_dir.is_dir() or not procs_file.is_file():
+        raise RuntimeError(f"delegated scope cgroup unavailable at {cg_dir}")
+
+    pin.require_match()
+    self_rel = read_unified_cgroup("self", proc_root=proc_root)
+    if self_rel != peer_rel:
+        try:
+            fd = os.open(procs_file, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+        except OSError as error:
+            raise RuntimeError(
+                f"cannot join private desktop memory scope {expected_scope} ({error}); "
+                "run from the same user session or launch directly via private-desktop/start -- PROGRAM"
+            ) from error
+        joined_rel = read_unified_cgroup("self", proc_root=proc_root)
+        if joined_rel != peer_rel:
+            raise RuntimeError(f"scope migration into {expected_scope} was not applied")
+    raise_oom_score_adj(300)
 
 
 class ManagedGroup:
