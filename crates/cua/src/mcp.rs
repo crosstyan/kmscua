@@ -142,6 +142,7 @@ struct HeldButton {
     button: Button,
     backend: Arc<dyn Backend>,
     pin_id: Option<(u64, u64)>,
+    press_id: u64,
 }
 
 #[derive(Default)]
@@ -149,6 +150,37 @@ struct LeftButtonState {
     closing: bool,
     held: Option<HeldButton>,
     stale_after_turnover: bool,
+    next_press_id: u64,
+}
+
+#[derive(Clone)]
+struct TurnCancel {
+    is_cancelled_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl TurnCancel {
+    fn is_cancelled(&self) -> bool {
+        (self.is_cancelled_fn)() || *self.rx.borrow()
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.rx.clone();
+        if *rx.borrow_and_update() || (self.is_cancelled_fn)() {
+            return;
+        }
+        let _ = rx.changed().await;
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SpawnedButtonBarrier {
+    pub entered: Arc<tokio::sync::Notify>,
+    pub resume: Arc<tokio::sync::Notify>,
 }
 
 const BUTTON_CALL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -168,6 +200,9 @@ pub struct CuaServer {
     active_pin_id: Option<(u64, u64)>,
     missing_cuad_error: Option<String>,
     frame_published_in_turn: Option<Arc<std::sync::atomic::AtomicBool>>,
+    turn_cancel: Option<TurnCancel>,
+    #[cfg(test)]
+    spawned_button_barrier: Arc<Mutex<Option<SpawnedButtonBarrier>>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
@@ -340,11 +375,41 @@ impl CuaServer {
         Ok(())
     }
 
+    pub(super) fn is_turn_cancelled(&self) -> bool {
+        self.turn_cancel.as_ref().is_some_and(TurnCancel::is_cancelled)
+    }
+
+    pub(super) fn check_not_cancelled(&self) -> Result<(), ErrorData> {
+        if self.is_turn_cancelled() {
+            return Err(ErrorData::internal_error("request cancelled", None));
+        }
+        Ok(())
+    }
+
+    async fn sleep_cancellable(&self, duration: Duration) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
+        if let Some(cancel) = &self.turn_cancel {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(ErrorData::internal_error("request cancelled", None)),
+                _ = tokio::time::sleep(duration) => {
+                    self.check_not_cancelled()?;
+                    Ok(())
+                }
+            }
+        } else {
+            tokio::time::sleep(duration).await;
+            Ok(())
+        }
+    }
+
     fn mark_frame_ready(&self, target: DisplayTarget, region: Option<Rect>, view: View) {
         *self.screen.lock().unwrap() = Screen::Ready { target, region, view };
-        self.endpoint_state.lock().unwrap().needs_frame_after_turnover = false;
         if let Some(flag) = &self.frame_published_in_turn {
             flag.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            // Direct unit-test helper call outside `ServerHandler::call_tool`.
+            self.endpoint_state.lock().unwrap().needs_frame_after_turnover = false;
         }
     }
 
@@ -383,11 +448,13 @@ impl CuaServer {
         &self,
         tool_name: &str,
         frame_flag: Arc<std::sync::atomic::AtomicBool>,
+        turn_cancel: TurnCancel,
     ) -> (Self, Option<(u64, u64)>) {
         let mut turn = self.clone();
         turn.active_pin_id = None;
         turn.missing_cuad_error = None;
         turn.frame_published_in_turn = Some(frame_flag);
+        turn.turn_cancel = Some(turn_cancel);
         let endpoint = self.endpoint_state.lock().unwrap().endpoint.clone();
         match endpoint {
             Endpoint::Untracked => (turn, None),
@@ -692,36 +759,37 @@ impl CuaServer {
         timeout: u32,
         threshold: f32,
     ) -> Result<(bool, f32, f32), ErrorData> {
+        self.check_not_cancelled()?;
         if !(0.0..=1.0).contains(&threshold) {
             return Err(bad("threshold must be a fraction from 0 to 1"));
         }
         let region = region.or(self.screen.lock().unwrap().region());
         let timeout = Duration::from_millis(timeout.into());
-        self.blocking(move |c| {
-            let start = Instant::now();
-            let mut base = c.sample(region)?;
-            let mut quiet = Instant::now();
-            loop {
-                std::thread::sleep(Duration::from_millis(120).min(timeout.saturating_sub(start.elapsed())));
-                let next = c.sample(region)?;
-                let ratio = Self::changed_ratio(&base, &next);
-                let matched = match until {
-                    Until::Changed => ratio >= threshold,
-                    Until::Stable(ms) => {
-                        if ratio > threshold {
-                            quiet = Instant::now();
-                        }
-                        base = next;
-                        quiet.elapsed() >= Duration::from_millis(ms.into())
+        let start = Instant::now();
+        let mut base = self.blocking(move |c| c.sample(region)).await?;
+        let mut quiet = Instant::now();
+        loop {
+            self.check_not_cancelled()?;
+            let sleep_for = Duration::from_millis(120).min(timeout.saturating_sub(start.elapsed()));
+            self.sleep_cancellable(sleep_for).await?;
+            let next = self.blocking(move |c| c.sample(region)).await?;
+            let ratio = Self::changed_ratio(&base, &next);
+            let matched = match until {
+                Until::Changed => ratio >= threshold,
+                Until::Stable(ms) => {
+                    if ratio > threshold {
+                        quiet = Instant::now();
                     }
-                };
-                let elapsed = start.elapsed();
-                if matched || elapsed >= timeout {
-                    return Ok((matched, elapsed.as_secs_f32(), ratio));
+                    base = next;
+                    quiet.elapsed() >= Duration::from_millis(ms.into())
                 }
+            };
+            let elapsed = start.elapsed();
+            if matched || elapsed >= timeout {
+                self.check_not_cancelled()?;
+                return Ok((matched, elapsed.as_secs_f32(), ratio));
             }
-        })
-        .await
+        }
     }
 
     async fn done(&self, settle: bool) -> Result<CallToolResult, ErrorData> {
@@ -792,13 +860,16 @@ impl CuaServer {
         count: u32,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let button = self.physical(button).await;
+        self.check_not_cancelled()?;
         let m = modifiers(text);
         let req = self.guard(layout_rev, Request::Click { x, y, button, count, modifiers: m });
         self.blocking(move |c| c.call(&req)).await.map(|_| ())
     }
 
     async fn do_move(&self, (x, y): (i32, i32), layout_rev: u64) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let req = self.guard(layout_rev, Request::PointerMove { x, y });
         self.blocking(move |c| c.call(&req)).await.map(|_| ())
     }
@@ -810,8 +881,10 @@ impl CuaServer {
         layout_rev: u64,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let m = modifiers(text);
         let button = self.physical(Button::Left).await;
+        self.check_not_cancelled()?;
         let req = self.guard(
             layout_rev,
             Request::Drag { from_x: fx, from_y: fy, to_x: tx, to_y: ty, button, steps: 16, modifiers: m },
@@ -820,6 +893,7 @@ impl CuaServer {
     }
 
     async fn do_key(&self, text: &str, repeat: u32, layout_rev: u64) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let combo = text.to_string();
         let n = repeat.clamp(1, 100);
         let requires_guard = self.backend.requires_layout_guard();
@@ -835,6 +909,7 @@ impl CuaServer {
     }
 
     async fn do_hold_key(&self, text: &str, duration: f32, layout_rev: u64) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let combo = text.to_string();
         let secs = duration.clamp(0.0, 100.0);
         let req = self.guard(layout_rev, Request::KeyHold { keys: vec![combo], seconds: secs });
@@ -842,22 +917,46 @@ impl CuaServer {
     }
 
     async fn do_type(&self, text: &str, layout_rev: u64) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let t = text.to_string();
         self.blocking(move |c| kmscua_desktop::type_text_guarded(c, &t, layout_rev)).await
     }
 
+    fn endpoint_pin_still_matches(ep_state: &Mutex<EndpointState>, expected_pin: Option<(u64, u64)>) -> bool {
+        let Some(want) = expected_pin else {
+            return true;
+        };
+        let (recorded, endpoint) = {
+            let ep = ep_state.lock().unwrap();
+            (ep.pin.as_ref().map(|(_, id)| *id), ep.endpoint.clone())
+        };
+        if recorded != Some(want) {
+            return false;
+        }
+        match endpoint {
+            Endpoint::Cuad { path } => open_cuad_socket_pin(&path).is_ok_and(|(_, cur)| cur == want),
+            Endpoint::Private { dir, dir_pin, .. } => {
+                matches!(inspect_private_socket_pin(&dir, &dir_pin, Some(want)), PrivatePinStatus::Matching(cur) if cur == want)
+            }
+            Endpoint::Untracked => true,
+        }
+    }
+
     async fn do_button(&self, button: Button, down: bool) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         self.check_cuad_available()?;
         if button != Button::Left {
             if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
                 return Err(bad("take a screenshot before sending input"));
             }
             let physical = self.physical(button).await;
+            self.check_not_cancelled()?;
             return self
                 .blocking(move |c| c.call(&Request::PointerButton { button: physical, down }))
                 .await
                 .map(|_| ());
         }
+        let pin_id = self.active_pin_id;
         if down {
             if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
                 return Err(bad("take a screenshot before sending input"));
@@ -872,22 +971,45 @@ impl CuaServer {
                 }
             }
             let p = self.physical(Button::Left).await;
-            let state = self.left_button.clone();
+            let mut st = self.left_button.clone().lock_owned().await;
+            self.check_not_cancelled()?;
+            if st.closing {
+                return Err(ErrorData::internal_error("server shutting down", None));
+            }
+            if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
+                return Err(bad("take a screenshot before sending input"));
+            }
+            if !Self::endpoint_pin_still_matches(&self.endpoint_state, pin_id) {
+                return Err(ErrorData::internal_error("daemon socket replaced before button press", None));
+            }
+            if st.held.is_some() {
+                return Err(bad("left mouse button is already held; call left_mouse_up first"));
+            }
+            st.next_press_id += 1;
+            let press_id = st.next_press_id;
             let ep_state = self.endpoint_state.clone();
             let shutdown_signaled = self.shutdown_signaled.clone();
             let backend = self.backend.clone();
-            let pin_id = self.active_pin_id;
-            // Spawn so cancelling `serve()` on SIGTERM/EOF cannot abort the press mid-flight
-            // and skip `cleanup_left_button` serialization.
+            #[cfg(test)]
+            let barrier = self.spawned_button_barrier.lock().unwrap().take();
+            // Hold `OwnedMutexGuard` across `tokio::spawn` so no turnover reset or newer press
+            // can overtake this task before it completes!
+            st.held = Some(HeldButton { button: p, backend: backend.clone(), pin_id, press_id });
             tokio::spawn(async move {
-                let mut st = state.lock().await;
+                #[cfg(test)]
+                if let Some(b_hook) = barrier {
+                    b_hook.entered.notify_waiters();
+                    b_hook.resume.notified().await;
+                }
                 if st.closing {
+                    if !Self::endpoint_pin_still_matches(&ep_state, pin_id)
+                        && st.held.as_ref().is_some_and(|h| h.press_id == press_id)
+                    {
+                        st.held = None;
+                        st.stale_after_turnover = true;
+                    }
                     return Err(ErrorData::internal_error("server shutting down", None));
                 }
-                if st.held.is_some() {
-                    return Err(bad("left mouse button is already held; call left_mouse_up first"));
-                }
-                st.held = Some(HeldButton { button: p, backend: backend.clone(), pin_id });
                 let b = backend.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     b.call_timeout(&Request::PointerButton { button: p, down: true }, BUTTON_CALL_TIMEOUT)
@@ -897,9 +1019,10 @@ impl CuaServer {
                 .and_then(|r| r);
                 match res {
                     Ok(_) => {
-                        let current_pin = ep_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
-                        if pin_id.is_some() && current_pin != pin_id {
-                            st.held = None;
+                        if !Self::endpoint_pin_still_matches(&ep_state, pin_id) {
+                            if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
+                                st.held = None;
+                            }
                             st.stale_after_turnover = true;
                         } else {
                             st.stale_after_turnover = false;
@@ -907,13 +1030,15 @@ impl CuaServer {
                         Ok(())
                     }
                     Err(e) => {
-                        // If shutdown has already been signaled, leave `st.held` and hand
-                        // off immediately so `cleanup_left_button` performs one bounded release.
                         if shutdown_signaled.load(std::sync::atomic::Ordering::Acquire) {
+                            if !Self::endpoint_pin_still_matches(&ep_state, pin_id)
+                                && st.held.as_ref().is_some_and(|h| h.press_id == press_id)
+                            {
+                                st.held = None;
+                                st.stale_after_turnover = true;
+                            }
                             return Err(err(e));
                         }
-                        // Transport/reply failure is ambiguous: the backend may have applied `down`
-                        // before dropping the reply. Attempt matching `up` on the SAME pinned backend!
                         let b2 = backend.clone();
                         let up_res = tokio::task::spawn_blocking(move || {
                             b2.call_timeout(
@@ -926,12 +1051,24 @@ impl CuaServer {
                         .and_then(|r| r);
                         match up_res {
                             Ok(_) => {
-                                st.held = None;
+                                if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
+                                    st.held = None;
+                                }
                                 Err(err(e))
                             }
-                            Err(up_err) => Err(err(e.context(format!(
-                                "button press failed and compensating release failed: {up_err:#}"
-                            )))),
+                            Err(up_err) => {
+                                // If the pinned daemon was replaced, clearing the dead generation's
+                                // hold prevents blocking a replacement daemon session.
+                                if !Self::endpoint_pin_still_matches(&ep_state, pin_id)
+                                    && st.held.as_ref().is_some_and(|h| h.press_id == press_id)
+                                {
+                                    st.held = None;
+                                    st.stale_after_turnover = true;
+                                }
+                                Err(err(e.context(format!(
+                                    "button press failed and compensating release failed: {up_err:#}"
+                                ))))
+                            }
                         }
                     }
                 }
@@ -939,7 +1076,7 @@ impl CuaServer {
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
         } else {
-            let saved = {
+            let need_fallback = {
                 let st = self.left_button.lock().await;
                 if st.closing {
                     return Err(ErrorData::internal_error("server shutting down", None));
@@ -949,33 +1086,77 @@ impl CuaServer {
                         "no left mouse button is held on the replacement daemon session; call left_mouse_down after taking a fresh screenshot",
                     ));
                 }
-                st.held.clone()
+                st.held.is_none()
             };
-            let fallback = match &saved {
-                Some(_) => None,
+            let fallback = if need_fallback {
+                if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
+                    return Err(bad("take a screenshot before sending input"));
+                }
+                Some(self.physical(Button::Left).await)
+            } else {
+                None
+            };
+            let mut st = self.left_button.clone().lock_owned().await;
+            self.check_not_cancelled()?;
+            if st.closing {
+                return Err(ErrorData::internal_error("server shutting down", None));
+            }
+            if st.held.is_none() && st.stale_after_turnover {
+                return Err(bad(
+                    "no left mouse button is held on the replacement daemon session; call left_mouse_down after taking a fresh screenshot",
+                ));
+            }
+            let (expected_press_id, expected_pin, p, b) = match &st.held {
+                Some(held) => {
+                    if held.pin_id != pin_id {
+                        return Err(ErrorData::internal_error(
+                            "daemon socket replaced before button release",
+                            None,
+                        ));
+                    }
+                    (Some(held.press_id), held.pin_id, held.button, held.backend.clone())
+                }
                 None => {
                     if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
                         return Err(bad("take a screenshot before sending input"));
                     }
-                    Some(self.physical(Button::Left).await)
+                    if !Self::endpoint_pin_still_matches(&self.endpoint_state, pin_id) {
+                        return Err(ErrorData::internal_error(
+                            "daemon socket replaced before button release",
+                            None,
+                        ));
+                    }
+                    (None, pin_id, fallback.unwrap_or(Button::Left), self.backend.clone())
                 }
             };
-            let state = self.left_button.clone();
-            let turn_backend = self.backend.clone();
+            let ep_state = self.endpoint_state.clone();
+            #[cfg(test)]
+            let barrier = self.spawned_button_barrier.lock().unwrap().take();
             tokio::spawn(async move {
-                let mut st = state.lock().await;
+                #[cfg(test)]
+                if let Some(b_hook) = barrier {
+                    b_hook.entered.notify_waiters();
+                    b_hook.resume.notified().await;
+                }
                 if st.closing {
                     return Err(ErrorData::internal_error("server shutting down", None));
                 }
-                if st.held.is_none() && st.stale_after_turnover {
-                    return Err(bad(
-                        "no left mouse button is held on the replacement daemon session; call left_mouse_down after taking a fresh screenshot",
+                if let Some(want_id) = expected_press_id {
+                    if !st.held.as_ref().is_some_and(|h| h.press_id == want_id && h.pin_id == expected_pin) {
+                        return Err(ErrorData::internal_error(
+                            "held button state changed before release",
+                            None,
+                        ));
+                    }
+                } else if st.held.is_some()
+                    || st.stale_after_turnover
+                    || !Self::endpoint_pin_still_matches(&ep_state, expected_pin)
+                {
+                    return Err(ErrorData::internal_error(
+                        "button session state changed before release",
+                        None,
                     ));
                 }
-                let (p, b) = match &st.held {
-                    Some(held) => (held.button, held.backend.clone()),
-                    None => (fallback.unwrap_or(Button::Left), turn_backend),
-                };
                 let res = tokio::task::spawn_blocking(move || {
                     b.call_timeout(&Request::PointerButton { button: p, down: false }, BUTTON_CALL_TIMEOUT)
                 })
@@ -984,15 +1165,39 @@ impl CuaServer {
                 .and_then(|r| r);
                 match res {
                     Ok(_) => {
-                        st.held = None;
+                        if let Some(want_id) = expected_press_id {
+                            if st.held.as_ref().is_some_and(|h| h.press_id == want_id) {
+                                st.held = None;
+                            }
+                        }
                         Ok(())
                     }
-                    Err(e) => Err(err(e)),
+                    Err(e) => {
+                        if let Some(want_id) = expected_press_id {
+                            if !Self::endpoint_pin_still_matches(&ep_state, expected_pin)
+                                && st.held.as_ref().is_some_and(|h| h.press_id == want_id)
+                            {
+                                st.held = None;
+                                st.stale_after_turnover = true;
+                            }
+                        }
+                        Err(err(e))
+                    }
                 }
             })
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_spawned_button_barrier(&self) -> SpawnedButtonBarrier {
+        let barrier = SpawnedButtonBarrier {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            resume: Arc::new(tokio::sync::Notify::new()),
+        };
+        *self.spawned_button_barrier.lock().unwrap() = Some(barrier.clone());
+        barrier
     }
 
     #[cfg(test)]
@@ -1002,7 +1207,7 @@ impl CuaServer {
     }
 
     async fn do_cursor_position(&self) -> Result<String, ErrorData> {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        self.sleep_cancellable(Duration::from_millis(60)).await?;
         let (x, y) = self.cursor_scanout().await?;
         let v = self.view()?;
         let r = v.source;
@@ -1087,6 +1292,9 @@ impl CuaServer {
             active_pin_id: None,
             missing_cuad_error: None,
             frame_published_in_turn: None,
+            turn_cancel: None,
+            #[cfg(test)]
+            spawned_button_barrier: Arc::new(Mutex::new(None)),
             dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1178,7 +1386,7 @@ impl CuaServer {
     #[tool(name = "wait", description = "Wait for `duration` seconds, then take a screenshot.")]
     async fn wait(&self, Parameters(p): Parameters<WaitParams>) -> Result<CallToolResult, ErrorData> {
         let secs = p.duration.clamp(0.0, 100.0);
-        tokio::time::sleep(Duration::from_secs_f32(secs)).await;
+        self.sleep_cancellable(Duration::from_secs_f32(secs)).await?;
         let max_side = p.max_side.or(Some(self.max_side));
         Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
     }
@@ -1299,41 +1507,70 @@ impl ServerHandler for CuaServer {
         }
 
         let frame_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pre_turn_needed_frame = self.endpoint_state.lock().unwrap().needs_frame_after_turnover;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(ct.is_cancelled());
+        let ct_fn = ct.clone();
+        let turn_cancel =
+            TurnCancel { is_cancelled_fn: Arc::new(move || ct_fn.is_cancelled()), rx: cancel_rx };
+
         struct TurnCancelGuard<'a> {
             server: &'a CuaServer,
             frame_published: Arc<std::sync::atomic::AtomicBool>,
+            needed_frame_at_start: bool,
             completed: bool,
         }
         impl Drop for TurnCancelGuard<'_> {
             fn drop(&mut self) {
                 if !self.completed {
                     let published = self.frame_published.load(std::sync::atomic::Ordering::Acquire);
-                    let has_notice = {
+                    let must_require_frame = {
                         let mut ep = self.server.endpoint_state.lock().unwrap();
-                        if ep.pending_notice.is_some() {
+                        if self.needed_frame_at_start || ep.pending_notice.is_some() {
                             ep.needs_frame_after_turnover = true;
-                            true
-                        } else {
-                            false
                         }
+                        ep.needs_frame_after_turnover
                     };
-                    if published || has_notice {
+                    if published || must_require_frame {
                         self.server.invalidate_screen();
                     }
                 }
             }
         }
-        let mut guard =
-            TurnCancelGuard { server: self, frame_published: frame_flag.clone(), completed: false };
-        let (turn_server, entry_pin_id) = self.prepare_turn(request.name.as_ref(), frame_flag).await;
+        let mut guard = TurnCancelGuard {
+            server: self,
+            frame_published: frame_flag.clone(),
+            needed_frame_at_start: pre_turn_needed_frame,
+            completed: false,
+        };
+        let (turn_server, entry_pin_id) =
+            self.prepare_turn(request.name.as_ref(), frame_flag.clone(), turn_cancel).await;
+        guard.needed_frame_at_start |= self.endpoint_state.lock().unwrap().needs_frame_after_turnover;
         if ct.is_cancelled() {
+            let _ = cancel_tx.send(true);
             return Err(ErrorData::internal_error("request cancelled", None));
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(&turn_server, request, context);
-        let raw_result = turn_server.tool_router.call(call).await;
+        let raw_result = {
+            let ct_watch = ct.clone();
+            let watch_fut = async {
+                ct_watch.cancelled().await;
+                let _ = cancel_tx.send(true);
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                biased;
+                res = turn_server.tool_router.call(call) => res,
+                _ = watch_fut => unreachable!(),
+            }
+        };
         self.finish_turn_observation(entry_pin_id).await;
         if ct.is_cancelled() {
             return Err(ErrorData::internal_error("request cancelled", None));
+        }
+        if frame_flag.load(std::sync::atomic::Ordering::Acquire)
+            && matches!(&*self.screen.lock().unwrap(), Screen::Ready { .. })
+        {
+            self.endpoint_state.lock().unwrap().needs_frame_after_turnover = false;
         }
         let final_result = self.drain_notice_into(raw_result);
         guard.completed = true;

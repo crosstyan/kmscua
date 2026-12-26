@@ -43,14 +43,23 @@ class Tablet:
         if self.channel.recv(256) != b"ok":
             raise RuntimeError("private tablet rejected an event")
 
-    def stroke(self, body, client):
+    def stroke(self, body, client, *, stop_fd=None, stop_check=None):
         eraser, samples = parse_stroke(body, self.width, self.height)
         peer = select.poll()
         peer.register(client, 0)
+        if stop_fd is not None and stop_fd >= 0:
+            peer.register(stop_fd, select.POLLIN)
 
         def wait_until(deadline):
+            if stop_check is not None and stop_check():
+                raise RuntimeError("pen cancelled: private desktop stopping")
             remaining = deadline - time.monotonic_ns()
-            if peer.poll(max(0, (remaining + 999_999) // 1_000_000)):
+            events = peer.poll(max(0, (remaining + 999_999) // 1_000_000))
+            if events:
+                if stop_check is not None and stop_check():
+                    raise RuntimeError("pen cancelled: private desktop stopping")
+                if stop_fd is not None and any(fd == stop_fd for fd, _ in events):
+                    raise RuntimeError("pen cancelled: private desktop stopping")
                 raise ConnectionError("pen cancelled: client disconnected")
 
         tool = "eraser" if eraser else "pen"

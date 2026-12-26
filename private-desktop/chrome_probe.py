@@ -66,6 +66,24 @@ def _set_nonblocking(fd: int) -> None:
     fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
 
 
+def _read_file_tail(file_obj: Any, *, max_chars: int = 2000, max_bytes: int = 8192) -> str:
+    """Read at most `max_bytes` from the end of `file_obj` via `os.pread` without mutating its offset."""
+    if file_obj is None:
+        return ""
+    try:
+        fd = file_obj.fileno()
+        size = os.fstat(fd).st_size
+        if size <= 0:
+            return ""
+        read_len = min(size, max_bytes)
+        offset = max(0, size - read_len)
+        data = os.pread(fd, read_len, offset)
+    except (OSError, ValueError):
+        return ""
+    text = data.decode("utf-8", errors="replace").strip()
+    return text[-max_chars:] if len(text) > max_chars else text
+
+
 def _waitid_no_reap(pid: int) -> tuple[str, int | None]:
     """Inspect direct child `pid` via waitid(WNOWAIT) without reaping it.
 
@@ -286,8 +304,6 @@ class CdpPipe:
     ):
         self._r_fd: int | None = r_fd
         self._w_fd: int | None = w_fd
-        _set_nonblocking(r_fd)
-        _set_nonblocking(w_fd)
         self.proc = proc
         self._log_file = log_file
         self.deadline = deadline if deadline is not None else (time.monotonic() + DEFAULT_TIMEOUT_S)
@@ -295,6 +311,8 @@ class CdpPipe:
         self._pending = bytearray()
         self._seq = 0
         self.session_id: str | None = None
+        _set_nonblocking(r_fd)
+        _set_nonblocking(w_fd)
 
     @classmethod
     def launch(
@@ -303,6 +321,8 @@ class CdpPipe:
         env: dict[str, str],
         *,
         deadline: float | None = None,
+        on_spawn: Callable[[subprocess.Popen[bytes]], None] | None = None,
+        on_post_spawn_cleanup: Callable[[bool], None] | None = None,
     ) -> "CdpPipe":
         _ensure_default_sigchld()
         log_file = tempfile.TemporaryFile()
@@ -319,25 +339,38 @@ class CdpPipe:
         except OSError as exc:
             log_file.close()
             raise ProbeError(f"failed to launch browser: {exc}") from exc
-        assert proc.stdin is not None and proc.stdout is not None
-        return cls(
-            proc.stdout.fileno(),
-            proc.stdin.fileno(),
-            proc=proc,
-            log_file=log_file,
-            deadline=deadline,
-        )
+        if on_spawn is not None:
+            on_spawn(proc)
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            return cls(
+                proc.stdout.fileno(),
+                proc.stdin.fileno(),
+                proc=proc,
+                log_file=log_file,
+                deadline=deadline,
+            )
+        except BaseException:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                clean = terminate_pinned_group(proc)
+            except BaseException:
+                clean = False
+            if on_post_spawn_cleanup is not None:
+                on_post_spawn_cleanup(clean)
+            try:
+                log_file.close()
+            except OSError:
+                pass
+            raise
 
     def stderr_tail(self, limit: int = 2000) -> str:
-        if self._log_file is None:
-            return ""
-        try:
-            self._log_file.seek(0)
-            data = self._log_file.read()
-        except OSError:
-            return ""
-        text = data.decode(errors="replace").strip()
-        return text[-limit:] if len(text) > limit else text
+        return _read_file_tail(self._log_file, max_chars=limit)
 
     def _wait_leader_zombie_no_reap(self, wait_s: float = 0.5) -> int | None:
         if self.proc is None:
@@ -544,6 +577,10 @@ class CuaMcpClient:
     def __init__(self, cua_path: str, session_dir: Path, deadline: float):
         _ensure_default_sigchld()
         self.deadline = deadline
+        self._r_fd: int | None = None
+        self._w_fd: int | None = None
+        self._buf = bytearray()
+        self._ids = count(1)
         self._err_file: Any = tempfile.TemporaryFile()
         try:
             self.proc = subprocess.Popen(
@@ -558,14 +595,12 @@ class CuaMcpClient:
             self._err_file = None
             raise ProbeError(f"failed to launch cua mcp: {exc}") from exc
 
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self._r_fd = self.proc.stdout.fileno()
-        self._w_fd = self.proc.stdin.fileno()
-        _set_nonblocking(self._r_fd)
-        _set_nonblocking(self._w_fd)
-        self._buf = bytearray()
-        self._ids = count(1)
         try:
+            assert self.proc.stdin is not None and self.proc.stdout is not None
+            self._r_fd = self.proc.stdout.fileno()
+            self._w_fd = self.proc.stdin.fileno()
+            _set_nonblocking(self._r_fd)
+            _set_nonblocking(self._w_fd)
             self._rpc(
                 "initialize",
                 {
@@ -581,17 +616,11 @@ class CuaMcpClient:
             raise
 
     def _stderr_tail(self, limit: int = 2000) -> str:
-        if self._err_file is None:
-            return ""
-        try:
-            self._err_file.seek(0)
-            raw = self._err_file.read()
-        except OSError:
-            return ""
-        text = raw.decode(errors="replace").strip()
-        return text[-limit:] if len(text) > limit else text
+        return _read_file_tail(self._err_file, max_chars=limit)
 
     def _write_all(self, payload: bytes) -> None:
+        if self._w_fd is None:
+            raise ProbeError("cua mcp stdin is closed")
         view = memoryview(payload)
         sent = 0
         while sent < len(view):
@@ -612,6 +641,8 @@ class CuaMcpClient:
             sent += n
 
     def _read_line(self, method: str) -> bytes:
+        if self._r_fd is None:
+            raise ProbeError("cua mcp stdout is closed")
         while True:
             nl = self._buf.find(b"\n")
             if nl != -1:
@@ -844,10 +875,27 @@ def run_probe(
 
     cdp: CdpPipe | None = None
     mcp: CuaMcpClient | None = None
-    browser_clean = True
+    browser_spawned = False
+    browser_clean = False
+
+    def _mark_spawned(_proc: subprocess.Popen[bytes]) -> None:
+        nonlocal browser_spawned, browser_clean
+        browser_spawned = True
+        browser_clean = False
+
+    def _record_launch_cleanup(clean: bool) -> None:
+        nonlocal browser_clean
+        browser_clean = clean
+
     try:
         argv = build_chrome_argv(browser, profile_dir, ozone)
-        cdp = CdpPipe.launch(argv, dict(os.environ), deadline=deadline)
+        cdp = CdpPipe.launch(
+            argv,
+            dict(os.environ),
+            deadline=deadline,
+            on_spawn=_mark_spawned,
+            on_post_spawn_cleanup=_record_launch_cleanup,
+        )
 
         ver = cdp.call("Browser.getVersion", browser_level=True)
         targets = cdp.call("Target.getTargets", browser_level=True).get("targetInfos", [])
@@ -968,13 +1016,26 @@ def run_probe(
             "focused_after": focused_after,
         }
     finally:
-        if mcp is not None:
-            mcp.close()
-        if cdp is not None:
-            browser_clean = cdp.close()
+        cleanup_err: BaseException | None = None
+        try:
+            if mcp is not None:
+                mcp.close()
+        except BaseException as exc:
+            cleanup_err = exc
+        try:
+            if cdp is not None:
+                browser_clean = cdp.close()
+            elif not browser_spawned:
+                browser_clean = True
+        except BaseException as exc:
+            browser_clean = False
+            cleanup_err = cleanup_err or exc
         cleanup_profile_dir(profile_dir, clean=browser_clean)
-        if not browser_clean and sys.exc_info()[0] is None:
-            raise ProbeError("browser process group did not terminate cleanly")
+        if sys.exc_info()[0] is None:
+            if cleanup_err is not None:
+                raise cleanup_err
+            if not browser_clean:
+                raise ProbeError("browser process group did not terminate cleanly")
 
 
 class ChromeProbeUnitTests(unittest.TestCase):
@@ -1160,6 +1221,68 @@ class ChromeProbeUnitTests(unittest.TestCase):
                     except ProcessLookupError:
                         pass
                     proc.wait(timeout=1.0)
+
+    def test_large_stderr_tail_uses_bounded_pread_without_mutating_offset(self) -> None:
+        with tempfile.TemporaryFile() as tf:
+            prefix = b"X" * (1 << 20)
+            marker = b"\nTAIL_SENTINEL_98765\n"
+            os.write(tf.fileno(), prefix + marker)
+            pos_before = os.lseek(tf.fileno(), 0, os.SEEK_CUR)
+            pread_lengths: list[int] = []
+            orig_pread = os.pread
+
+            def wrapped_pread(fd: int, n: int, off: int) -> bytes:
+                pread_lengths.append(n)
+                return orig_pread(fd, n, off)
+
+            with unittest.mock.patch("os.pread", side_effect=wrapped_pread):
+                tail = _read_file_tail(tf, max_chars=2000, max_bytes=8192)
+            pos_after = os.lseek(tf.fileno(), 0, os.SEEK_CUR)
+            self.assertEqual(pos_before, pos_after)
+            self.assertEqual(pread_lengths, [8192])
+            self.assertIn("TAIL_SENTINEL_98765", tail)
+
+    def test_failed_post_spawn_setup_terminates_browser_and_retains_profile_if_uncertain(self) -> None:
+        import unittest.mock
+
+        with tempfile.TemporaryDirectory() as td:
+            prof = Path(td) / "live-prof"
+            prof.mkdir()
+            (prof / "SingletonLock").write_text("active")
+            fake_chrome = Path(td) / "fake-chrome"
+            fake_chrome.write_text("#!/bin/sh\nsleep 30\n")
+            fake_chrome.chmod(0o755)
+
+            # 1. If post-spawn `_set_nonblocking` fails AND group termination is uncertain (False),
+            # `run_probe` MUST retain `profile_dir`!
+            with (
+                unittest.mock.patch("tempfile.mkdtemp", return_value=str(prof)),
+                unittest.mock.patch.object(
+                    sys.modules[__name__], "_set_nonblocking", side_effect=OSError("nb boom")
+                ),
+                unittest.mock.patch.object(
+                    sys.modules[__name__], "terminate_pinned_group", return_value=False
+                ) as mock_term,
+            ):
+                orig_popen = subprocess.Popen
+                spawned: list[subprocess.Popen[Any]] = []
+
+                def track_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+                    p = orig_popen(*args, **kwargs)
+                    spawned.append(p)
+                    return p
+
+                with unittest.mock.patch("subprocess.Popen", side_effect=track_popen):
+                    with self.assertRaisesRegex(OSError, "nb boom"):
+                        run_probe(Path(td), browser_path=str(fake_chrome), control_path=Path(__file__))
+                self.assertEqual(mock_term.call_count, 1)
+                self.assertTrue((prof / "SingletonLock").is_file(), "profile deleted while browser alive!")
+                for p in spawned:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    p.wait(timeout=1.0)
 
     def test_no_raf_fails(self) -> None:
         with self.assertRaisesRegex(ProbeError, "animation frame"):

@@ -644,13 +644,23 @@ fn stream_only_peer_acl_allows_read_and_stream_but_rejects_control() {
         PeerPolicy { control_uid: Some(uid.wrapping_add(1)), stream_uid: None, stream_only_uid: Some(uid) };
     let mut dispatched = 0usize;
     for denied_req in [
-        Request::Click { x: 0, y: 0, button: kmscua::Button::Left, count: 1, modifiers: vec![] },
+        Request::ActivityWatch,
+        Request::Screenshot {
+            max_side: None,
+            format: ImageFormat::Png,
+            quality: None,
+            cursor: None,
+            region: None,
+        },
         Request::PointerMove { x: 4, y: 8 },
     ] {
         let denied = run_boundary(distinct_owner, &denied_req, &mut dispatched);
-        assert!(!denied.ok && denied.error.unwrap().contains("restricted"));
+        assert!(!denied.ok && denied.error.unwrap().contains("restricted to read/stream operations"));
     }
-    assert_eq!(dispatched, 0, "denied input from dedicated viewer UID must not reach dispatch");
+    assert_eq!(
+        dispatched, 0,
+        "denied non-stream/input requests from dedicated viewer UID must not reach dispatch"
+    );
 
     let live = PeerPolicy { control_uid: None, stream_uid: None, stream_only_uid: Some(uid) };
     let denied = run_boundary(

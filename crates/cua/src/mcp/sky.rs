@@ -187,6 +187,7 @@ impl CuaServer {
         description = "Scroll at screenshot pixels x,y. Use signed wheel ticks, positive scrollY down and positive scrollX right. Omitted axes are zero."
     )]
     async fn sky_scroll(&self, Parameters(p): Parameters<Scroll>) -> Result<CallToolResult, ErrorData> {
+        self.check_not_cancelled()?;
         let view = self.view()?;
         let (x, y) = view.point(p.x, p.y)?;
         if (p.dx == 0 && p.dy == 0) || p.dx.unsigned_abs().max(p.dy.unsigned_abs()) > 100 {
@@ -243,6 +244,7 @@ impl CuaServer {
         let mut content = Vec::new();
         let mut pinned_rev = self.view().ok().map(|v| v.layout_rev).filter(|&r| r != 0);
         for (i, item) in p.actions.into_iter().enumerate() {
+            self.check_not_cancelled()?;
             if let Some(pin) = pinned_rev {
                 let current = self.view().ok().map(|v| v.layout_rev).unwrap_or(0);
                 if current != pin {
@@ -254,6 +256,7 @@ impl CuaServer {
             }
             match self.run_sky_item(item).await {
                 Ok(result) => {
+                    self.check_not_cancelled()?;
                     content.extend(
                         result
                             .content
@@ -265,6 +268,7 @@ impl CuaServer {
                     }
                 }
                 Err(e) => {
+                    self.check_not_cancelled()?;
                     content.push(Content::text(format!(
                         "actions[{i}] failed: {}. Stopped after {i} completed actions.",
                         e.message

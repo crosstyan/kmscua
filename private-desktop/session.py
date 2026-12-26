@@ -94,32 +94,35 @@ def _rmtree_fd(dir_fd: int) -> None:
     except OSError:
         pass
     dup_fd = os.dup(dir_fd)
-    with os.scandir(dup_fd) as it:
-        for entry in it:
-            name = entry.name
+    try:
+        with os.scandir(dup_fd) as it:
+            names = [entry.name for entry in it]
+    finally:
+        os.close(dup_fd)
+    for name in names:
+        try:
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            child_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
             try:
-                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                _rmtree_fd(child_fd)
+            finally:
+                os.close(child_fd)
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
             except FileNotFoundError:
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                child_fd = os.open(
-                    name,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=dir_fd,
-                )
-                try:
-                    _rmtree_fd(child_fd)
-                finally:
-                    os.close(child_fd)
-                try:
-                    os.rmdir(name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-            else:
-                try:
-                    os.unlink(name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
+                pass
+        else:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
 
 
 def _rmdir_if_same_leaf(path: Path, dev: int, ino: int) -> bool:
@@ -847,6 +850,18 @@ def verify_scope_limits(
     return rel, eff_max, eff_swap
 
 
+def _unlink_if_same_id(dir_fd: int, name: str, expected_id: tuple[int, int]) -> None:
+    try:
+        cur = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if (cur.st_dev, cur.st_ino) == expected_id:
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+
+
 def publish_and_wait_scope_ack(
     session_dir: OwnedDir,
     *,
@@ -855,9 +870,11 @@ def publish_and_wait_scope_ack(
     pid: int | None = None,
     ack_timeout: float = 5.0,
     _before_write=None,
+    _before_link=None,
 ) -> None:
     """Atomically publish complete `.scope-<token>` handshake via exclusive tmp + link
-    and wait for the outer supervisor to verify and unlink that exact inode."""
+    while keeping `pub_fd` open across the entire handshake and cleanup so its inode
+    cannot be recycled."""
     if not SCOPE_TOKEN_RE.fullmatch(token):
         raise ValueError("invalid scope handshake token")
     my_pid = os.getpid() if pid is None else pid
@@ -865,45 +882,42 @@ def publish_and_wait_scope_ack(
     tmp_name = f".scope-{token}.{my_pid}.tmp"
     payload = json.dumps({"pid": my_pid, "unit": unit}, separators=(",", ":")).encode("utf-8")
 
-    fd = os.open(
+    pub_fd = os.open(
         tmp_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
         0o600,
         dir_fd=session_dir.fd,
     )
+    st = os.fstat(pub_fd)
+    published_id = (st.st_dev, st.st_ino)
+    published_marker = False
     try:
-        if _before_write is not None:
-            _before_write()
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        st = os.fstat(fd)
-        published_id = (st.st_dev, st.st_ino)
-    except BaseException:
-        os.close(fd)
         try:
-            os.unlink(tmp_name, dir_fd=session_dir.fd)
-        except FileNotFoundError:
-            pass
-        raise
-    os.close(fd)
+            if _before_write is not None:
+                _before_write()
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(pub_fd, view[written:])
+            if _before_link is not None:
+                _before_link()
+            try:
+                tmp_cur = os.stat(tmp_name, dir_fd=session_dir.fd, follow_symlinks=False)
+            except FileNotFoundError as error:
+                raise RuntimeError("scope handshake temp file disappeared before publish") from error
+            if (tmp_cur.st_dev, tmp_cur.st_ino) != published_id:
+                raise RuntimeError("scope handshake temp file replaced before publish")
+            os.link(
+                tmp_name,
+                marker_name,
+                src_dir_fd=session_dir.fd,
+                dst_dir_fd=session_dir.fd,
+                follow_symlinks=False,
+            )
+            published_marker = True
+        finally:
+            _unlink_if_same_id(session_dir.fd, tmp_name, published_id)
 
-    try:
-        os.link(
-            tmp_name,
-            marker_name,
-            src_dir_fd=session_dir.fd,
-            dst_dir_fd=session_dir.fd,
-            follow_symlinks=False,
-        )
-    finally:
-        try:
-            os.unlink(tmp_name, dir_fd=session_dir.fd)
-        except FileNotFoundError:
-            pass
-
-    try:
         deadline = time.monotonic() + ack_timeout
         while time.monotonic() < deadline:
             try:
@@ -916,11 +930,10 @@ def publish_and_wait_scope_ack(
         raise RuntimeError("outer scope supervisor did not acknowledge startup")
     finally:
         try:
-            cur = os.stat(marker_name, dir_fd=session_dir.fd, follow_symlinks=False)
-            if (cur.st_dev, cur.st_ino) == published_id:
-                os.unlink(marker_name, dir_fd=session_dir.fd)
-        except FileNotFoundError:
-            pass
+            if published_marker:
+                _unlink_if_same_id(session_dir.fd, marker_name, published_id)
+        finally:
+            os.close(pub_fd)
 
 
 def try_consume_scope_ack(
@@ -933,8 +946,8 @@ def try_consume_scope_ack(
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     _before_unlink=None,
 ) -> tuple[int, Path] | None:
-    """Inspect and acknowledge `.scope-<token>` inside a pinned session directory.
-    Returns `(inner_pid, verified_cg_dir)` once verified and unlinked, or `None` while pending."""
+    """Inspect and acknowledge `.scope-<token>` inside a pinned session directory while
+    keeping the nonblocking marker FD open across verification and unlink."""
     if not SCOPE_TOKEN_RE.fullmatch(token):
         raise ValueError("invalid scope handshake token")
     if not os.path.lexists(norm_dir):
@@ -946,7 +959,7 @@ def try_consume_scope_ack(
         try:
             fd = os.open(
                 marker_name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
                 dir_fd=outer_dir.fd,
             )
         except FileNotFoundError:
@@ -956,50 +969,83 @@ def try_consume_scope_ack(
             if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or (st.st_mode & 0o077):
                 raise RuntimeError("invalid scope handshake file permissions")
             marker_id = (st.st_dev, st.st_ino)
-            raw = os.read(fd, 4097)
+            chunks = bytearray()
+            while len(chunks) <= 4096:
+                try:
+                    part = os.read(fd, 4097 - len(chunks))
+                except BlockingIOError:
+                    break
+                if not part:
+                    break
+                chunks.extend(part)
+            raw = bytes(chunks)
+            if not raw or len(raw) > 4096:
+                raise RuntimeError("invalid scope handshake payload length")
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise RuntimeError("invalid scope handshake payload")
+            inner_pid = data.get("pid")
+            inner_unit = data.get("unit")
+            if type(inner_pid) is not int or inner_pid <= 0 or inner_unit != unit:
+                raise RuntimeError("scope handshake payload mismatch")
+            if os.stat(proc_root / str(inner_pid)).st_uid != my_uid:
+                raise RuntimeError("scope handshake PID owner mismatch")
+            inner_rel = read_unified_cgroup(inner_pid, proc_root=proc_root)
+            if Path(inner_rel).name != unit:
+                raise RuntimeError(f"inner launcher cgroup {inner_rel} does not match {unit}")
+            if _before_unlink is not None:
+                _before_unlink()
+            if not outer_dir.matches_path():
+                raise RuntimeError("session directory replaced during scope handshake")
+            try:
+                cur = os.stat(marker_name, dir_fd=outer_dir.fd, follow_symlinks=False)
+            except FileNotFoundError as error:
+                raise RuntimeError("scope handshake marker disappeared before acknowledgement") from error
+            if (cur.st_dev, cur.st_ino) != marker_id:
+                raise RuntimeError("scope handshake marker replaced before acknowledgement")
+            os.unlink(marker_name, dir_fd=outer_dir.fd)
+            return inner_pid, cgroup_root / inner_rel.lstrip("/")
         finally:
             os.close(fd)
-        if not raw or len(raw) > 4096:
-            raise RuntimeError("invalid scope handshake payload length")
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            raise RuntimeError("invalid scope handshake payload")
-        inner_pid = data.get("pid")
-        inner_unit = data.get("unit")
-        if type(inner_pid) is not int or inner_pid <= 0 or inner_unit != unit:
-            raise RuntimeError("scope handshake payload mismatch")
-        if os.stat(proc_root / str(inner_pid)).st_uid != my_uid:
-            raise RuntimeError("scope handshake PID owner mismatch")
-        inner_rel = read_unified_cgroup(inner_pid, proc_root=proc_root)
-        if Path(inner_rel).name != unit:
-            raise RuntimeError(f"inner launcher cgroup {inner_rel} does not match {unit}")
-        if _before_unlink is not None:
-            _before_unlink()
-        if not outer_dir.matches_path():
-            raise RuntimeError("session directory replaced during scope handshake")
-        try:
-            cur = os.stat(marker_name, dir_fd=outer_dir.fd, follow_symlinks=False)
-        except FileNotFoundError as error:
-            raise RuntimeError("scope handshake marker disappeared before acknowledgement") from error
-        if (cur.st_dev, cur.st_ino) != marker_id:
-            raise RuntimeError("scope handshake marker replaced before acknowledgement")
-        os.unlink(marker_name, dir_fd=outer_dir.fd)
-        return inner_pid, cgroup_root / inner_rel.lstrip("/")
     finally:
         outer_dir.close()
 
 
 def scope_is_empty(cg_dir: Path) -> bool:
-    if not cg_dir.exists():
-        return True
-    procs_file = cg_dir / "cgroup.procs"
+    """Confirm cgroup v2 scope disappearance or `populated 0` across the entire subtree."""
     try:
-        content = procs_file.read_text().strip()
+        st = os.lstat(cg_dir)
     except FileNotFoundError:
-        return not cg_dir.exists()
+        return True
     except OSError:
         return False
-    return content == ""
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+
+    events_raw = _read_bounded(cg_dir / "cgroup.events", limit=16384)
+    if events_raw is None:
+        try:
+            os.lstat(cg_dir)
+        except FileNotFoundError:
+            return True
+        return False
+    populated: str | None = None
+    for line in events_raw.decode("utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "populated":
+            populated = parts[1]
+            break
+    if populated != "0":
+        return False
+
+    procs_raw = _read_bounded(cg_dir / "cgroup.procs", limit=16384)
+    if procs_raw is None:
+        try:
+            os.lstat(cg_dir)
+        except FileNotFoundError:
+            return True
+        return False
+    return procs_raw.strip() == b""
 
 
 def cleanup_verified_scope(

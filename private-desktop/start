@@ -117,9 +117,15 @@ class SignalLatch:
                     pass
 
 
+class AbortedBySignal(Exception):
+    """Raised synchronously at explicit poll/dispatch checkpoints when SignalLatch is set."""
+
+
 class PreviewServer:
-    """Serves read-only PNG snapshots on `preview.sock` with a tracked `grim` helper
-    group so teardown interrupts stalled viewers and reaps `grim` within budget."""
+    """Serves read-only PNG snapshots on `preview.sock`.
+
+    The preview worker thread holds exclusive ownership of creating, signaling, and
+    reaping its `grim` `ManagedGroup` so `stop()` never creates a concurrent reaper."""
 
     def __init__(self, listener: socket.socket, env: dict[str, str]) -> None:
         self._listener = listener
@@ -127,6 +133,8 @@ class PreviewServer:
         self._env = env
         self._lock = threading.Lock()
         self._stopping = False
+        self._worker_clean = True
+        self._has_unreaped = False
         self._stop_r, self._stop_w = os.pipe()
         os.set_inheritable(self._stop_r, False)
         os.set_inheritable(self._stop_w, False)
@@ -134,7 +142,6 @@ class PreviewServer:
             flags = fcntl.fcntl(fd, fcntl.F_GETFL)
             fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         self._active_client: socket.socket | None = None
-        self._active_group: ManagedGroup | None = None
         self._teardown_deadline: float | None = None
         self._thread = threading.Thread(target=self._run, name="kmscua-preview", daemon=True)
 
@@ -146,7 +153,7 @@ class PreviewServer:
         proc: subprocess.Popen | None = None
         group: ManagedGroup | None = None
         with self._lock:
-            if self._stopping:
+            if self._stopping or self._has_unreaped:
                 return
             proc = subprocess.Popen(
                 ["grim", "-c", "-l", "1", "-o", "HEADLESS-1", "-"],
@@ -158,7 +165,6 @@ class PreviewServer:
             )
             group = ManagedGroup(proc)
             self._active_client = client
-            self._active_group = group
 
         assert proc is not None and proc.stdout is not None and group is not None
         out_fd = proc.stdout.fileno()
@@ -214,17 +220,25 @@ class PreviewServer:
             except OSError:
                 pass
             stop_until = self._teardown_deadline or (time.monotonic() + 1.0)
+            reaped_ok = False
             if eof and not self._stopping:
-                group.reap(timeout=max(0.1, min(1.0, stop_until - time.monotonic())))
-            if group.reaped_code is None:
-                stop_managed_groups([group], grace_s=0.15, deadline=stop_until)
+                reaped_ok = (
+                    group.reap(timeout=max(0.1, min(1.0, stop_until - time.monotonic()))) is not None
+                    and not group.lost_ownership
+                )
+            if not reaped_ok and group.reaped_code is None and not group.lost_ownership:
+                reaped_ok = stop_managed_groups([group], grace_s=0.15, deadline=stop_until)
             with self._lock:
                 self._active_client = None
-                if group.reaped_code is not None and not group.lost_ownership:
-                    self._active_group = None
+                if not reaped_ok or group.reaped_code is None or group.lost_ownership:
+                    self._worker_clean = False
+                    self._has_unreaped = True
 
     def _run(self) -> None:
         while not self._stopping:
+            with self._lock:
+                if self._has_unreaped:
+                    return
             try:
                 readable, _, _ = select.select([self._listener, self._stop_r], [], [], 0.5)
             except (OSError, ValueError):
@@ -262,13 +276,9 @@ class PreviewServer:
             except OSError:
                 pass
         self._thread.join(timeout=max(0.1, deadline - time.monotonic()))
-        ok = not self._thread.is_alive()
-        with self._lock:
-            lingering = self._active_group
-            self._active_group = None
-        if lingering is not None:
-            if not stop_managed_groups([lingering], grace_s=0.1, deadline=deadline):
-                ok = False
+        if self._thread.is_alive():
+            # Never initiate a second concurrent reaper on the main thread while the worker lives!
+            return False
         for attr in ("_stop_r", "_stop_w"):
             fd = getattr(self, attr, -1)
             if fd >= 0:
@@ -277,19 +287,35 @@ class PreviewServer:
                     os.close(fd)
                 except OSError:
                     pass
-        return ok
+        with self._lock:
+            return self._worker_clean and not self._has_unreaped
 
 
-def read_client_body(client: socket.socket, limit: int = 512 * 1024, timeout: float = 3.0) -> bytes:
+def read_client_body(
+    client: socket.socket,
+    limit: int = 512 * 1024,
+    timeout: float = 3.0,
+    *,
+    latch: SignalLatch | None = None,
+) -> bytes:
     deadline = time.monotonic() + timeout
     client.setblocking(False)
     chunks = bytearray()
     while len(chunks) <= limit:
+        if latch is not None and latch.first_signal is not None:
+            raise AbortedBySignal()
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("private control client read timed out")
-        readable, _, _ = select.select([client], [], [], left)
-        if not readable:
+        rlist: list[object] = [client]
+        if latch is not None and latch.wake_fd >= 0:
+            rlist.append(latch.wake_fd)
+        readable, _, _ = select.select(rlist, [], [], left)
+        if latch is not None and latch.wake_fd in readable:
+            latch.drain_wake()
+        if latch is not None and latch.first_signal is not None:
+            raise AbortedBySignal()
+        if client not in readable:
             raise TimeoutError("private control client read timed out")
         try:
             part = client.recv(min(65536, limit + 1 - len(chunks)))
@@ -418,7 +444,12 @@ def serve(
             return False
         return (focused(query("get_tree", deadline=deadline)) or {}).get("shell") == "xwayland"
 
+    def check_live() -> None:
+        if latch.first_signal is not None:
+            raise AbortedBySignal()
+
     def request(args, client):
+        check_live()
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
             raise ValueError("expected command arguments")
         if args == ["windows"]:
@@ -436,6 +467,7 @@ def serve(
             if not current or str(current["id"]) != args[1]:
                 raise ValueError("focus changed; input refused")
             args = args[2:]
+        check_live()
         match args:
             case ["info"]:
                 info = {"backend": "sway", "width": width, "height": height}
@@ -451,24 +483,38 @@ def serve(
             case ["frame"]:
                 return run("grim", "-l", "1", "-o", "HEADLESS-1", "-")
             case ["click", x, y, *rest] if len(rest) <= 2:
+                check_live()
                 pointer.click(int(x), int(y), *rest)
             case ["move", x, y]:
+                check_live()
                 pointer.move(int(x), int(y))
             case ["drag", x, y, a, b, *rest] if len(rest) <= 1:
+                check_live()
                 pointer.drag(int(x), int(y), int(a), int(b), *rest)
             case ["scroll", x, y, dx, dy]:
+                check_live()
                 pointer.scroll(int(x), int(y), int(dx), int(dy))
             case ["pen", body]:
                 if not tablet:
                     raise ValueError("private desktop requires --tablet for stylus input")
-                tablet.stroke(body, client)
+                check_live()
+                tablet.stroke(
+                    body,
+                    client,
+                    stop_fd=latch.wake_fd,
+                    stop_check=lambda: latch.first_signal is not None,
+                )
             case ["key", key]:
-                if x11_focused(deadline=ipc_deadline):
+                is_x11 = x11_focused(deadline=ipc_deadline)
+                check_live()
+                if is_x11:
                     run("xdotool", "key", chord(key, x11=True))
                 else:
                     run("wtype", "-s", "40", *chord(key))
             case ["type", text] if len(text) <= 65536 and "\0" not in text:
-                if x11_focused(deadline=ipc_deadline):
+                is_x11 = x11_focused(deadline=ipc_deadline)
+                check_live()
+                if is_x11:
                     run("xdotool", "type", "--delay", "1", "--file", "-", data=text.encode())
                 else:
                     run("wtype", "-s", "40", "-", data=text.encode())
@@ -500,11 +546,17 @@ def serve(
             continue
         with client:
             try:
-                body = read_client_body(client, limit=512 * 1024, timeout=3.0)
+                body = read_client_body(client, limit=512 * 1024, timeout=3.0, latch=latch)
+                parsed = json.loads(body)
+                check_live()
                 client.setblocking(True)
                 client.settimeout(3)
-                result = b"+" + request(json.loads(body), client)
+                result = b"+" + request(parsed, client)
+            except AbortedBySignal:
+                return 128 + (latch.first_signal or signal.SIGTERM)
             except (ValueError, subprocess.SubprocessError, OSError, RuntimeError, struct.error) as error:
+                if latch.first_signal is not None:
+                    return 128 + latch.first_signal
                 result = b"-" + str(error).encode()
             try:
                 client.setblocking(True)

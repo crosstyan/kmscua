@@ -23,15 +23,14 @@ Pick the host and seat first. Commands run on the host driving the display under
 ```sh
 # Route 2 (cuad-virtual Weston); on bare Route 4 (inside the same xvfb-run shell),
 # use --ozone-platform=x11 --window-position=0,0 --window-size=1280,720
-(
-  set -eu
-  profile=$(umask 077 && mktemp -d)
-  test -n "$profile" && test -d "$profile"
-  env -u CHROME_USER_DATA_DIR dbus-run-session -- /usr/bin/google-chrome-stable \
-    --ozone-platform=wayland --user-data-dir="$profile" \
-    --no-first-run --no-default-browser-check --start-maximized about:blank
-)
-# Remove "$profile" only after the browser process tree has exited.
+profile=$(umask 077 && mktemp -d) || exit 1
+[ -n "$profile" ] || exit 1
+[ -d "$profile" ] || exit 1
+env -u CHROME_USER_DATA_DIR dbus-run-session -- /usr/bin/google-chrome-stable \
+  --ozone-platform=wayland --user-data-dir="$profile" \
+  --no-first-run --no-default-browser-check --start-maximized about:blank </dev/null >&2 &
+browser=$!
+# On teardown, stop "$browser" and confirm `! pgrep -f -- "--user-data-dir=$profile"` before `rm -rf -- "$profile"` (retain if still populated).
 ```
 
 ## Observe, act, verify (`cua mcp`)
@@ -60,5 +59,5 @@ physical_cua screenshot --region 0,0,1024,96 --out /dev/stdout > "$shot"
 ## Upgrades, streaming & Linux sandbox notes
 
 - **Upgrades**: Compare `cua doctor` `client_build` and `daemon.build_id` (versions alone can match across commits). Inspect `systemctl cat cuad.service cuad-virtual.service`; keep `--device /dev/dri/by-path/...` pinned on physical `cuad.service` when `vkms` is loaded so `card0` ordering never swaps seats. Restart `cuad` after replacing its binary and re-check `doctor`.
-- **Read-only LAN viewers (`kmscast-lan`)**: Run the viewer under a **dedicated Unix account/UID distinct from `--owner` (`KMSCUA_OWNER`)** and grant access with `--stream-only-user VIEWER_USER` (`KMSCUA_STREAM_ONLY_USER=VIEWER_USER`). `SO_PEERCRED` restricts that distinct UID to read/stream operations (`Ping`, `Status`, `Displays`, `Cursor`, `Stream`); when `stream_only_uid` equals `control_uid`, the control owner retains input access (covered by `cargo test --locked -p cuad stream_only_peer_acl`; on deployment confirm `id -u VIEWER_USER` differs from the owner UID and a denied action such as `sudo -u VIEWER_USER cua wake` fails with `restricted to read and stream operations`).
+- **Read-only LAN viewers (`kmscast-lan`)**: Run the viewer under a **dedicated Unix account/UID distinct from `--owner` (`KMSCUA_OWNER`)** and grant access with `--stream-only-user VIEWER_USER` (`KMSCUA_STREAM_ONLY_USER=VIEWER_USER`). `SO_PEERCRED` restricts that distinct UID to read/stream operations (`Ping`, `Status`, `Displays`, `Cursor`, `Stream`); when `stream_only_uid` equals `control_uid`, the control owner retains input access (covered by `cargo test --locked -p cuad stream_only_peer_acl`; on deployment confirm `id -u VIEWER_USER` differs from the owner UID and a non-mutating denied call on the target socket such as `sudo -u VIEWER_USER cua --socket /run/kmscua/cuad.sock screenshot -o /dev/null` fails with `restricted to read/stream operations`).
 - **Ubuntu 24.04+/26.04 AppArmor `userns`**: If sandboxed Chrome/Electron fails with `No usable sandbox!`, inspect kernel audit denials for that packaged binary and add a package-scoped AppArmor profile granting `userns` — never disable AppArmor globally (`apparmor_restrict_unprivileged_userns=0`) or pass `--no-sandbox`.

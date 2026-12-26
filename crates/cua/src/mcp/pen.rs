@@ -69,6 +69,7 @@ impl CuaServer {
         style: &PenStyle,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let view = self.view()?;
         let p = style.point(&PenPointParam::XY(coord), view)?;
         p.validate().map_err(|e| bad(e.to_string()))?;
@@ -95,6 +96,7 @@ impl CuaServer {
         duration: Option<f32>,
         text: &Option<String>,
     ) -> Result<(), ErrorData> {
+        self.check_not_cancelled()?;
         let view = self.view()?;
         let points = samples
             .iter()

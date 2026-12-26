@@ -44,19 +44,27 @@ codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" --env KMSCUA_SOCK
 Because `seat-kmscua` shares the Unix user's `$HOME`, launching Chrome or Chromium without a dedicated `--user-data-dir` forwards URLs to an existing `seat0` browser via `SingletonSocket` (and over SSH `XDG_SESSION_TYPE=tty` prevents automatic Wayland selection). Allocate one `0700` profile directory per independent browser session and isolate its session bus with `dbus-run-session --`:
 
 ```sh
-(
-  set -eu
-  profile=$(umask 077 && mktemp -d)
-  test -n "$profile" && test -d "$profile"
-  env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u CHROME_USER_DATA_DIR \
-      WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0 \
-      dbus-run-session -- /usr/bin/google-chrome-stable --ozone-platform=wayland \
-      --user-data-dir="$profile" --no-first-run --no-default-browser-check \
-      --start-maximized about:blank </dev/null >&2 &
-)
+profile=$(umask 077 && mktemp -d) || exit 1
+[ -n "$profile" ] || exit 1
+[ -d "$profile" ] || exit 1
+env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u CHROME_USER_DATA_DIR \
+    WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0 \
+    dbus-run-session -- /usr/bin/google-chrome-stable --ozone-platform=wayland \
+    --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+    --start-maximized about:blank </dev/null >&2 &
+browser=$!
+
+# When finished, stop the wrapper and remove "$profile" only after confirming no browser process uses it:
+kill -TERM "$browser" 2>/dev/null || true
+wait "$browser" 2>/dev/null || true
+if ! pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
+  rm -rf -- "$profile"
+else
+  printf 'retaining live browser profile: %s\n' "$profile" >&2
+fi
 ```
 
-Remove `"$profile"` only after its browser process tree has exited. On Ubuntu 24.04+ with AppArmor unprivileged user-namespace restrictions, inspect kernel audit denials for the packaged browser executable and review a package-scoped AppArmor profile granting `userns` rather than disabling AppArmor globally or passing `--no-sandbox`.
+On Ubuntu 24.04+ with AppArmor unprivileged user-namespace restrictions, inspect kernel audit denials for the packaged browser executable and review a package-scoped AppArmor profile granting `userns` rather than disabling AppArmor globally or passing `--no-sandbox`.
 
 ## Stop
 

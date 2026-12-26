@@ -29,18 +29,27 @@ export PATH="$PWD/target/release:$PATH"
 
 Requires Python 3.10+, Sway, grim, wtype and dbus-daemon. The demo and viewer use GTK 4 and PyGObject.
 
-For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, create a fresh `0700` session directory per client launch, start the MCP client with `private-desktop/start "$CUA_SESSION_DIR" ... --mcp`, launch shell apps against that directory from a second shell, and remove the empty directory after the client exits:
+For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, create a fresh `0700` session directory per client invocation, record its path for a second shell, run the MCP client on `private-desktop/start "$session" ... --mcp`, and remove the empty directory after the client exits:
 
 ```sh
-export CUA_SESSION_DIR=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX")
-test -n "$CUA_SESSION_DIR" && test -d "$CUA_SESSION_DIR"
-# Start your MCP client with:
-#   "$PWD/private-desktop/start" "$CUA_SESSION_DIR" --size 1280x720 --mcp "$PWD/target/release/cua"
-# Once the client launches that stdio server, in your shell:
-private-desktop/control "$CUA_SESSION_DIR" wait
-private-desktop/control "$CUA_SESSION_DIR" run -- private-desktop/demo &
-# After the MCP client exits (closing stdin tears down Sway and guests):
-rmdir "$CUA_SESSION_DIR"
+# Shell 1 — allocate a fresh 0700 session directory and launch a one-shot MCP client:
+session=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX")
+[ -n "$session" ] || exit 1
+[ -d "$session" ] || exit 1
+session_file="${XDG_RUNTIME_DIR:-/tmp}/cua-session.path"
+(umask 077 && printf '%s\n' "$session" > "$session_file")
+codex -c "mcp_servers.studio.command=\"$PWD/private-desktop/start\"" \
+  -c "mcp_servers.studio.args=[\"$session\",\"--size\",\"1280x720\",\"--mcp\",\"$PWD/target/release/cua\"]"
+rm -f "$session_file"
+rmdir "$session"
+```
+
+```sh
+# Shell 2 — read that session path while the MCP client is running and launch apps into it:
+session=$(cat "${XDG_RUNTIME_DIR:-/tmp}/cua-session.path")
+[ -n "$session" ] && [ -d "$session" ]
+private-desktop/control "$session" wait
+private-desktop/control "$session" run -- private-desktop/demo &
 ```
 
 For a manual desktop whose lifetime is independent of MCP reconnects:
@@ -86,13 +95,23 @@ codex mcp add x11-browser -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u WAYLA
     -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET -u CHROME_USER_DATA_DIR \
     xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
     sh -ceu '
-      profile=$(umask 077 && mktemp -d)
-      test -n "$profile" && test -d "$profile"
+      profile=$(umask 077 && mktemp -d) || exit 1
+      [ -n "$profile" ] || exit 1
+      [ -d "$profile" ] || exit 1
       dbus-run-session -- /usr/bin/google-chrome-stable --ozone-platform=x11 \
         --user-data-dir="$profile" --no-first-run --no-default-browser-check \
         --window-position=0,0 --window-size=1280,720 about:blank </dev/null >&2 &
       browser=$!
-      trap '\''kill -TERM "$browser" 2>/dev/null || true; wait "$browser" 2>/dev/null || true; rm -rf "$profile"'\'' EXIT
+      cleanup() {
+        kill -TERM "$browser" 2>/dev/null || true
+        wait "$browser" 2>/dev/null || true
+        if ! pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
+          rm -rf -- "$profile"
+        else
+          printf "retaining live browser profile: %s\n" "$profile" >&2
+        fi
+      }
+      trap cleanup EXIT
       "$1" --x11 env mcp
     ' sh "$PWD/target/release/cua"
 ```

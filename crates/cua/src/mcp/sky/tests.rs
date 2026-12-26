@@ -1445,4 +1445,127 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     call(&delay_srv, "left_mouse_down", json!({})).await.unwrap();
     call(&delay_srv, "left_mouse_up", json!({})).await.unwrap();
     drop(delay_b);
+
+    // 8. R2 B2a: When a non-image turn (`doctor`) already consumed the A->B notice and the first B
+    // screenshot is cancelled during capture, `needs_frame_after_turnover` MUST stay true so raw
+    // `left_mouse_down` sends ZERO presses to B until a screenshot turn actually commits!
+    let r2_dir = TempDir0700::new();
+    let r2_sock = r2_dir.path().join("cuad.sock");
+    let r2_a = MockCuad::bind(&r2_sock, "seat-kmscua", 1);
+    let r2_srv = CuaServer::new_with_policy(
+        Arc::new(Client::new(&r2_sock)),
+        SessionPolicy::from_status_with_sway(None, false),
+        80,
+    );
+    call(&r2_srv, "screenshot", json!({"max_side":80})).await.unwrap();
+    drop(r2_a);
+    let r2_b = MockCuad::bind(&r2_sock, "seat-kmscua", 2);
+    // `doctor` consumes the one-shot A->B notice while leaving `needs_frame_after_turnover = true`.
+    let r2_doc = call(&r2_srv, "doctor", json!({})).await.unwrap();
+    assert_eq!(r2_doc.content.len(), 2);
+    r2_b.take();
+
+    // Cancel B's first screenshot mid-capture (and ensure capture finishes before turn returns Err
+    // by cancelling right after capture completes or during capture).
+    r2_b.delay_next_screenshot_ms(80);
+    let (s_b2a, _o_b2a) = tokio::io::duplex(64);
+    let svc_b2a = serve_directly(r2_srv.clone(), s_b2a, None);
+    let ctx_b2a = RequestContext::new(NumberOrString::Number(21), svc_b2a.peer().clone());
+    let ct_b2a = ctx_b2a.ct.clone();
+    let srv_b2a = r2_srv.clone();
+    let cancel_shot = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("screenshot".to_owned())
+            .with_arguments(json!({"max_side":80}).as_object().unwrap().clone());
+        srv_b2a.call_tool(req, ctx_b2a).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    ct_b2a.cancel();
+    assert!(cancel_shot.await.unwrap().is_err());
+    r2_b.take();
+    // Raw `left_mouse_down` MUST still be rejected with ZERO calls to B!
+    assert!(call(&r2_srv, "left_mouse_down", json!({})).await.is_err());
+    assert!(r2_b.take().is_empty(), "cancelled B screenshot after doctor must not enable left_mouse_down");
+
+    // Once a B screenshot commits, `left_mouse_down` and `left_mouse_up` work again.
+    call(&r2_srv, "screenshot", json!({"max_side":80})).await.unwrap();
+    call(&r2_srv, "left_mouse_down", json!({})).await.unwrap();
+    call(&r2_srv, "left_mouse_up", json!({})).await.unwrap();
+    r2_b.take();
+
+    // 9. R2 B2b: Cancelling `computer_batch` `[wait, click]` during `wait` aborts the wait and
+    // NEVER executes `click`!
+    let (s_b2b, _o_b2b) = tokio::io::duplex(64);
+    let svc_b2b = serve_directly(r2_srv.clone(), s_b2b, None);
+    let ctx_b2b = RequestContext::new(NumberOrString::Number(22), svc_b2b.peer().clone());
+    let ct_b2b = ctx_b2b.ct.clone();
+    let srv_b2b = r2_srv.clone();
+    let batch_fut = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("computer_batch".to_owned()).with_arguments(
+            json!({"actions":[
+                {"action":"wait", "duration": 5.0},
+                {"action":"click", "x": 5, "y": 6}
+            ]})
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        srv_b2b.call_tool(req, ctx_b2b).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    ct_b2b.cancel();
+    assert!(batch_fut.await.unwrap().is_err());
+    assert!(
+        r2_b.take().is_empty(),
+        "cancelled computer_batch during wait must emit ZERO screenshot or click calls"
+    );
+
+    // 10. R2 SF5: Barrier at the start of the spawned button task (`left_mouse_up` AND failed
+    // pinned `left_mouse_down` across turnover): dropping caller A while paused at the spawned-task
+    // barrier keeps `OwnedMutexGuard` serialized ahead of B's reset, never releases B's subsequent
+    // press, and never leaves a dead-generation A hold blocking B!
+    call(&r2_srv, "left_mouse_down", json!({})).await.unwrap();
+    r2_b.take();
+    let up_barrier = r2_srv.install_spawned_button_barrier();
+    // Drop caller A right after the spawned `left_mouse_up` task hits `up_barrier`!
+    tokio::select! {
+        _ = call(&r2_srv, "left_mouse_up", json!({})) => panic!("expected up barrier to hold"),
+        _ = up_barrier.entered.notified() => {}
+    }
+    drop(r2_b);
+    let r2_c = MockCuad::bind(&r2_sock, "seat-kmscua", 3);
+    // Spawn B/C screenshot + press concurrently while A's detached `up` is still at the barrier:
+    let srv_c = r2_srv.clone();
+    let c_flow = tokio::spawn(async move {
+        call(&srv_c, "screenshot", json!({"max_side":80})).await.unwrap();
+        call(&srv_c, "left_mouse_down", json!({})).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    up_barrier.resume.notify_waiters();
+    c_flow.await.unwrap();
+    // Verify C received only Status + Screenshot + Status(policy) + PointerButton(down:true) — ZERO `down:false`!
+    let c_calls = r2_c.take();
+    assert!(
+        !c_calls.iter().any(|r| matches!(r, Request::PointerButton { down: false, .. })),
+        "old detached left_mouse_up must never release replacement hold: {c_calls:?}"
+    );
+    call(&r2_srv, "left_mouse_up", json!({})).await.unwrap();
+    r2_c.take();
+
+    // Symmetric `left_mouse_down` barrier case: drop A caller at spawned barrier, rebind socket to D
+    // BEFORE A's spawned `down` checks/sends so both `down` and any compensation fail pin check;
+    // D's screenshot + `left_mouse_down` must NOT be blocked by a dead-generation hold!
+    let down_barrier = r2_srv.install_spawned_button_barrier();
+    tokio::select! {
+        _ = call(&r2_srv, "left_mouse_down", json!({})) => panic!("expected down barrier to hold"),
+        _ = down_barrier.entered.notified() => {}
+    }
+    drop(r2_c);
+    let r2_d = MockCuad::bind(&r2_sock, "seat-kmscua", 4);
+    down_barrier.resume.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(r2_d.take().is_empty(), "stale generation down must send zero calls to D");
+    call(&r2_srv, "screenshot", json!({"max_side":80})).await.unwrap();
+    call(&r2_srv, "left_mouse_down", json!({})).await.unwrap();
+    call(&r2_srv, "left_mouse_up", json!({})).await.unwrap();
+    drop(r2_d);
 }
