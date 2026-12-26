@@ -248,6 +248,8 @@ impl CuaServer {
             if let Some(pin) = pinned_rev {
                 let current = self.view().ok().map(|v| v.layout_rev).unwrap_or(0);
                 if current != pin {
+                    *self.batch_failure_meta.lock().unwrap() =
+                        Some((i, "display layout changed during batch"));
                     content.push(Content::text(format!(
                         "actions[{i}] failed: display layout changed during batch (was rev {pin}, now {current}). Stopped after {i} completed actions."
                     )));
@@ -269,6 +271,12 @@ impl CuaServer {
                 }
                 Err(e) => {
                     self.check_not_cancelled()?;
+                    let safe_cat = if e.code == rmcp::model::ErrorCode::INVALID_PARAMS {
+                        "invalid action parameters"
+                    } else {
+                        "action failed before private desktop pin loss"
+                    };
+                    *self.batch_failure_meta.lock().unwrap() = Some((i, safe_cat));
                     content.push(Content::text(format!(
                         "actions[{i}] failed: {}. Stopped after {i} completed actions.",
                         e.message

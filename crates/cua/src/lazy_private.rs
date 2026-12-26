@@ -723,6 +723,7 @@ enum State {
         launch_deadline: Instant,
         stop_flag: Arc<AtomicBool>,
         cmd_tx: Option<std::sync::mpsc::Sender<WorkerCmd>>,
+        unspawned_done_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
         done_rx: tokio::sync::watch::Receiver<bool>,
         worker: Option<JoinHandle<()>>,
     },
@@ -760,11 +761,34 @@ struct ReapJob {
     collector: StderrCollector,
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct SyncStageBarrier {
+    entered: Arc<std::sync::mpsc::SyncSender<()>>,
+    resume: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+impl SyncStageBarrier {
+    fn wait(&self) {
+        let _ = self.entered.send(());
+        let _ = self.resume.lock().unwrap().recv();
+    }
+}
+
 struct LazyPrivateInner {
     cfg: LazyPrivateConfig,
     closing: AtomicBool,
     state: Mutex<State>,
     reaper: Mutex<Option<std::sync::mpsc::Sender<ReapJob>>>,
+    #[cfg(test)]
+    pre_worker_spawn_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    post_reaper_pre_child_spawn_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pre_pin_probe_barrier: Mutex<Option<SyncStageBarrier>>,
+    #[cfg(test)]
+    post_pin_record_barrier: Mutex<Option<SyncStageBarrier>>,
 }
 
 impl Drop for LazyPrivateInner {
@@ -773,8 +797,17 @@ impl Drop for LazyPrivateInner {
         let handle = {
             let mut st = self.state.lock().unwrap();
             match &mut *st {
-                State::Starting { stop_flag, cmd_tx, worker, .. }
-                | State::Running { stop_flag, cmd_tx, worker, .. } => {
+                State::Starting { stop_flag, cmd_tx, unspawned_done_tx, worker, .. } => {
+                    stop_flag.store(true, Ordering::Release);
+                    if let Some(tx) = unspawned_done_tx.take() {
+                        let _ = tx.send(true);
+                    }
+                    if let Some(tx) = cmd_tx.take() {
+                        let _ = tx.send(WorkerCmd::Shutdown);
+                    }
+                    worker.take()
+                }
+                State::Running { stop_flag, cmd_tx, worker, .. } => {
                     stop_flag.store(true, Ordering::Release);
                     if let Some(tx) = cmd_tx.take() {
                         let _ = tx.send(WorkerCmd::Shutdown);
@@ -845,9 +878,15 @@ impl Drop for PreCommitRollbackGuard {
             return;
         }
         let prev = std::mem::replace(&mut *st, State::Idle { next_gen: self.gen_id, prev_worker: None });
-        if let State::Starting { gen_id, stop_flag, mut cmd_tx, done_rx, worker, .. } = prev {
+        if let State::Starting {
+            gen_id, stop_flag, mut cmd_tx, mut unspawned_done_tx, done_rx, worker, ..
+        } = prev
+        {
             stop_flag.store(true, Ordering::Release);
             if !self.worker_spawned && worker.is_none() {
+                if let Some(tx) = unspawned_done_tx.take() {
+                    let _ = tx.send(true);
+                }
                 // No worker thread owns `done_tx`: restore `Idle` (or `Closed`) directly so a
                 // pre-spawn cancellation or dropped future never leaves an unowned `Stopping`!
                 *st = if closing {
@@ -1031,6 +1070,10 @@ fn format_stderr_ring(ring: &Arc<Mutex<StderrRing>>) -> String {
     }
 }
 
+fn is_echild_error(err: &std::io::Error) -> bool {
+    kmscua_desktop::private_desktop::is_echild_os_error(err)
+}
+
 fn try_wait_retrying(child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
     for _ in 0..16 {
         match child.try_wait() {
@@ -1041,12 +1084,12 @@ fn try_wait_retrying(child: &mut Child) -> std::io::Result<Option<std::process::
     child.try_wait()
 }
 
-fn wait_blocking_retrying(child: &mut Child) {
+fn wait_blocking_retrying(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
     loop {
         match child.wait() {
-            Ok(_) => break,
+            Ok(st) => return Ok(st),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
     }
 }
@@ -1064,12 +1107,43 @@ fn ensure_reaper_sender(
     let (tx, rx) = std::sync::mpsc::channel::<ReapJob>();
     thread::Builder::new().name("kmscua-lazy-reaper".into()).spawn(move || {
         while let Ok(mut job) = rx.recv() {
-            wait_blocking_retrying(&mut job.child);
+            loop {
+                match wait_blocking_retrying(&mut job.child) {
+                    Ok(_) => break,
+                    Err(e) if is_echild_error(&e) => break,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(25));
+                        if matches!(try_wait_retrying(&mut job.child), Ok(Some(_))) {
+                            break;
+                        }
+                    }
+                }
+            }
             job.collector.stop_and_join_now();
         }
     })?;
     *slot = Some(tx.clone());
     Ok(tx)
+}
+
+fn wait_cooperative_fallback(mut job: ReapJob) {
+    // Preserve cooperative stdin-EOF teardown of the Python supervisor instead of killing the
+    // cleanup owner; detach stderr collection immediately so pipe writers cannot block reaping.
+    job.collector.stop_and_join_now();
+    loop {
+        match wait_blocking_retrying(&mut job.child) {
+            Ok(_) => break,
+            Err(e) if is_echild_error(&e) => break,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(25));
+                match try_wait_retrying(&mut job.child) {
+                    Ok(Some(_)) => break,
+                    Err(e) if is_echild_error(&e) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn handoff_to_reaper_or_fallback(
@@ -1080,17 +1154,12 @@ fn handoff_to_reaper_or_fallback(
     let job = ReapJob { child, collector };
     match reaper_tx {
         Some(tx) => {
-            if let Err(std::sync::mpsc::SendError(mut rejected)) = tx.send(job) {
-                let _ = rejected.child.kill();
-                wait_blocking_retrying(&mut rejected.child);
-                rejected.collector.stop_and_join_now();
+            if let Err(std::sync::mpsc::SendError(rejected)) = tx.send(job) {
+                wait_cooperative_fallback(rejected);
             }
         }
         None => {
-            let mut fallback = job;
-            let _ = fallback.child.kill();
-            wait_blocking_retrying(&mut fallback.child);
-            fallback.collector.stop_and_join_now();
+            wait_cooperative_fallback(job);
         }
     }
 }
@@ -1136,8 +1205,10 @@ impl Drop for OwnedChildGuard {
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => {
-                    handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, StderrCollector::empty());
+                Err(e) => {
+                    if !is_echild_error(&e) {
+                        handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, StderrCollector::empty());
+                    }
                     return;
                 }
             }
@@ -1148,7 +1219,7 @@ impl Drop for OwnedChildGuard {
 struct WorkerFinalizerGuard {
     weak_inner: Weak<LazyPrivateInner>,
     gen_id: u64,
-    done_tx: Option<tokio::sync::watch::Sender<bool>>,
+    done_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
     finalized: bool,
 }
 
@@ -1156,7 +1227,7 @@ impl WorkerFinalizerGuard {
     fn new(
         weak_inner: Weak<LazyPrivateInner>,
         gen_id: u64,
-        done_tx: tokio::sync::watch::Sender<bool>,
+        done_tx: Arc<tokio::sync::watch::Sender<bool>>,
     ) -> Self {
         Self { weak_inner, gen_id, done_tx: Some(done_tx), finalized: false }
     }
@@ -1248,6 +1319,13 @@ fn cleanup_owned_child(
             }
             Err(e) => {
                 let tail = collector.format_tail();
+                if is_echild_error(&e) {
+                    collector.stop_and_join_now();
+                    let msg = format!(
+                        "{context_label}: lost wait ownership of private desktop supervisor (ECHILD){tail}"
+                    );
+                    return (None, Some(msg), tail);
+                }
                 let msg = format!("{context_label}: wait for private desktop supervisor failed: {e}{tail}");
                 handoff_to_reaper_or_fallback(reaper_tx.as_ref(), child, collector);
                 return (None, Some(msg), tail);
@@ -1271,6 +1349,14 @@ impl LazyPrivateBackend {
                 closing: AtomicBool::new(false),
                 state: Mutex::new(State::Idle { next_gen: 0, prev_worker: None }),
                 reaper: Mutex::new(None),
+                #[cfg(test)]
+                pre_worker_spawn_hook: Mutex::new(None),
+                #[cfg(test)]
+                post_reaper_pre_child_spawn_hook: Mutex::new(None),
+                #[cfg(test)]
+                pre_pin_probe_barrier: Mutex::new(None),
+                #[cfg(test)]
+                post_pin_record_barrier: Mutex::new(None),
             }),
         }
     }
@@ -1284,13 +1370,31 @@ impl LazyPrivateBackend {
                 *st = State::Closed { cleanup_error: None, done_rx: None, worker: w };
             }
             State::JoiningPrev { .. } => {}
-            State::Starting { gen_id, launch_deadline, stop_flag, cmd_tx, done_rx, worker } => {
-                let g = *gen_id;
-                let dl = *launch_deadline;
+            State::Starting {
+                gen_id,
+                launch_deadline,
+                stop_flag,
+                cmd_tx,
+                unspawned_done_tx,
+                done_rx,
+                worker,
+            } => {
                 stop_flag.store(true, Ordering::Release);
                 if let Some(tx) = cmd_tx.take() {
                     let _ = tx.send(WorkerCmd::Shutdown);
                 }
+                if worker.is_none() {
+                    if let Some(done_tx) = unspawned_done_tx.take() {
+                        // No supervisor thread has been spawned for this reservation: finalize to
+                        // `Closed` and wake any waiter immediately so `finish_shutdown()` never
+                        // reports an unfinalized supervisor!
+                        let _ = done_tx.send(true);
+                        *st = State::Closed { cleanup_error: None, done_rx: None, worker: None };
+                        return;
+                    }
+                }
+                let g = *gen_id;
+                let dl = *launch_deadline;
                 let rx = done_rx.clone();
                 let w = worker.take();
                 *st = State::Stopping {
@@ -1678,7 +1782,7 @@ impl LazyPrivateBackend {
                     launch_deadline: Instant,
                     stop_flag: Arc<AtomicBool>,
                     cmd_rx: std::sync::mpsc::Receiver<WorkerCmd>,
-                    done_tx: tokio::sync::watch::Sender<bool>,
+                    done_tx: Arc<tokio::sync::watch::Sender<bool>>,
                 },
             }
 
@@ -1781,12 +1885,14 @@ impl LazyPrivateBackend {
                             let gen_id = *next_gen + 1;
                             let stop_flag = Arc::new(AtomicBool::new(false));
                             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-                            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                            let (raw_done_tx, done_rx) = tokio::sync::watch::channel(false);
+                            let done_tx = Arc::new(raw_done_tx);
                             *st = State::Starting {
                                 gen_id,
                                 launch_deadline: turn_deadline,
                                 stop_flag: stop_flag.clone(),
                                 cmd_tx: Some(cmd_tx),
+                                unspawned_done_tx: Some(done_tx.clone()),
                                 done_rx,
                                 worker: None,
                             };
@@ -1911,6 +2017,13 @@ impl LazyPrivateBackend {
                         worker_spawned: false,
                         armed: true,
                     };
+                    #[cfg(test)]
+                    {
+                        let hook = self.inner.pre_worker_spawn_hook.lock().unwrap().take();
+                        if let Some(f) = hook {
+                            f();
+                        }
+                    }
                     if ct_cancelled() {
                         return Err(rmcp::ErrorData::internal_error("request cancelled", None));
                     }
@@ -1921,12 +2034,17 @@ impl LazyPrivateBackend {
                         let msg = "timed out starting lazy private desktop".to_owned();
                         {
                             let mut st = self.inner.state.lock().unwrap();
-                            *st = State::Failed {
-                                dir: None,
-                                error: msg.clone(),
-                                cleanup_error: None,
-                                done_rx: None,
-                                worker: None,
+                            let _ = done_tx.send(true);
+                            *st = if self.inner.closing.load(Ordering::Acquire) {
+                                State::Closed { cleanup_error: None, done_rx: None, worker: None }
+                            } else {
+                                State::Failed {
+                                    dir: None,
+                                    error: msg.clone(),
+                                    cleanup_error: None,
+                                    done_rx: None,
+                                    worker: None,
+                                }
                             };
                         }
                         rollback_guard.disarm();
@@ -1939,10 +2057,27 @@ impl LazyPrivateBackend {
                     let (cand_tx, cand_rx) = tokio::sync::oneshot::channel::<
                         std::result::Result<CommittedSession, StartFailure>,
                     >();
-                    let weak_inner = Arc::downgrade(&self.inner);
-                    let cfg = self.inner.cfg.clone();
-                    let spawn_res =
-                        thread::Builder::new().name("kmscua-lazy-private".into()).spawn(move || {
+                    // Atomically claim worker-spawn ownership and publish the thread handle under
+                    // `state.lock()` so `begin_shutdown()` either finalized the unspawned
+                    // reservation cleanly OR waits on the spawned worker's `WorkerFinalizerGuard`.
+                    {
+                        let mut st = self.inner.state.lock().unwrap();
+                        if self.inner.closing.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+                            return Err(rmcp::ErrorData::internal_error("server shutting down", None));
+                        }
+                        let can_spawn = match &mut *st {
+                            State::Starting { gen_id: g, unspawned_done_tx, .. } if *g == gen_id => {
+                                unspawned_done_tx.take().is_some()
+                            }
+                            _ => false,
+                        };
+                        if !can_spawn {
+                            return Err(rmcp::ErrorData::internal_error("server shutting down", None));
+                        }
+                        let weak_inner = Arc::downgrade(&self.inner);
+                        let cfg = self.inner.cfg.clone();
+                        let done_tx_worker = done_tx.clone();
+                        match thread::Builder::new().name("kmscua-lazy-private".into()).spawn(move || {
                             run_worker(
                                 weak_inner,
                                 gen_id,
@@ -1951,59 +2086,38 @@ impl LazyPrivateBackend {
                                 stop_flag,
                                 cmd_rx,
                                 cand_tx,
-                                done_tx,
+                                done_tx_worker,
                             );
-                        });
-                    let handle = match spawn_res {
-                        Ok(h) => {
-                            rollback_guard.mark_spawned();
-                            h
+                        }) {
+                            Ok(h) => {
+                                rollback_guard.mark_spawned();
+                                if let State::Starting { gen_id: g, worker, .. } = &mut *st {
+                                    if *g == gen_id {
+                                        *worker = Some(h);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("failed to spawn lazy private supervisor thread: {e}");
+                                let _ = done_tx.send(true);
+                                rollback_guard.disarm();
+                                *st = if self.inner.closing.load(Ordering::Acquire) {
+                                    State::Closed { cleanup_error: None, done_rx: None, worker: None }
+                                } else {
+                                    State::Failed {
+                                        dir: None,
+                                        error: msg.clone(),
+                                        cleanup_error: None,
+                                        done_rx: None,
+                                        worker: None,
+                                    }
+                                };
+                                if tool_name == "doctor" {
+                                    return Ok(LazyAdmission::FailedDiagnostic);
+                                }
+                                return Err(rmcp::ErrorData::internal_error(msg, None));
+                            }
                         }
-                        Err(e) => {
-                            let msg = format!("failed to spawn lazy private supervisor thread: {e}");
-                            rollback_guard.disarm();
-                            let mut st = self.inner.state.lock().unwrap();
-                            *st = State::Failed {
-                                dir: None,
-                                error: msg.clone(),
-                                cleanup_error: None,
-                                done_rx: None,
-                                worker: None,
-                            };
-                            if tool_name == "doctor" {
-                                return Ok(LazyAdmission::FailedDiagnostic);
-                            }
-                            return Err(rmcp::ErrorData::internal_error(msg, None));
-                        }
-                    };
-                    let orphan_handle = {
-                        let mut st = self.inner.state.lock().unwrap();
-                        match &mut *st {
-                            State::Starting { gen_id: g, worker, .. }
-                            | State::Running { gen_id: g, worker, .. }
-                            | State::Stopping { gen_id: g, worker, .. }
-                                if *g == gen_id =>
-                            {
-                                *worker = Some(handle);
-                                None
-                            }
-                            State::Failed { worker, .. } | State::Closed { worker, .. }
-                                if worker.is_none() =>
-                            {
-                                *worker = Some(handle);
-                                None
-                            }
-                            State::Idle { next_gen, prev_worker }
-                                if *next_gen == gen_id && prev_worker.is_none() =>
-                            {
-                                *prev_worker = Some(handle);
-                                None
-                            }
-                            _ => Some(handle),
-                        }
-                    };
-                    if let Some(h) = orphan_handle {
-                        let _ = tokio::task::spawn_blocking(move || join_worker_handle(h)).await;
                     }
 
                     let mut shut = shutdown_rx.clone();
@@ -2087,10 +2201,59 @@ impl LazyPrivateBackend {
                         }
                         Ok(Ok(candidate)) => {
                             // Verify live socket pin off the executor BEFORE taking the state mutex,
-                            // racing against cancellation, shutdown, and the turn's absolute deadline!
+                            // AND record any confirmed Missing/Replaced/Indeterminate failure inside
+                            // the probe under the matching still-`Starting` generation BEFORE
+                            // returning (letting an earlier cancellation that already moved to
+                            // `Stopping { RollbackToIdle }` win)!
                             let desk_for_pin = candidate.desktop.clone();
-                            let mut pin_task =
-                                tokio::task::spawn_blocking(move || desk_for_pin.check_live_pin_status());
+                            let inner_for_pin = self.inner.clone();
+                            let dir_for_pin = candidate.dir.clone();
+                            let mut pin_task = tokio::task::spawn_blocking(move || {
+                                #[cfg(test)]
+                                {
+                                    let b = inner_for_pin.pre_pin_probe_barrier.lock().unwrap().take();
+                                    if let Some(bar) = b {
+                                        bar.wait();
+                                    }
+                                }
+                                let st_pin = desk_for_pin.check_live_pin_status();
+                                let fail_msg_opt = match &st_pin {
+                                    kmscua_desktop::backend::PrivatePinStatus::Matching(_) => None,
+                                    kmscua_desktop::backend::PrivatePinStatus::Replaced => Some(
+                                        "private desktop pin invalid before commit: private session replaced"
+                                            .to_owned(),
+                                    ),
+                                    kmscua_desktop::backend::PrivatePinStatus::Missing => Some(
+                                        "private desktop pin invalid before commit: private desktop control socket disappeared"
+                                            .to_owned(),
+                                    ),
+                                    kmscua_desktop::backend::PrivatePinStatus::Indeterminate(detail) => {
+                                        Some(format!("private desktop pin invalid before commit: {detail}"))
+                                    }
+                                };
+                                if let Some(ref msg) = fail_msg_opt {
+                                    let mut st = inner_for_pin.state.lock().unwrap();
+                                    // Record ONLY if this generation is STILL in `State::Starting`
+                                    // (so an earlier caller cancellation that already transitioned
+                                    // `Starting -> Stopping { RollbackToIdle }` wins cleanly!).
+                                    if matches!(&*st, State::Starting { gen_id: g, .. } if *g == gen_id) {
+                                        fail_starting_or_rollback_locked(
+                                            &mut st,
+                                            gen_id,
+                                            Some(dir_for_pin.clone()),
+                                            msg.clone(),
+                                        );
+                                    }
+                                }
+                                #[cfg(test)]
+                                {
+                                    let b = inner_for_pin.post_pin_record_barrier.lock().unwrap().take();
+                                    if let Some(bar) = b {
+                                        bar.wait();
+                                    }
+                                }
+                                st_pin
+                            });
                             let mut shut_pin = shutdown_rx.clone();
                             enum PinSelect {
                                 Cancelled,
@@ -2405,10 +2568,27 @@ fn fail_starting_or_rollback_locked(st: &mut State, gen_id: u64, dir: Option<Pat
     match st {
         State::Starting { gen_id: g, .. } if *g == gen_id => {
             let prev = std::mem::replace(st, State::Idle { next_gen: gen_id, prev_worker: None });
-            if let State::Starting { launch_deadline, stop_flag, mut cmd_tx, done_rx, worker, .. } = prev {
+            if let State::Starting {
+                launch_deadline,
+                stop_flag,
+                mut cmd_tx,
+                mut unspawned_done_tx,
+                done_rx,
+                worker,
+                ..
+            } = prev
+            {
                 stop_flag.store(true, Ordering::Release);
                 if let Some(tx) = cmd_tx.take() {
                     let _ = tx.send(WorkerCmd::Fail);
+                }
+                if worker.is_none() {
+                    if let Some(done_tx) = unspawned_done_tx.take() {
+                        let _ = done_tx.send(true);
+                        *st =
+                            State::Failed { dir, error, cleanup_error: None, done_rx: Some(done_rx), worker };
+                        return;
+                    }
                 }
                 if *done_rx.borrow() || (worker.is_none() && done_rx.has_changed().is_err()) {
                     *st = State::Failed { dir, error, cleanup_error: None, done_rx: Some(done_rx), worker };
@@ -2445,6 +2625,56 @@ fn record_worker_primary_failure(
     }
 }
 
+fn is_generic_exit_placeholder(msg: &str) -> bool {
+    matches!(
+        msg,
+        "" | "private desktop stopped"
+            | "private desktop exited unexpectedly"
+            | "private desktop exited during request"
+    )
+}
+
+fn cap_error_detail(mut s: String) -> String {
+    let cap = MAX_STDERR_TAIL_BYTES + 1024;
+    if s.len() > cap {
+        let mut end = cap;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+fn merge_sticky_error(primary: &str, final_detail: Option<&str>, reap_err: Option<&str>) -> String {
+    let mut base = match final_detail {
+        Some(fd) if !fd.is_empty() => {
+            if is_generic_exit_placeholder(primary) {
+                fd.to_owned()
+            } else if fd.starts_with(primary) {
+                fd.to_owned()
+            } else if is_generic_exit_placeholder(fd) || primary.contains(fd) {
+                primary.to_owned()
+            } else {
+                format!("{primary}; {fd}")
+            }
+        }
+        _ => {
+            if primary.is_empty() {
+                "private desktop stopped".to_owned()
+            } else {
+                primary.to_owned()
+            }
+        }
+    };
+    if let Some(re) = reap_err {
+        if !re.is_empty() && !base.contains(re) {
+            base = format!("{base}; cleanup failed: {re}");
+        }
+    }
+    cap_error_detail(base)
+}
+
 fn finish_worker_state(
     weak_inner: &Weak<LazyPrivateInner>,
     gen_id: u64,
@@ -2466,10 +2696,7 @@ fn finish_worker_state(
                     if closing {
                         State::Closed { cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                     } else if let Some((dir, err)) = default_fail {
-                        let full_err = match &reap_err {
-                            Some(re) if !err.contains(re) => format!("{err}; cleanup failed: {re}"),
-                            _ => err,
-                        };
+                        let full_err = merge_sticky_error(&err, None, reap_err.as_deref());
                         State::Failed {
                             dir,
                             error: full_err,
@@ -2499,15 +2726,8 @@ fn finish_worker_state(
                 }
                 StopReason::StickyFailure { dir, error } => {
                     let eff_dir = dir.or_else(|| default_fail.as_ref().and_then(|(d, _)| d.clone()));
-                    let base_err = if !error.is_empty() {
-                        error
-                    } else {
-                        default_fail.map(|(_, e)| e).unwrap_or_else(|| "private desktop stopped".into())
-                    };
-                    let full_err = match &reap_err {
-                        Some(re) if !base_err.contains(re) => format!("{base_err}; cleanup failed: {re}"),
-                        _ => base_err,
-                    };
+                    let final_detail = default_fail.as_ref().map(|(_, e)| e.as_str());
+                    let full_err = merge_sticky_error(&error, final_detail, reap_err.as_deref());
                     if closing {
                         State::Closed { cleanup_error: reap_err, done_rx: Some(done_rx), worker }
                     } else {
@@ -2561,7 +2781,7 @@ fn run_worker(
     stop_flag: Arc<AtomicBool>,
     cmd_rx: std::sync::mpsc::Receiver<WorkerCmd>,
     cand_tx: tokio::sync::oneshot::Sender<std::result::Result<CommittedSession, StartFailure>>,
-    done_tx: tokio::sync::watch::Sender<bool>,
+    done_tx: Arc<tokio::sync::watch::Sender<bool>>,
 ) {
     let mut finalizer = WorkerFinalizerGuard::new(weak_inner.clone(), gen_id, done_tx);
     let should_stop = || stop_flag.load(Ordering::Acquire);
@@ -2677,11 +2897,9 @@ fn run_worker(
     if let Some(xdg) = validated_xdg_runtime_dir(uid) {
         cmd.env("XDG_RUNTIME_DIR", xdg);
     }
-    if cfg.memory_max.is_some() {
-        if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").and_then(|v| v.into_string().ok()) {
-            if !bus.is_empty() && !bus.chars().any(|c| c.is_control()) {
-                cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
-            }
+    if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").and_then(|v| v.into_string().ok()) {
+        if !bus.is_empty() && !bus.chars().any(|c| c.is_control()) {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
         }
     }
 
@@ -2715,6 +2933,29 @@ fn run_worker(
             return;
         }
     };
+
+    #[cfg(test)]
+    {
+        if let Some(inner_hook) = weak_inner.upgrade() {
+            let hook = inner_hook.post_reaper_pre_child_spawn_hook.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+    }
+
+    // Re-check stop and absolute deadline immediately after reaper startup before spawning Python!
+    if should_stop() {
+        finalizer.complete(None, None, true);
+        return;
+    }
+    if let Err(e) = check_deadline() {
+        let msg = format!("{e:#}");
+        record_worker_primary_failure(&weak_inner, gen_id, None, msg.clone());
+        let _ = cand_tx.send(Err(StartFailure { error: msg.clone() }));
+        finalizer.complete(Some((None, msg)), None, false);
+        return;
+    }
 
     let spawn_result = cmd.spawn().with_context(|| format!("spawn {}", helper.start_path.display()));
     // Drop `cmd` immediately so its `Stdio::from(ready_child)` FD closes in the parent process!
@@ -2936,8 +3177,9 @@ fn run_worker(
         }
         match try_wait_retrying(child_guard.child_mut()) {
             Ok(Some(status)) => {
-                // Publish child death BEFORE draining stderr!
-                alive_flag.store(false, Ordering::Release);
+                // Collect bounded stderr tail (hard-capped to <= 45ms / 64 KiB) and record
+                // `exit_reason` BEFORE clearing `alive_flag` so concurrent turns never install a
+                // generic fallback cause hiding the exit status and stderr tail!
                 let _ = child_guard.child.take();
                 drop(child_guard.stdin_writer.take());
                 collector.drain_and_join_bounded(Duration::from_millis(60));
@@ -2946,6 +3188,7 @@ fn run_worker(
                     collector.format_tail()
                 );
                 *exit_reason.lock().unwrap() = Some(msg.clone());
+                alive_flag.store(false, Ordering::Release);
                 record_worker_primary_failure(&weak_inner, gen_id, Some(committed_dir.clone()), msg.clone());
                 finalizer.complete(Some((Some(committed_dir), msg)), None, false);
                 return;
@@ -2975,20 +3218,24 @@ fn run_worker(
     // Running monitor loop: watch child liveness and stop commands until shutdown or crash.
     loop {
         if should_stop() {
-            alive_flag.store(false, Ordering::Release);
-            let (_st, reap_err, _tail) =
+            let (_st, reap_err, tail) =
                 cleanup_owned_child(child_guard, collector, "private desktop shutdown");
-            // Pass `None` for `default_fail` so `StopReason::StickyFailure` retains its recorded
-            // primary retirement cause (appending distinct `reap_err` if any)!
-            finalizer.complete(None, reap_err, false);
+            alive_flag.store(false, Ordering::Release);
+            // Pass distinct stderr tail (if any) so `merge_sticky_error` preserves the recorded
+            // primary retirement cause AND appends bounded distinct stderr details once!
+            let tail_trimmed = tail.trim();
+            let detail_opt =
+                (!tail_trimmed.is_empty()).then(|| (Some(committed_dir), tail_trimmed.to_owned()));
+            finalizer.complete(detail_opt, reap_err, false);
             return;
         }
 
         match try_wait_retrying(child_guard.child_mut()) {
             Ok(Some(status)) => {
-                // Publish child death BEFORE draining stderr so no surviving descendant pipe
-                // writer can ever delay liveness invalidation!
-                alive_flag.store(false, Ordering::Release);
+                // `StderrCollector::drain_and_join_bounded` is strictly capped to <= 45ms / 64 KiB
+                // even under an actively writing surviving descendant: record `exit_reason` with
+                // full exit status + stderr tail BEFORE clearing `alive_flag` so concurrent turns
+                // never lock in a generic string hiding terminal diagnostics!
                 let _ = child_guard.child.take();
                 drop(child_guard.stdin_writer.take());
                 collector.drain_and_join_bounded(Duration::from_millis(60));
@@ -2997,6 +3244,7 @@ fn run_worker(
                     collector.format_tail()
                 );
                 *exit_reason.lock().unwrap() = Some(msg.clone());
+                alive_flag.store(false, Ordering::Release);
                 finalizer.complete(Some((Some(committed_dir), msg)), None, false);
                 return;
             }
@@ -3036,6 +3284,10 @@ impl Backend for LazyPrivateBackend {
     fn sample(&self, region: Option<kmscua::Rect>) -> Result<image::RgbaImage> {
         let session = self.active_session()?;
         session.desktop.sample(region)
+    }
+
+    fn interrupt_active(&self) {
+        self.begin_shutdown();
     }
 
     fn shutdown(&self) {
@@ -3527,33 +3779,43 @@ mod tests {
         let helpers = root.path().join("helpers");
         populate_valid_helper_tree(&helpers, false);
         let stop_writer_file = root.path().join("stop-surviving-writer");
+        let child_started_file = root.path().join("child-writer-started");
 
-        // Helper emits 40 KiB of newline-free + invalid UTF-8 bytes with `TAIL_DIAG`, spawns an
-        // ACTIVELY WRITING detached grandchild blasting continuous chunks to stderr, and exits 1!
+        // Helper emits 40 KiB of newline-free + invalid UTF-8 bytes (`PARENT_DIAG`), spawns an
+        // ACTIVELY WRITING detached grandchild blasting continuous chunks (`CHILD_ACTIVE_DIAG` +
+        // `bytes([10])`), waits for a positive first-write handshake from the grandchild, and exits 1!
         std::fs::write(
             helpers.join("start"),
             format!(
                 concat!(
                     "#!/usr/bin/env python3\n",
-                    "import os, pathlib, subprocess, sys\n",
-                    "buf = memoryview(b'A' * 40000 + b'\\xff\\xfeTAIL_DIAG\\n')\n",
+                    "import os, pathlib, subprocess, sys, time\n",
+                    "buf = memoryview(b'A' * 40000 + b'\\xff\\xfePARENT_DIAG\\n')\n",
                     "while buf:\n",
                     "    buf = buf[os.write(2, buf):]\n",
                     "code = (\n",
                     "    'import os, pathlib, time\\n'\n",
                     "    'end = time.monotonic() + 4.0\\n'\n",
                     "    'stop_p = pathlib.Path({stop_f:?})\\n'\n",
-                    "    'chunk = b\"TAIL_DIAG_ACTIVE\\n\" * 256\\n'\n",
+                    "    'ready_p = pathlib.Path({ready_f:?})\\n'\n",
+                    "    'chunk = (b\"CHILD_ACTIVE_DIAG\" + bytes([10])) * 256\\n'\n",
+                    "    'os.write(2, chunk)\\n'\n",
+                    "    'ready_p.write_text(\"1\")\\n'\n",
                     "    'while time.monotonic() < end and not stop_p.exists():\\n'\n",
                     "    '    try: os.write(2, chunk)\\n'\n",
                     "    '    except OSError: break\\n'\n",
                     ")\n",
                     "subprocess.Popen([sys.executable, '-c', code], ",
                     "stdin=subprocess.DEVNULL, stdout=2, stderr=2, start_new_session=True)\n",
+                    "w_end = time.monotonic() + 2.0\n",
+                    "while not pathlib.Path({ready_f:?}).is_file() and time.monotonic() < w_end:\n",
+                    "    time.sleep(0.005)\n",
+                    "assert pathlib.Path({ready_f:?}).is_file(), 'grandchild writer failed to start'\n",
                     "os.close(1)\n",
                     "sys.exit(1)\n",
                 ),
-                stop_f = stop_writer_file.display().to_string()
+                stop_f = stop_writer_file.display().to_string(),
+                ready_f = child_started_file.display().to_string(),
             ),
         )
         .unwrap();
@@ -3580,16 +3842,21 @@ mod tests {
             "stderr drain blocked too long under active writer: {:?}",
             t0.elapsed()
         );
+        assert!(child_started_file.is_file(), "active grandchild writer handshake missing");
 
         let wait_tail = Instant::now() + Duration::from_millis(350);
         let doc = loop {
             let d = backend.current_failed_doctor(None);
-            if d.contains("TAIL_DIAG") || Instant::now() >= wait_tail {
+            if d.contains("CHILD_ACTIVE_DIAG") || Instant::now() >= wait_tail {
                 break d;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        assert!(doc.contains("TAIL_DIAG"), "lossy tail missing from failed doctor: {doc} / {}", err.message);
+        assert!(
+            doc.contains("CHILD_ACTIVE_DIAG"),
+            "grandchild-only marker missing from failed doctor: {doc} / {}",
+            err.message
+        );
         let dj: Value = serde_json::from_str(&doc).unwrap();
         let daemon_err = dj["daemon_error"].as_str().unwrap();
         assert!(
@@ -3790,6 +4057,7 @@ mod tests {
                     "    sys.exit(0)\n",
                     "sdir = ST / f's-{{os.getpid()}}'\n",
                     "os.mkdir(sdir, 0o700)\n",
+                    "(ST / 'latest_sdir').write_text(str(sdir))\n",
                     "cs = socket.socket(socket.AF_UNIX)\n",
                     "cs.bind(str(sdir / 'control.sock'))\n",
                     "os.chmod(sdir / 'control.sock', 0o600)\n",
@@ -3827,12 +4095,14 @@ mod tests {
                     "        break\n",
                     "    if cs in r:\n",
                     "        cli, _ = cs.accept()\n",
-                    "        with cli:\n",
-                    "            req = json.loads(cli.recv(4096).decode())\n",
-                    "            if req == ['info']:\n",
-                    "                cli.sendall(b'+{{\"backend\":\"sway\",\"width\":640,\"height\":480}}\\n')\n",
-                    "                if mode == 'unlink_after_info':\n",
-                    "                    (sdir / 'control.sock').unlink(missing_ok=True)\n",
+                    "        req = json.loads(cli.recv(4096).decode())\n",
+                    "        if req == ['info']:\n",
+                    "            cli.sendall(b'+{{\"backend\":\"sway\",\"width\":640,\"height\":480}}\\n')\n",
+                    "            cli.close()\n",
+                    "            if mode == 'unlink_after_info':\n",
+                    "                (sdir / 'control.sock').unlink(missing_ok=True)\n",
+                    "        else:\n",
+                    "            cli.close()\n",
                     "cs.close()\n",
                     "__import__('shutil').rmtree(sdir, ignore_errors=True)\n",
                 ),
@@ -3928,47 +4198,250 @@ mod tests {
         assert!(matches!(ok_t4, LazyAdmission::Ready));
         backend.finish_shutdown().await.unwrap();
 
-        // 2. R2 B4 reverse ordering: if `control.sock` disappears before final `pin_check`, that
-        // established pin failure MUST record sticky `State::Failed`!
-        std::fs::write(&mode_file, "unlink_after_info").unwrap();
-        let mut cfg_pin = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-        cfg_pin.libdir_override = Some(root.path().join("helpers").into_os_string());
-        let backend_pin = LazyPrivateBackend::new(cfg_pin);
-        let pin_err = backend_pin
-            .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
-            .await
-            .err()
-            .expect("unlinked control.sock after info must fail pin check");
-        assert!(
-            pin_err.message.contains("pin invalid") || pin_err.message.contains("disappeared"),
-            "{}",
-            pin_err.message
-        );
-        std::fs::write(&mode_file, "normal").unwrap();
-        assert!(
-            backend_pin
+        // 2. R3 Blocker 6: Both orderings around final `pin_task` observation + caller drop!
+        // Ordering A: `pin_task` enters (`pre_pin_probe_barrier`), `control.sock` disappears,
+        // `pin_task` observes Missing and records StickyFailure under `Starting`, hits
+        // `post_pin_record_barrier`, caller future is aborted/dropped BEFORE polling `pin_task`,
+        // then barrier releases -> failure MUST stay sticky (zero respawn)!
+        {
+            std::fs::write(&mode_file, "normal").unwrap();
+            let mut cfg_pin_a =
+                LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+            cfg_pin_a.libdir_override = Some(root.path().join("helpers").into_os_string());
+            let backend_pin_a = Arc::new(LazyPrivateBackend::new(cfg_pin_a));
+            let (pre_ent_tx, pre_ent_rx) = std::sync::mpsc::sync_channel(1);
+            let (pre_res_tx, pre_res_rx) = std::sync::mpsc::sync_channel(1);
+            *backend_pin_a.inner.pre_pin_probe_barrier.lock().unwrap() = Some(SyncStageBarrier {
+                entered: Arc::new(pre_ent_tx),
+                resume: Arc::new(Mutex::new(pre_res_rx)),
+            });
+            let (ent_tx, ent_rx) = std::sync::mpsc::sync_channel(1);
+            let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
+            *backend_pin_a.inner.post_pin_record_barrier.lock().unwrap() =
+                Some(SyncStageBarrier { entered: Arc::new(ent_tx), resume: Arc::new(Mutex::new(res_rx)) });
+            let b_a = backend_pin_a.clone();
+            let srx_a = shut_rx.clone();
+            let caller_a = tokio::spawn(async move {
+                b_a.ensure_started("ping", || false, std::future::pending(), &srx_a, |_| Ok((1, 1))).await
+            });
+            tokio::task::spawn_blocking(move || pre_ent_rx.recv_timeout(Duration::from_secs(3)).unwrap())
+                .await
+                .unwrap();
+            let latest_sdir =
+                PathBuf::from(std::fs::read_to_string(state_dir.join("latest_sdir")).unwrap().trim());
+            std::fs::remove_file(latest_sdir.join("control.sock")).unwrap();
+            let _ = pre_res_tx.send(());
+
+            tokio::task::spawn_blocking(move || ent_rx.recv_timeout(Duration::from_secs(3)).unwrap())
+                .await
+                .unwrap();
+            // Drop the caller future BEFORE it can poll `pin_task`!
+            caller_a.abort();
+            let _ = caller_a.await;
+            let _ = res_tx.send(());
+
+            let after_drop_err = backend_pin_a
                 .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
                 .await
-                .is_err(),
-            "established pin failure before commit must stay sticky Failed!"
-        );
-        backend_pin.finish_shutdown().await.unwrap();
+                .err()
+                .expect("dropped caller after pin failure falsely rolled back to Idle!");
+            assert!(
+                after_drop_err.message.contains("pin invalid")
+                    || after_drop_err.message.contains("disappeared"),
+                "{}",
+                after_drop_err.message
+            );
+            backend_pin_a.finish_shutdown().await.unwrap();
+        }
 
-        // 3. R2 B5 rejected reaper handoff fallback: closed reaper channel still kills & reaps slow child!
-        let (dead_tx, dead_rx) = std::sync::mpsc::channel::<ReapJob>();
-        drop(dead_rx);
-        let slow_child = Command::new("/usr/bin/python3")
-            .args(["-c", "import time; time.sleep(10)"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        // Ordering B (reverse): caller cancels & drops FIRST (entering `Stopping { RollbackToIdle }`)
+        // while `pin_task` is paused at `pre_pin_probe_barrier`; when `pin_task` resumes and sees
+        // `Missing` (because rollback tore down the helper), the earlier cancellation MUST win
+        // and restore `State::Idle` cleanly!
+        {
+            std::fs::write(&mode_file, "normal").unwrap();
+            let mut cfg_pin_b =
+                LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+            cfg_pin_b.libdir_override = Some(root.path().join("helpers").into_os_string());
+            let backend_pin_b = Arc::new(LazyPrivateBackend::new(cfg_pin_b));
+            let (ent_tx, ent_rx) = std::sync::mpsc::sync_channel(1);
+            let (res_tx, res_rx) = std::sync::mpsc::sync_channel(1);
+            *backend_pin_b.inner.pre_pin_probe_barrier.lock().unwrap() =
+                Some(SyncStageBarrier { entered: Arc::new(ent_tx), resume: Arc::new(Mutex::new(res_rx)) });
+            let b_b = backend_pin_b.clone();
+            let srx_b = shut_rx.clone();
+            let caller_b = tokio::spawn(async move {
+                b_b.ensure_started("ping", || false, std::future::pending(), &srx_b, |_| Ok((1, 1))).await
+            });
+            tokio::task::spawn_blocking(move || ent_rx.recv_timeout(Duration::from_secs(3)).unwrap())
+                .await
+                .unwrap();
+            // Drop caller first so `PreCommitRollbackGuard` begins rollback teardown (which unlinks control.sock)!
+            caller_b.abort();
+            let _ = caller_b.await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = res_tx.send(());
+
+            let ok_after_rev = backend_pin_b
+                .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+                .await
+                .expect("earlier cancellation before pin probe was poisoned by rollback socket unlink!");
+            assert!(matches!(ok_after_rev, LazyAdmission::Ready));
+            backend_pin_b.finish_shutdown().await.unwrap();
+        }
+
+        // 3. R3 SF1:
+        // (a) `begin_shutdown()` firing after `State::Starting` reservation before worker spawn
+        // finalizes cleanly (`finish_shutdown()` returns `Ok(())`);
+        // (b) stop/deadline firing right after `ensure_reaper_sender` before `cmd.spawn()` never spawns Python!
+        {
+            let mut cfg_sf1 = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+            cfg_sf1.libdir_override = Some(root.path().join("helpers").into_os_string());
+            let backend_sf1 = Arc::new(LazyPrivateBackend::new(cfg_sf1));
+            let b_shut_hook = backend_sf1.clone();
+            *backend_sf1.inner.pre_worker_spawn_hook.lock().unwrap() = Some(Box::new(move || {
+                b_shut_hook.begin_shutdown();
+            }));
+            let res_sf1 = backend_sf1
+                .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+                .await;
+            assert!(res_sf1.is_err());
+            backend_sf1
+                .finish_shutdown()
+                .await
+                .expect("unspawned Starting reservation closed before worker spawn must finalize cleanly!");
+
+            let pre_spawns = root.path().join("sf1b-spawns");
+            let helpers_sf1b = root.path().join("helpers-sf1b");
+            populate_valid_helper_tree(&helpers_sf1b, false);
+            std::fs::write(
+                helpers_sf1b.join("start"),
+                format!(
+                    "#!/usr/bin/env python3\nopen({:?}, 'a').write('1\\n')\n",
+                    pre_spawns.display().to_string()
+                ),
+            )
             .unwrap();
-        let slow_pid = slow_child.id();
-        handoff_to_reaper_or_fallback(Some(&dead_tx), slow_child, StderrCollector::empty());
-        assert!(
-            !Path::new(&format!("/proc/{slow_pid}")).exists(),
-            "rejected reaper handoff failed to reap child {slow_pid}!"
-        );
+            std::fs::set_permissions(helpers_sf1b.join("start"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let mut cfg_sf1b =
+                LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+            cfg_sf1b.libdir_override = Some(helpers_sf1b.into_os_string());
+            let backend_sf1b = Arc::new(LazyPrivateBackend::new(cfg_sf1b));
+            let b_stop_hook = backend_sf1b.clone();
+            *backend_sf1b.inner.post_reaper_pre_child_spawn_hook.lock().unwrap() =
+                Some(Box::new(move || {
+                    b_stop_hook.begin_shutdown();
+                }));
+            let _ = backend_sf1b
+                .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+                .await;
+            backend_sf1b.finish_shutdown().await.unwrap();
+            assert!(!pre_spawns.exists(), "Python spawned despite stop right after reaper creation!");
+        }
+
+        // 4. R3 SF2: Rejected reaper handoff preserves cooperative stdin-EOF cleanup without SIGKILL!
+        {
+            let (dead_tx, dead_rx) = std::sync::mpsc::channel::<ReapJob>();
+            drop(dead_rx);
+            let eof_handshake = root.path().join("cooperative-eof.done");
+            let mut coop_child = Command::new("/usr/bin/python3")
+                .args([
+                    "-c",
+                    &format!(
+                        "import pathlib, sys, time; sys.stdin.read(); time.sleep(0.06); pathlib.Path({:?}).write_text('ok')",
+                        eof_handshake.display().to_string()
+                    ),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let coop_pid = coop_child.id();
+            // Close stdin (cooperative EOF) before rejected reaper handoff:
+            drop(coop_child.stdin.take());
+            handoff_to_reaper_or_fallback(Some(&dead_tx), coop_child, StderrCollector::empty());
+            assert!(
+                eof_handshake.is_file(),
+                "rejected reaper handoff killed child before cooperative EOF cleanup completed!"
+            );
+            assert!(
+                !Path::new(&format!("/proc/{coop_pid}")).exists(),
+                "rejected reaper handoff failed to reap child {coop_pid}!"
+            );
+        }
+
+        // 5. R3 SF3: Terminal exit status + delayed stderr tail are preserved even if a generic
+        // retirement cause was installed earlier, and `current_failed_doctor` exposes them!
+        {
+            let helpers_sf3 = root.path().join("helpers-sf3");
+            populate_valid_helper_tree(&helpers_sf3, false);
+            let crash_now = root.path().join("crash-now");
+            std::fs::write(
+                helpers_sf3.join("start"),
+                format!(
+                    concat!(
+                        "#!/usr/bin/env python3\n",
+                        "import json, os, pathlib, select, socket, sys, time\n",
+                        "sdir = pathlib.Path({st:?}) / f'sf3-{{os.getpid()}}'\n",
+                        "os.mkdir(sdir, 0o700)\n",
+                        "cs = socket.socket(socket.AF_UNIX)\n",
+                        "cs.bind(str(sdir / 'control.sock'))\n",
+                        "os.chmod(sdir / 'control.sock', 0o600)\n",
+                        "cs.listen(2)\n",
+                        "sd_st, cs_st = os.lstat(sdir), os.lstat(sdir / 'control.sock')\n",
+                        "rec = json.dumps({{'v':1,'dir':str(sdir),'dir_dev':sd_st.st_dev,'dir_ino':sd_st.st_ino,",
+                        "'control_dev':cs_st.st_dev,'control_ino':cs_st.st_ino,'width':640,'height':480,",
+                        "'tablet':False,'xwayland':False}}, separators=(',',':')).encode() + b'\\n'\n",
+                        "os.write(1, rec); os.close(1)\n",
+                        "cs.setblocking(False)\n",
+                        "while not pathlib.Path({cr:?}).exists():\n",
+                        "    r, _, _ = select.select([cs], [], [], 0.02)\n",
+                        "    if r:\n",
+                        "        c, _ = cs.accept()\n",
+                        "        if json.loads(c.recv(1024).decode()) == ['info']:\n",
+                        "            c.sendall(b'+{{\"backend\":\"sway\",\"width\":640,\"height\":480}}\\n')\n",
+                        "        c.close()\n",
+                        "cs.close()\n",
+                        "__import__('shutil').rmtree(sdir, ignore_errors=True)\n",
+                        "os.write(2, b'DISTINCT_TERMINAL_STDERR_TAIL\\n')\n",
+                        "sys.exit(7)\n",
+                    ),
+                    st = state_dir.display().to_string(),
+                    cr = crash_now.display().to_string(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(helpers_sf3.join("start"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let mut cfg_sf3 = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+            cfg_sf3.libdir_override = Some(helpers_sf3.into_os_string());
+            let backend_sf3 = LazyPrivateBackend::new(cfg_sf3);
+            backend_sf3
+                .ensure_started("ping", || false, std::future::pending(), &shut_rx, |_| Ok((1, 1)))
+                .await
+                .unwrap();
+            std::fs::write(&crash_now, "1").unwrap();
+            let wait_sf3 = Instant::now() + Duration::from_secs(2);
+            let doc_sf3 = loop {
+                let d = backend_sf3.current_failed_doctor(None);
+                if d.contains("DISTINCT_TERMINAL_STDERR_TAIL") {
+                    break d;
+                }
+                assert!(Instant::now() < wait_sf3, "terminal stderr tail missing from doctor: {d}");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            };
+            assert!(doc_sf3.contains("7") && doc_sf3.contains("DISTINCT_TERMINAL_STDERR_TAIL"), "{doc_sf3}");
+            // Also verify `merge_sticky_error` preserves a distinct primary cause AND appends distinct detail once:
+            let merged =
+                merge_sticky_error("private session replaced", Some("DISTINCT_TERMINAL_STDERR_TAIL"), None);
+            assert!(
+                merged.contains("private session replaced")
+                    && merged.contains("DISTINCT_TERMINAL_STDERR_TAIL"),
+                "{merged}"
+            );
+            let _ = backend_sf3.finish_shutdown().await;
+        }
     }
 }

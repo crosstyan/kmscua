@@ -6,7 +6,7 @@ import sys
 import types
 
 
-def _bootstrap_private_session(*, allow_system_site: bool = True):
+def _bootstrap_private_session(*, allow_system_site: bool = False):
     sys.dont_write_bytecode = True
     uid = os.getuid()
     helper_dir = os.path.dirname(os.path.realpath(__file__))

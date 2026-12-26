@@ -593,8 +593,6 @@ def _allocate_locked_tempdir(base: Path, prefix: str) -> OwnedDir:
                 )
             except BaseException:
                 if not lock_contended:
-                    if have_lock and fd >= 0:
-                        _rmtree_fd(fd)
                     _rollback_fresh_empty_dir_by_parent(
                         base_fd, leaf_name, created_id, uid, created_path
                     )
@@ -747,8 +745,6 @@ def allocate_lazy_session_dir() -> OwnedDir:
                     )
                 except BaseException:
                     if not lock_contended:
-                        if have_lock and fd >= 0:
-                            _rmtree_fd(fd)
                         _rollback_fresh_empty_dir_by_parent(
                             base_fd, leaf_name, created_id, uid, candidate
                         )
@@ -1518,19 +1514,23 @@ def read_unified_cgroup(pid: int | str = "self", *, proc_root: Path = Path("/pro
 
 def verify_scope_limits(
     unit: str,
-    want_max: int,
+    want_max: int | None,
     want_swap: int | None,
     *,
     pid: int | str = "self",
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
-) -> tuple[str, int, int | None]:
+) -> tuple[str, int | None, int | None]:
     rel = read_unified_cgroup(pid, proc_root=proc_root)
     if Path(rel).name != unit:
         raise RuntimeError(f"process is not inside expected scope {unit} (got {rel})")
     cg_dir = cgroup_root / rel.lstrip("/")
     if not cg_dir.is_dir():
         raise RuntimeError(f"scope cgroup directory missing: {cg_dir}")
+    if want_max is None:
+        if want_swap is not None:
+            raise RuntimeError("scope memory.swap.max requires memory.max")
+        return rel, None, None
     try:
         raw_max = (cg_dir / "memory.max").read_text().strip()
     except OSError as error:
@@ -2202,37 +2202,6 @@ def _read_bounded_strict(path: Path, limit: int = 16384) -> bytes | None:
         os.close(fd)
 
 
-def _read_proc_status_creds(
-    proc_dir: Path,
-) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None, int] | None:
-    try:
-        raw = _read_bounded_strict(proc_dir / "status", limit=65536)
-    except _ProcInspectError:
-        return None
-    if raw is None:
-        return None
-    uids: tuple[int, int, int, int] | None = None
-    gids: tuple[int, int, int, int] | None = None
-    cap_prm = 0
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        if line.startswith("Uid:\t"):
-            parts = line.split()
-            if len(parts) >= 5 and all(x.isdigit() for x in parts[1:5]):
-                uids = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
-        elif line.startswith("Gid:\t"):
-            parts = line.split()
-            if len(parts) >= 5 and all(x.isdigit() for x in parts[1:5]):
-                gids = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
-        elif line.startswith("CapPrm:\t"):
-            parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    cap_prm = int(parts[1], 16)
-                except ValueError:
-                    pass
-    return uids, gids, cap_prm
-
-
 def _stream_environ_has_markers(
     env_path: Path,
     want_id: bytes,
@@ -2243,10 +2212,10 @@ def _stream_environ_has_markers(
     max_entry_bytes: int = 4 << 20,
 ) -> bool | None:
     """Stream NUL-delimited `/proc/<pid>/environ` without a 256 KiB whole-file cap.
-    Returns True on match, False on clean non-match (including kernel `__ptrace_may_access`
-    denials for `!task_dumpable`, mismatched real/effective/saved UID/GID such as foreign
-    containers, or elevated `CapPrm`), None if the PID vanished, and raises
-    `_ProcInspectError` on same-credential denied/failed/truncated reads."""
+    Returns True on match, False ONLY when `environ` was readable and lacked both session
+    markers, None if the PID vanished, and ALWAYS raises `_ProcInspectError` on `EACCES` or
+    any other read/inspection failure (never treating unreadable `environ` as a clean negative)."""
+    _ = owner_uid
     try:
         fd = os.open(env_path, os.O_RDONLY | os.O_CLOEXEC)
     except (FileNotFoundError, ProcessLookupError):
@@ -2254,38 +2223,6 @@ def _stream_environ_has_markers(
     except OSError as err:
         if err.errno in (errno.ENOENT, errno.ESRCH):
             return None
-        if err.errno == errno.EACCES and owner_uid is not None and owner_uid != 0:
-            try:
-                est = os.lstat(env_path)
-            except (FileNotFoundError, ProcessLookupError):
-                return None
-            except OSError as lerr:
-                if lerr.errno in (errno.ENOENT, errno.ESRCH):
-                    return None
-                raise _ProcInspectError(
-                    f"cannot inspect denied environ {env_path}: {lerr}"
-                ) from lerr
-            my_gid = os.getgid()
-            # Mirror Linux `kernel/ptrace.c` `__ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`:
-            # 1. `!task_dumpable(task)` (`PR_SET_DUMPABLE=0`, setuid/setgid, or file capabilities
-            #    such as distro `/usr/bin/sway` `cap_sys_nice=ep`) sets `environ` `st_uid == 0`;
-            # 2. Foreign-GID processes (e.g. Docker `--user 1000:1000` on a `1000:1005` host)
-            #    have `est.st_gid != my_gid`;
-            # 3. Elevated `CapPrm` or mismatched real/effective/saved UID/GID in `status` (e.g.
-            #    `systemd --user` with `CAP_WAKE_ALARM`) fails `cap_issubset` / `uid_eq` / `gid_eq`.
-            if stat.S_ISREG(est.st_mode):
-                if est.st_uid == 0 or est.st_gid != my_gid:
-                    return False
-                if (est.st_mode & stat.S_IRUSR) != 0:
-                    t_creds = _read_proc_status_creds(env_path.parent)
-                    s_creds = _read_proc_status_creds(Path("/proc/self"))
-                    my_cap_prm = s_creds[2] if s_creds is not None else 0
-                    if t_creds is not None and (
-                        t_creds[0] != (owner_uid, owner_uid, owner_uid, owner_uid)
-                        or t_creds[1] != (my_gid, my_gid, my_gid, my_gid)
-                        or (t_creds[2] & ~my_cap_prm) != 0
-                    ):
-                        return False
         raise _ProcInspectError(f"cannot open {env_path}: {err}") from err
 
     found_id = False
@@ -2350,6 +2287,35 @@ def _stream_environ_has_markers(
         os.close(fd)
 
 
+def _read_unified_cgroup_leaf_strict(
+    pdir: Path,
+    *,
+    strict: bool,
+) -> tuple[str | None, bool]:
+    """Read unified cgroup v2 leaf name from world-readable `/proc/<pid>/cgroup`.
+    Returns `(leaf_name, vanished)`. Raises `_ProcInspectError` when `strict=True` and
+    `cgroup` is unreadable or malformed while the process still exists."""
+    try:
+        raw_cg = _read_bounded_strict(pdir / "cgroup", limit=16384)
+    except _ProcInspectError:
+        if strict:
+            raise
+        return None, False
+    if raw_cg is None:
+        return None, True
+    lines = [ln for ln in raw_cg.decode("utf-8", errors="replace").splitlines() if ln]
+    if len(lines) != 1 or not lines[0].startswith("0::"):
+        if strict:
+            raise _ProcInspectError(f"non-unified or malformed cgroup for {pdir}")
+        return None, False
+    rel = lines[0][3:].strip()
+    if not rel.startswith("/") or ".." in Path(rel).parts:
+        if strict:
+            raise _ProcInspectError(f"invalid cgroup path for {pdir}: {rel!r}")
+        return None, False
+    return Path(rel).name, False
+
+
 def match_session_orphan(
     pid: int,
     *,
@@ -2358,6 +2324,7 @@ def match_session_orphan(
     want_rt: bytes,
     exclude_pgids: set[int] | None = None,
     min_starttime: int | None = None,
+    scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
     strict: bool = False,
 ) -> bytes | None:
@@ -2392,6 +2359,31 @@ def match_session_orphan(
         return None
     if min_starttime is not None and int(ticks) < min_starttime:
         return None
+
+    # When a dedicated per-session cgroup v2 scope is active, `/proc/<pid>/cgroup` (mode 0444
+    # even under `PR_SET_DUMPABLE=0`) provides independent per-session membership proof:
+    # - In-scope processes belong to this session even if `environ` was cleared or became
+    #   nondumpable (`EACCES`).
+    # - Out-of-scope processes with unreadable `environ` (`EACCES`) are positively proved not
+    #   to belong to this session's scope (never signaled; readable `environ` is still checked).
+    if scope_unit is not None:
+        cg_leaf, vanished = _read_unified_cgroup_leaf_strict(pdir, strict=strict)
+        if vanished:
+            return None
+        if cg_leaf == scope_unit:
+            return ticks
+        try:
+            matched = _stream_environ_has_markers(
+                pdir / "environ", want_id, want_rt, owner_uid=uid
+            )
+        except _ProcInspectError:
+            if cg_leaf is not None:
+                return None
+            if strict:
+                raise
+            return None
+        return ticks if matched else None
+
     try:
         matched = _stream_environ_has_markers(
             pdir / "environ", want_id, want_rt, owner_uid=uid
@@ -2413,6 +2405,7 @@ def _scan_session_orphans_with_errors(
     exclude_pids: set[int] | None = None,
     exclude_pgids: set[int] | None = None,
     min_starttime: int | None = None,
+    scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
     strict_proc: bool = False,
 ) -> tuple[dict[int, bytes], list[str]]:
@@ -2442,6 +2435,7 @@ def _scan_session_orphans_with_errors(
                 want_rt=want_rt,
                 exclude_pgids=exclude_pgids,
                 min_starttime=min_starttime,
+                scope_unit=scope_unit,
                 proc_root=proc_root,
                 strict=strict_proc,
             )
@@ -2461,6 +2455,7 @@ def scan_session_orphans(
     exclude_pids: set[int] | None = None,
     exclude_pgids: set[int] | None = None,
     min_starttime: int | None = None,
+    scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
     strict_proc: bool = False,
 ) -> dict[int, bytes]:
@@ -2471,6 +2466,7 @@ def scan_session_orphans(
         exclude_pids=exclude_pids,
         exclude_pgids=exclude_pgids,
         min_starttime=min_starttime,
+        scope_unit=scope_unit,
         proc_root=proc_root,
         strict_proc=strict_proc,
     )
@@ -2482,6 +2478,41 @@ def scan_session_orphans(
 _DEFAULT_FN = object()
 
 
+def _verify_pid_incarnation(
+    pid: int,
+    expected_ticks: bytes,
+    *,
+    uid: int,
+    proc_root: Path,
+    strict: bool,
+) -> bool | None:
+    """Verify `/proc/<pid>` is still owned by `uid` with `stat` starttime == `expected_ticks`.
+    Returns True if matching, False if replaced, None if vanished, and raises
+    `_ProcInspectError` when `strict=True` and `/proc/<pid>/stat` is unreadable/malformed."""
+    pdir = proc_root / str(pid)
+    try:
+        st = os.stat(pdir)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        if strict:
+            raise _ProcInspectError(f"cannot stat {pdir}: {err}") from err
+        return None
+    if st.st_uid != uid:
+        return False
+    raw_stat = _read_bounded_strict(pdir / "stat", limit=16384)
+    if raw_stat is None:
+        return None
+    parsed = parse_stat_pgrp_and_starttime(raw_stat)
+    if parsed is None:
+        if strict:
+            raise _ProcInspectError(f"malformed stat for {pdir}")
+        return False
+    return parsed[1] == expected_ticks
+
+
 def signal_verified_orphan(
     pid: int,
     ticks: bytes,
@@ -2490,12 +2521,13 @@ def signal_verified_orphan(
     app_id: str,
     runtime: Path,
     uid: int | None = None,
+    scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
     pidfd_open=_DEFAULT_FN,
     pidfd_send=_DEFAULT_FN,
     strict: bool = False,
 ) -> bool:
-    """Revalidate `(pid, ticks, markers)` after opening a `pidfd` and deliver `sig`.
+    """Revalidate `(pid, ticks, markers/scope)` after opening a `pidfd` and deliver `sig`.
     Returns True ONLY when `sig` was positively delivered, False when the target vanished
     (`ESRCH`/`ENOENT`) or changed identity before delivery, and raises `OSError` /
     `_ProcInspectError` on inspection or pidfd delivery failures."""
@@ -2520,6 +2552,7 @@ def signal_verified_orphan(
             uid=my_uid,
             want_id=want_id,
             want_rt=want_rt,
+            scope_unit=scope_unit,
             proc_root=proc_root,
             strict=strict,
         )
@@ -2538,6 +2571,18 @@ def signal_verified_orphan(
         os.close(fd)
 
 
+def _pidfd_has_pollin(pfd: int) -> bool:
+    poller = select.poll()
+    poller.register(pfd, select.POLLIN)
+    try:
+        ev = poller.poll(0)
+    except OSError:
+        return False
+    return any(
+        fd == pfd and (rev & (select.POLLIN | select.POLLHUP)) != 0 for fd, rev in ev
+    )
+
+
 def sweep_session_orphans(
     app_id: str,
     runtime: Path,
@@ -2545,6 +2590,8 @@ def sweep_session_orphans(
     exclude_pids: set[int] | None = None,
     exclude_pgids: set[int] | None = None,
     min_starttime: int | None = None,
+    scope_unit: str | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
     grace_s: float = 1.0,
     deadline: float | None = None,
     proc_root: Path = Path("/proc"),
@@ -2553,6 +2600,7 @@ def sweep_session_orphans(
     scan_fn=None,
     require_pidfd: bool = False,
 ) -> bool:
+    _ = cgroup_root
     open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
     send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is _DEFAULT_FN else pidfd_send
     if open_fn is None or send_fn is None:
@@ -2562,23 +2610,9 @@ def sweep_session_orphans(
         _log_stderr("private desktop: pidfd unavailable; skipping detached orphan sweep")
         return True
 
+    my_uid = os.getuid()
+    real_proc = proc_root == Path("/proc") and pidfd_open is _DEFAULT_FN
     scan_errors: list[str] = []
-
-    def _default_scan() -> dict[int, bytes]:
-        found, errs = _scan_session_orphans_with_errors(
-            app_id,
-            runtime,
-            exclude_pids=exclude_pids,
-            exclude_pgids=exclude_pgids,
-            min_starttime=min_starttime,
-            proc_root=proc_root,
-            strict_proc=require_pidfd,
-        )
-        if errs:
-            scan_errors.extend(errs)
-        return found
-
-    do_scan = _default_scan if scan_fn is None else scan_fn
 
     now = time.monotonic()
     hard_deadline = (now + 3.0) if deadline is None else deadline
@@ -2586,8 +2620,155 @@ def sweep_session_orphans(
     term_deadline = min(now + grace_s, max(now, hard_deadline - kill_reserve))
     warned_blocked = False
     signal_failed = False
-    termed: dict[int, bytes] = {}
+    # Retain open verified `pidfd`s across Pass 1 -> grace -> Pass 2 (`SIGKILL`) -> confirmed
+    # `POLLIN` exit so a matched orphan that later sets `PR_SET_DUMPABLE=0` or clears `environ`
+    # can NEVER drop out of escalation or exit confirmation!
+    pinned: dict[tuple[int, bytes], int] = {}
+    termed: set[tuple[int, bytes]] = set()
+    confirmed_exited: set[tuple[int, bytes]] = set()
     consecutive_empty = 0
+
+    def _is_always_ready_mock_fd(pfd: int) -> bool:
+        if real_proc:
+            return False
+        try:
+            return stat.S_ISCHR(os.fstat(pfd).st_mode)
+        except OSError:
+            return False
+
+    def _default_scan() -> dict[int, bytes]:
+        known_same_incarnation = {
+            pid_k
+            for (pid_k, ticks_k), pfd_k in list(pinned.items())
+            if not _is_always_ready_mock_fd(pfd_k)
+            and _verify_pid_incarnation(
+                pid_k, ticks_k, uid=my_uid, proc_root=proc_root, strict=False
+            )
+            is True
+        } | {
+            pid_k
+            for (pid_k, ticks_k) in list(confirmed_exited)
+            if _verify_pid_incarnation(
+                pid_k, ticks_k, uid=my_uid, proc_root=proc_root, strict=False
+            )
+            is True
+        }
+        eff_exclude = (
+            known_same_incarnation
+            if exclude_pids is None
+            else (exclude_pids | known_same_incarnation)
+        )
+        found, errs = _scan_session_orphans_with_errors(
+            app_id,
+            runtime,
+            exclude_pids=eff_exclude,
+            exclude_pgids=exclude_pgids,
+            min_starttime=min_starttime,
+            scope_unit=scope_unit,
+            proc_root=proc_root,
+            strict_proc=require_pidfd,
+        )
+        if errs:
+            scan_errors.extend(errs)
+        return found
+
+    raw_scan = _default_scan if scan_fn is None else scan_fn
+
+    def do_scan() -> dict[int, bytes]:
+        raw = raw_scan()
+        if not confirmed_exited:
+            return raw
+        return {pid_v: ticks_v for pid_v, ticks_v in raw.items() if (pid_v, ticks_v) not in confirmed_exited}
+
+    def _close_all_pinned() -> None:
+        for pfd in list(pinned.values()):
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        pinned.clear()
+
+    def _prune_exited_pinned(current_procs: dict[int, bytes]) -> None:
+        for key, pfd in list(pinned.items()):
+            pid_k, ticks_k = key
+            if _is_always_ready_mock_fd(pfd):
+                exited = current_procs.get(pid_k) != ticks_k
+            else:
+                exited = _pidfd_has_pollin(pfd)
+            if exited:
+                confirmed_exited.add(key)
+                pinned.pop(key, None)
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+
+    def _pin_and_verify_orphan(pid: int, ticks: bytes) -> int | None:
+        key = (pid, ticks)
+        if key in confirmed_exited:
+            return None
+        existing = pinned.get(key)
+        if existing is not None:
+            return existing
+        try:
+            fd = open_fn(pid, 0)
+        except ProcessLookupError:
+            return None
+        except OSError as err:
+            if err.errno in (errno.ESRCH, errno.ENOENT):
+                return None
+            raise
+        try:
+            try:
+                os.set_inheritable(fd, False)
+            except OSError:
+                pass
+            # Verify `(pid, ticks)` incarnation AFTER opening `fd`; `do_scan()` has already
+            # established session membership (`environ` markers or `scope_unit`), so even if the
+            # guest called `PR_SET_DUMPABLE=0` right after `do_scan()`, confirming `stat`
+            # `(uid, starttime == ticks)` proves `fd` pins that exact matched process!
+            inc = _verify_pid_incarnation(
+                pid, ticks, uid=my_uid, proc_root=proc_root, strict=require_pidfd
+            )
+            if inc is not True:
+                os.close(fd)
+                return None
+            # An unreaped zombie whose entire thread group has already exited (`POLLIN` on kernel
+            # `pidfd`) while an external parent (such as the caller of `control run`) has not yet
+            # called `waitpid()` still exposes `/proc/<pid>/cgroup`, but has already terminated.
+            if real_proc and _pidfd_has_pollin(fd):
+                confirmed_exited.add(key)
+                os.close(fd)
+                return None
+            pinned[key] = fd
+            return fd
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def _deliver_to_pinned(key: tuple[int, bytes], pfd: int, sig: int) -> bool:
+        try:
+            send_fn(pfd, sig)
+            return True
+        except ProcessLookupError:
+            pinned.pop(key, None)
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+            return False
+        except OSError as err:
+            if err.errno == errno.ESRCH:
+                pinned.pop(key, None)
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+                return False
+            raise
 
     def _finalize(ok: bool) -> bool:
         if require_pidfd and (scan_errors or signal_failed):
@@ -2596,52 +2777,50 @@ def sweep_session_orphans(
             return False
         return ok
 
-    # Require at least two consecutive empty scans separated by a brief settle interval so a
-    # marked parent that forked and exited mid-listdir(/proc) cannot hide its child from teardown.
+    # Require at least two consecutive empty scans AND zero live retained `pidfd`s separated by a
+    # brief settle interval so neither mid-scan forks nor post-match `PR_SET_DUMPABLE=0` processes
+    # can survive teardown.
     try:
         while True:
             procs = do_scan()
-            if not procs:
+            for pid, ticks in procs.items():
+                key = (pid, ticks)
+                if key in termed:
+                    continue
+                try:
+                    pfd = _pin_and_verify_orphan(pid, ticks)
+                    if pfd is not None:
+                        if _deliver_to_pinned(key, pfd, signal.SIGTERM):
+                            termed.add(key)
+                except (OSError, _ProcInspectError) as error:
+                    if (
+                        not require_pidfd
+                        and isinstance(error, OSError)
+                        and error.errno == errno.ENOSYS
+                    ):
+                        _log_stderr(
+                            "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep"
+                        )
+                        return True
+                    if not warned_blocked:
+                        warned_blocked = True
+                        _log_stderr(f"private desktop: pidfd signal warning: {error}")
+                    if require_pidfd:
+                        signal_failed = True
+            _prune_exited_pinned(procs)
+            if not procs and not pinned:
                 consecutive_empty += 1
                 if consecutive_empty >= 2:
                     return _finalize(True)
             else:
                 consecutive_empty = 0
-                for pid, ticks in procs.items():
-                    if termed.get(pid) == ticks:
-                        continue
-                    try:
-                        delivered = signal_verified_orphan(
-                            pid,
-                            ticks,
-                            signal.SIGTERM,
-                            app_id=app_id,
-                            runtime=runtime,
-                            proc_root=proc_root,
-                            pidfd_open=open_fn,
-                            pidfd_send=send_fn,
-                            strict=require_pidfd,
-                        )
-                        if delivered:
-                            termed[pid] = ticks
-                    except (OSError, _ProcInspectError) as error:
-                        if (
-                            not require_pidfd
-                            and isinstance(error, OSError)
-                            and error.errno == errno.ENOSYS
-                        ):
-                            _log_stderr(
-                                "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep"
-                            )
-                            return True
-                        if not warned_blocked:
-                            warned_blocked = True
-                            _log_stderr(f"private desktop: pidfd signal warning: {error}")
-                        if require_pidfd:
-                            signal_failed = True
             if time.monotonic() >= term_deadline:
                 break
-            sleep_s = 0.03 if not procs else min(0.08, max(0.01, term_deadline - time.monotonic()))
+            sleep_s = (
+                0.03
+                if (not procs and not pinned)
+                else min(0.08, max(0.01, term_deadline - time.monotonic()))
+            )
             time.sleep(min(sleep_s, max(0.005, term_deadline - time.monotonic())))
 
         consecutive_empty = 0
@@ -2649,43 +2828,57 @@ def sweep_session_orphans(
             if attempt > 0 and time.monotonic() >= hard_deadline:
                 break
             procs = do_scan()
-            if not procs:
+            for pid, ticks in procs.items():
+                try:
+                    _pin_and_verify_orphan(pid, ticks)
+                except (OSError, _ProcInspectError) as error:
+                    if not warned_blocked:
+                        warned_blocked = True
+                        _log_stderr(f"private desktop: pidfd kill warning: {error}")
+                    if require_pidfd:
+                        signal_failed = True
+            _prune_exited_pinned(procs)
+            if not procs and not pinned:
                 consecutive_empty += 1
                 if consecutive_empty >= 2:
                     return _finalize(True)
             else:
                 consecutive_empty = 0
-                for pid, ticks in procs.items():
+                for key, pfd in list(pinned.items()):
                     try:
-                        signal_verified_orphan(
-                            pid,
-                            ticks,
-                            signal.SIGKILL,
-                            app_id=app_id,
-                            runtime=runtime,
-                            proc_root=proc_root,
-                            pidfd_open=open_fn,
-                            pidfd_send=send_fn,
-                            strict=require_pidfd,
-                        )
+                        _deliver_to_pinned(key, pfd, signal.SIGKILL)
                     except (OSError, _ProcInspectError) as error:
                         if not warned_blocked:
                             warned_blocked = True
                             _log_stderr(f"private desktop: pidfd kill warning: {error}")
                         if require_pidfd:
                             signal_failed = True
+                if any(_is_always_ready_mock_fd(pfd) for pfd in pinned.values()):
+                    procs = do_scan()
+                _prune_exited_pinned(procs)
             if attempt == 0 and time.monotonic() + 0.03 < hard_deadline:
                 time.sleep(min(0.05, max(0.01, hard_deadline - time.monotonic())))
 
-        # Allow freshly SIGKILLed processes time within budget to finish exiting and leave /proc.
+        # Allow freshly SIGKILLed processes time within budget to report `POLLIN` on retained
+        # `pidfd`s and leave `/proc`.
         wait_until = max(time.monotonic() + 0.05, min(hard_deadline, time.monotonic() + 0.35))
         consecutive_empty = 0
         remaining: dict[int, bytes] = {}
         while True:
             remaining = do_scan()
-            if not remaining:
+            for pid, ticks in remaining.items():
+                if (pid, ticks) not in pinned:
+                    try:
+                        pfd = _pin_and_verify_orphan(pid, ticks)
+                        if pfd is not None:
+                            _deliver_to_pinned((pid, ticks), pfd, signal.SIGKILL)
+                    except (OSError, _ProcInspectError):
+                        if require_pidfd:
+                            signal_failed = True
+            _prune_exited_pinned(remaining)
+            if not remaining and not pinned:
                 consecutive_empty += 1
-                if consecutive_empty >= 2 or time.monotonic() >= wait_until:
+                if consecutive_empty >= 2:
                     return _finalize(True)
             else:
                 consecutive_empty = 0
@@ -2695,8 +2888,12 @@ def sweep_session_orphans(
     except OSError as error:
         _log_stderr(f"private desktop: orphan scan failed: {error}")
         return not require_pidfd
+    finally:
+        live_left = len(pinned)
+        _close_all_pinned()
 
-    if remaining:
-        _log_stderr(f"private desktop: {len(remaining)} detached process(es) survived teardown")
+    if remaining or live_left:
+        total_left = max(len(remaining), live_left)
+        _log_stderr(f"private desktop: {total_left} detached process(es) survived teardown")
         return False
     return _finalize(True)

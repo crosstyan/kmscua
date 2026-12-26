@@ -16,7 +16,7 @@
 | Working directory, Unix account, files and network | Shared. Proxy variables omitted. Use a separate account, container or VM for untrusted apps |
 | `private-desktop/control DIR run -- PROGRAM [ARG...]` | Validate `DIR/control.sock`, fetch read-only `app-env` v1, join active memory scope if set, and `exec` locally in the caller's working directory with sanitized guest environment |
 | `--xwayland` | Private Xwayland (`xdotool` required upfront in lazy mode for X11 keyboard input; Wayland uses `wtype`) |
-| `private-desktop/.deps/usr` | Optional local `bin` and `lib` search paths (canonical target must be non-writable and free of `:`, `;`, `$`, or control bytes) |
+| `private-desktop/.deps/usr` | Optional local `bin` and `lib` search paths (canonical target must resolve to a directory not writable by group or others and free of `:`, `;`, `$`, or control bytes) |
 
 ## Paint on a private tablet
 

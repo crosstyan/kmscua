@@ -189,8 +189,13 @@ fn main() -> Result<()> {
         let lazy = Arc::new(LazyPrivateBackend::new(lazy_cfg));
         let policy = SessionPolicy::resolve(&*lazy);
         // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor or signal socketpair)
-        // so `initialize` and `tools/list` create zero sockets, zero children, and zero temp dirs.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        // so `initialize` and `tools/list` create zero sockets, zero children, and zero temp dirs;
+        // transient `stdout` blocking-pool workers retire quickly after discovery bursts, leaving
+        // only main + 1 stdin reader thread at steady-state idle.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .thread_keep_alive(Duration::from_millis(200))
+            .build()?;
         let result = rt.block_on(mcp::serve_stdio_lazy(lazy, policy, *max_side));
         rt.shutdown_timeout(Duration::from_secs(2));
         return result;

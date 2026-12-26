@@ -38,13 +38,6 @@ pub enum PrivatePinStatus {
     Indeterminate(String),
 }
 
-static INJECTED_PIN_EIO_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[doc(hidden)]
-pub fn inject_private_pin_eio_for_test(count: usize) {
-    INJECTED_PIN_EIO_COUNT.store(count, std::sync::atomic::Ordering::Release);
-}
-
 fn classify_pin_io_error(err: &std::io::Error) -> PrivatePinStatus {
     match err.raw_os_error() {
         Some(code) if code == rustix::io::Errno::NOENT.raw_os_error() => PrivatePinStatus::Missing,
@@ -72,12 +65,6 @@ pub fn inspect_private_socket_pin_with_uid(
     expected_uid: Option<u32>,
 ) -> PrivatePinStatus {
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::Ordering;
-
-    if INJECTED_PIN_EIO_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok()
-    {
-        return PrivatePinStatus::Indeterminate("injected transient metadata I/O error".into());
-    }
 
     let pinned_dir = match dir_pin.metadata() {
         Ok(m) => m,

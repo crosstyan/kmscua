@@ -1305,49 +1305,88 @@ def _read_elf64_pt_interp(path: str | Path) -> str | None:
     return None
 
 
+def _has_file_capabilities(real_exe: Path) -> bool:
+    """Inspect `security.capability` on a validated executable file.
+    Distinguishes confirmed absence of file capabilities (`ENODATA` / `ENOATTR` / `EOPNOTSUPP`
+    / `ENOSYS`) from inspection errors (`EACCES`, `EIO`, `EPERM`), raising `RuntimeError` on
+    the latter so capability-bearing binaries never silently bypass capability drop."""
+    getxattr_fn = getattr(os, "getxattr", None)
+    if getxattr_fn is not None:
+        no_attr_codes = {
+            errno.ENODATA,
+            getattr(errno, "ENOATTR", errno.ENODATA),
+            errno.EOPNOTSUPP,
+            errno.ENOSYS,
+        }
+        try:
+            raw_cap = getxattr_fn(real_exe, "security.capability", follow_symlinks=False)
+            return bool(raw_cap)
+        except OSError as err:
+            if err.errno in no_attr_codes:
+                return False
+            raise RuntimeError(
+                f"cannot inspect security.capability xattr on {real_exe}: {err}"
+            ) from err
+    listxattr_fn = getattr(os, "listxattr", None)
+    if listxattr_fn is not None:
+        try:
+            return "security.capability" in listxattr_fn(real_exe, follow_symlinks=False)
+        except OSError as err:
+            if err.errno in (errno.EOPNOTSUPP, errno.ENOSYS):
+                return False
+            raise RuntimeError(
+                f"cannot list xattrs on {real_exe}: {err}"
+            ) from err
+    return False
+
+
 def _tablet_sway_argv(
     sway_bin: str,
     *,
     env: dict[str, str] | None = None,
     latch: SignalLatch | None = None,
     uid: int | None = None,
+    require_cap_drop: bool = True,
 ) -> list[str]:
-    """Invoke headless Sway without file capabilities (such as distro `cap_sys_nice=ep`)
-    in `--tablet` mode so glibc does not set `AT_SECURE=1` and strip `LD_PRELOAD=tablet.so`."""
+    """Validate `sway_bin` (mandatory in all modes) and drop file capabilities (such as distro
+    `cap_sys_nice=ep`) via `PT_INTERP --argv0 sway` so glibc does not set `AT_SECURE=1` or
+    make headless Sway nondumpable. When `require_cap_drop=True` (`--tablet` or
+    `--lazy-session`), any capability-inspection or loader-probe failure raises immediately."""
     my_uid = os.getuid() if uid is None else uid
     real_sway = _validate_trusted_executable_file(sway_bin, uid=my_uid, label="sway")
-    has_fscaps = False
-    listxattr_fn = getattr(os, "listxattr", None)
-    if listxattr_fn is not None:
-        try:
-            has_fscaps = "security.capability" in listxattr_fn(real_sway)
-        except OSError:
-            has_fscaps = False
+    has_fscaps = _has_file_capabilities(real_sway)
     if has_fscaps:
-        interp_raw = _read_elf64_pt_interp(real_sway)
-        if interp_raw is None:
-            raise RuntimeError(
-                f"cannot determine valid ELF64 PT_INTERP for capability-enabled {real_sway}"
-            )
-        real_interp = _validate_trusted_executable_file(
-            interp_raw, uid=my_uid, label="ELF dynamic loader"
-        )
-        probe_env = {"PATH": "/usr/bin:/bin"} if env is None else {
-            k: env[k] for k in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL") if k in env
-        }
         try:
-            _run_interruptible(
-                [str(real_interp), "--argv0", "sway", str(real_sway), "--version"],
-                env=probe_env,
-                timeout=2.0,
-                latch=latch,
+            interp_raw = _read_elf64_pt_interp(real_sway)
+            if interp_raw is None:
+                raise RuntimeError(
+                    f"cannot determine valid ELF64 PT_INTERP for capability-enabled {real_sway}"
+                )
+            real_interp = _validate_trusted_executable_file(
+                interp_raw, uid=my_uid, label="ELF dynamic loader"
             )
-        except subprocess.CalledProcessError as err:
-            raise RuntimeError(
-                f"dynamic loader {real_interp} does not support --argv0 required to preload "
-                f"--tablet on capability-enabled {real_sway} (glibc >= 2.33 required)"
-            ) from err
-        return [str(real_interp), "--argv0", "sway", str(real_sway)]
+            probe_env = {"PATH": "/usr/bin:/bin"} if env is None else {
+                k: env[k] for k in ("PATH", "LD_LIBRARY_PATH", "LANG", "LC_ALL") if k in env
+            }
+            try:
+                _run_interruptible(
+                    [str(real_interp), "--argv0", "sway", str(real_sway), "--version"],
+                    env=probe_env,
+                    timeout=2.0,
+                    latch=latch,
+                )
+            except subprocess.CalledProcessError as err:
+                raise RuntimeError(
+                    f"dynamic loader {real_interp} does not support --argv0 required to drop "
+                    f"file capabilities on {real_sway} (glibc >= 2.33 required)"
+                ) from err
+            return [str(real_interp), "--argv0", "sway", str(real_sway)]
+        except AbortedBySignal:
+            raise
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+            if require_cap_drop:
+                raise
+            _diag(f"private desktop: keeping file capabilities on {real_sway} ({err})")
     return [str(real_sway)]
 
 
@@ -2007,20 +2046,53 @@ def supervise_scoped_launch(
                 raise RuntimeError(f"failed to clean up transient scope {verified_unit or unit}")
 
 
+def _can_use_auto_lazy_scope(
+    *,
+    proc_root: Path,
+    cgroup_root: Path,
+    latch: SignalLatch,
+) -> bool:
+    """Return True when an uncapped `--lazy-session` can establish a dedicated delegated
+    per-session `systemd-run --user --scope` unit (`Delegate=yes`, no `MemoryMax`) for
+    kernel-enforced cgroup membership tracking."""
+    if os.environ.get("_KMSCUA_TEST_DISABLE_AUTO_SCOPE") == "1":
+        return False
+    if proc_root != Path("/proc") or cgroup_root != Path("/sys/fs/cgroup"):
+        return False
+    try:
+        self_rel = read_unified_cgroup("self", proc_root=proc_root)
+    except (OSError, RuntimeError):
+        return False
+    if not self_rel.startswith("/user.slice/"):
+        return False
+    try:
+        _sr, _sc, has_expand_no = _probe_scoped_manager(
+            cgroup_root=cgroup_root, latch=latch
+        )
+    except AbortedBySignal:
+        raise
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+    if not has_expand_no and any("$" in arg for arg in sys.argv[1:]):
+        return False
+    return True
+
+
 def supervise_scoped_launch_lazy(
     *,
     width: int,
     height: int,
     tablet: bool,
     xwayland: bool,
-    max_norm: str,
-    max_bytes: int,
+    max_norm: str | None,
+    max_bytes: int | None,
     swap_norm: str | None,
     swap_bytes: int | None,
     ready_fd: int,
     latch: SignalLatch,
 ) -> int:
-    """Outer unscoped owner for `--lazy-session --exit-on-stdin-eof --memory-max`.
+    """Outer unscoped owner for `--lazy-session --exit-on-stdin-eof` (both `--memory-max`
+    and uncapped auto-scoped lazy sessions).
 
     Allocates and holds all filesystem locks and pins outside the cgroup scope, watches
     Rust's stdin pipe via `latch`, transfers unlistened bound sockets over a private
@@ -2143,8 +2215,7 @@ def supervise_scoped_launch_lazy(
                 *(["--expand-environment=no"] if has_expand_no else []),
                 "-p",
                 "Delegate=yes",
-                "-p",
-                f"MemoryMax={max_norm}",
+                *(["-p", f"MemoryMax={max_norm}"] if max_norm is not None else []),
                 *(["-p", f"MemorySwapMax={swap_norm}"] if swap_norm is not None else []),
                 "--",
                 sys.executable,
@@ -2835,6 +2906,9 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 pass
 
     try:
+        cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
+        proc_root = Path(os.environ.get("_KMSCUA_TEST_PROC_ROOT", "/proc"))
+
         if max_parsed is not None and scope_boot is None:
             if args.lazy_session:
                 rfd, ready_fd = ready_fd, -1
@@ -2854,28 +2928,54 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             return supervise_scoped_launch(
                 args.directory,
                 max_parsed[0],
-                max_parsed[1],
-                swap_parsed[0] if swap_parsed is not None else None,
-                swap_parsed[1] if swap_parsed is not None else None,
+                max_bytes=max_parsed[1],
+                swap_norm=swap_parsed[0] if swap_parsed is not None else None,
+                swap_bytes=swap_parsed[1] if swap_parsed is not None else None,
                 latch=latch,
                 forward_eof=args.exit_on_stdin_eof,
             )
 
-        cgroup_root = Path(os.environ.get("_KMSCUA_TEST_CGROUP_ROOT", "/sys/fs/cgroup"))
-        proc_root = Path(os.environ.get("_KMSCUA_TEST_PROC_ROOT", "/proc"))
+        if args.lazy_session and scope_boot is None:
+            try:
+                use_auto_scope = _can_use_auto_lazy_scope(
+                    proc_root=proc_root, cgroup_root=cgroup_root, latch=latch
+                )
+            except AbortedBySignal:
+                return latch.stop_exit_code()
+            if use_auto_scope:
+                rfd, ready_fd = ready_fd, -1
+                return supervise_scoped_launch_lazy(
+                    width=width,
+                    height=height,
+                    tablet=args.tablet,
+                    xwayland=args.xwayland,
+                    max_norm=None,
+                    max_bytes=None,
+                    swap_norm=None,
+                    swap_bytes=None,
+                    ready_fd=rfd,
+                    latch=latch,
+                )
+
         scope_unit: str | None = None
         if scope_boot is not None:
             scope_unit = scope_boot["unit"]
+            want_max_b = (
+                int(scope_boot["max_bytes"])
+                if scope_boot.get("max_bytes") is not None
+                else None
+            )
             _rel, eff_max, eff_swap = verify_scope_limits(
                 scope_unit,
-                int(scope_boot["max_bytes"]),
-                scope_boot["swap_bytes"],
+                want_max_b,
+                scope_boot.get("swap_bytes"),
                 proc_root=proc_root,
                 cgroup_root=cgroup_root,
             )
-            raise_oom_score_adj(300)
-            swap_note = f", memory.swap.max={eff_swap}" if eff_swap is not None else ""
-            _diag(f"private desktop: scope {scope_unit} verified (memory.max={eff_max}{swap_note})")
+            if want_max_b is not None:
+                raise_oom_score_adj(300)
+                swap_note = f", memory.swap.max={eff_swap}" if eff_swap is not None else ""
+                _diag(f"private desktop: scope {scope_unit} verified (memory.max={eff_max}{swap_note})")
 
         local = Path(__file__).resolve().parent / ".deps/usr"
         try:
@@ -3103,12 +3203,13 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 else:
                     try:
                         sway_prefix = _tablet_sway_argv(
-                            sway_resolved, env=env, latch=latch
+                            sway_resolved,
+                            env=env,
+                            latch=latch,
+                            require_cap_drop=args.lazy_session,
                         )
                     except AbortedBySignal:
                         return latch.stop_exit_code()
-                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                        sway_prefix = [sway_resolved]
                     sway = spawn_group(*sway_prefix, "--unsupported-gpu", "-c", str(config))
                 if latch.stopping():
                     return latch.stop_exit_code()
@@ -3360,6 +3461,8 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         exclude_pids=infra_pids,
                         exclude_pgids=infra_pids,
                         min_starttime=session_min_starttime,
+                        scope_unit=scope_unit,
+                        cgroup_root=cgroup_root,
                         grace_s=0.8,
                         deadline=min(teardown_deadline, time.monotonic() + 1.8),
                         proc_root=proc_root,
@@ -3388,6 +3491,8 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         runtime,
                         exclude_pids=set(),
                         min_starttime=session_min_starttime,
+                        scope_unit=scope_unit,
+                        cgroup_root=cgroup_root,
                         grace_s=0.2,
                         deadline=min(teardown_deadline, time.monotonic() + 0.8),
                         proc_root=proc_root,

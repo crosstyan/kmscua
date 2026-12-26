@@ -16,7 +16,7 @@ use kmscua::{
     sample_stroke, Button, CursorInfo, DisplayInfo, ImageFormat, PenPoint, Rect, Reply, Request, Status,
 };
 use kmscua_pixels::{finish, Shot};
-use rustix::fs::{open, openat, Mode, OFlags};
+use rustix::fs::{open, openat, statat, unlinkat, AtFlags, Mode, OFlags};
 use serde_json::json;
 
 use crate::backend::Backend;
@@ -85,6 +85,35 @@ pub struct ExpectedPrivateSession {
     pub width: u32,
     pub height: u32,
     pub tablet: bool,
+}
+
+pub fn is_echild_os_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error())
+}
+
+#[doc(hidden)]
+pub fn open_pinned_dir_and_socket_ids(dir: &Path, sock_name: &str) -> Result<(File, (u64, u64), (u64, u64))> {
+    let fd =
+        open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    let dir_file = File::from(fd);
+    let dm = dir_file.metadata()?;
+    let sm = statat(&dir_file, sock_name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok((dir_file, (dm.dev(), dm.ino()), (sm.st_dev as u64, sm.st_ino as u64)))
+}
+
+#[doc(hidden)]
+pub fn unlink_verified_in_pinned_dir(
+    dir_file: &File,
+    leaf_name: &str,
+    expected_id: (u64, u64),
+) -> Result<()> {
+    let cur = statat(dir_file, leaf_name, AtFlags::SYMLINK_NOFOLLOW)?;
+    ensure!(
+        (cur.st_dev as u64, cur.st_ino as u64) == expected_id,
+        "pinned directory entry {leaf_name} changed identity before unlink"
+    );
+    unlinkat(dir_file, leaf_name, AtFlags::empty())?;
+    Ok(())
 }
 
 /// Configure an owned/borrowed file descriptor into `O_NONBLOCK` mode.

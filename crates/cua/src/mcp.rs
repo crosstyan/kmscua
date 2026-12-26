@@ -234,8 +234,13 @@ pub struct CuaServer {
     active_pin_id: Option<(u64, u64)>,
     missing_cuad_error: Option<String>,
     indeterminate_private_error: Option<(std::path::PathBuf, String)>,
+    batch_failure_meta: Arc<Mutex<Option<(usize, &'static str)>>>,
     frame_published_in_turn: Option<Arc<std::sync::atomic::AtomicBool>>,
     turn_cancel: Option<TurnCancel>,
+    transport_guard: Option<Arc<LazyTransportGuard>>,
+    waiting_on_dispatch: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    injected_pin_eio: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     spawned_button_barrier: Arc<Mutex<Option<SpawnedButtonBarrier>>>,
     #[cfg(test)]
@@ -487,6 +492,36 @@ impl CuaServer {
         ep.reset_complete_for = Some(new_pin_id);
     }
 
+    fn inspect_turn_private_pin(
+        &self,
+        dir: &std::path::Path,
+        dir_pin: &std::fs::File,
+        orig_id: Option<(u64, u64)>,
+    ) -> PrivatePinStatus {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering;
+            if self
+                .injected_pin_eio
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return PrivatePinStatus::Indeterminate("injected transient metadata I/O error".into());
+            }
+        }
+        inspect_private_socket_pin(dir, dir_pin, orig_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_private_pin_eio(&self, count: usize) {
+        self.injected_pin_eio.store(count, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_on_dispatch_count(&self) -> usize {
+        self.waiting_on_dispatch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     async fn prepare_turn(
         &self,
         tool_name: &str,
@@ -497,6 +532,7 @@ impl CuaServer {
         turn.active_pin_id = None;
         turn.missing_cuad_error = None;
         turn.indeterminate_private_error = None;
+        turn.batch_failure_meta = Arc::new(Mutex::new(None));
         turn.frame_published_in_turn = Some(frame_flag);
         turn.turn_cancel = Some(turn_cancel);
         let endpoint = self.endpoint_state.lock().unwrap().endpoint.clone();
@@ -504,7 +540,7 @@ impl CuaServer {
             Endpoint::Untracked => (turn, None),
             Endpoint::Private { dir, dir_pin, .. } => {
                 let orig_id = self.endpoint_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
-                match inspect_private_socket_pin(&dir, &dir_pin, orig_id) {
+                match self.inspect_turn_private_pin(&dir, &dir_pin, orig_id) {
                     PrivatePinStatus::Matching(cur_id) => {
                         turn.active_pin_id = Some(cur_id);
                         (turn, Some(cur_id))
@@ -609,7 +645,7 @@ impl CuaServer {
                     }
                     "private session replaced".to_owned()
                 };
-                match inspect_private_socket_pin(&dir, &dir_pin, orig_id) {
+                match self.inspect_turn_private_pin(&dir, &dir_pin, orig_id) {
                     PrivatePinStatus::Matching(cur_id) => {
                         if let Some(lazy) = &self.lazy {
                             let lazy_ref = lazy.clone();
@@ -1545,8 +1581,13 @@ impl CuaServer {
             active_pin_id: None,
             missing_cuad_error: None,
             indeterminate_private_error: None,
+            batch_failure_meta: Arc::new(Mutex::new(None)),
             frame_published_in_turn: None,
             turn_cancel: None,
+            transport_guard: None,
+            waiting_on_dispatch: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            injected_pin_eio: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             spawned_button_barrier: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -1961,13 +2002,36 @@ impl ServerHandler for CuaServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let ct = context.ct.clone();
-        let _turn = tokio::select! {
-            biased;
-            _ = ct.cancelled() => {
-                return Err(ErrorData::internal_error("request cancelled", None));
+        struct InFlightGuard(Option<Arc<LazyTransportGuard>>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Some(g) = &self.0 {
+                    g.in_flight_handlers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
             }
-            guard = self.dispatch.lock() => guard,
+        }
+        if let Some(g) = &self.transport_guard {
+            g.in_flight_handlers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let _in_flight = InFlightGuard(self.transport_guard.clone());
+
+        struct DispatchWaitGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for DispatchWaitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        let ct = context.ct.clone();
+        let _turn = {
+            self.waiting_on_dispatch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _wait_guard = DispatchWaitGuard(&self.waiting_on_dispatch);
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => {
+                    return Err(ErrorData::internal_error("request cancelled", None));
+                }
+                guard = self.dispatch.lock() => guard,
+            }
         };
         if ct.is_cancelled() {
             return Err(ErrorData::internal_error("request cancelled", None));
@@ -2095,9 +2159,9 @@ impl ServerHandler for CuaServer {
             }
         }
         if let Some(loss_msg) = pin_loss {
-            // Suppress stale images, focus, hints, or launch prefixes when the committed session
-            // pin was lost, replaced, or unverified before publication — including on failed
-            // `computer_batch` (`is_error == Some(true)`) results that captured an earlier image!
+            // Suppress stale images, focus, hints, launch prefixes, AND any raw helper refusal
+            // text from a retired/unverified session when the committed session pin was lost,
+            // replaced, or unverified before publication!
             if tool_name_str == "doctor" {
                 let buttons = self.hand.lock().await.as_ref().map(|(_, h)| h.clone());
                 let diag = match &self.lazy {
@@ -2106,26 +2170,26 @@ impl ServerHandler for CuaServer {
                 };
                 raw_result = Ok(CallToolResult::success(vec![Content::text(diag)]));
             } else {
+                let recorded_batch_idx = turn_server.batch_failure_meta.lock().unwrap().map(|(i, _)| i);
                 match raw_result {
                     Ok(mut ok_res) if ok_res.is_error == Some(true) => {
-                        ok_res.content.retain(|c| {
-                            c.as_text().is_some_and(|t| {
-                                t.text.starts_with("actions[") && !t.text.starts_with("No app windows yet.")
+                        let idx = recorded_batch_idx
+                            .or_else(|| {
+                                ok_res.content.iter().find_map(|c| {
+                                    let rest = c.as_text()?.text.strip_prefix("actions[")?;
+                                    let bracket = rest.find(']')?;
+                                    rest[..bracket].parse::<usize>().ok()
+                                })
                             })
-                        });
-                        let has_loss = ok_res
-                            .content
-                            .iter()
-                            .any(|c| c.as_text().is_some_and(|t| t.text.contains(&loss_msg)));
-                        if !has_loss {
-                            ok_res.content.push(Content::text(loss_msg));
-                        }
+                            .unwrap_or(0);
+                        ok_res.content = vec![Content::text(format!(
+                            "actions[{idx}] failed: {loss_msg}. Stopped after {idx} completed actions."
+                        ))];
                         raw_result = Ok(ok_res);
                     }
-                    Ok(_) => {
+                    Ok(_) | Err(_) => {
                         raw_result = Err(ErrorData::internal_error(loss_msg, None));
                     }
-                    Err(_) => {}
                 }
             }
         }
@@ -2217,7 +2281,7 @@ pub async fn serve_stdio_lazy(
     policy: SessionPolicy,
     max_side: Option<u32>,
 ) -> anyhow::Result<()> {
-    serve_stdio_lazy_with_io_and_budget(
+    serve_stdio_lazy_with_io_and_budgets(
         tokio::io::stdin(),
         tokio::io::stdout(),
         lazy,
@@ -2225,6 +2289,7 @@ pub async fn serve_stdio_lazy(
         max_side,
         true,
         POST_EOF_RESPONSE_DRAIN_BUDGET,
+        ACTIVE_STDOUT_WRITE_STALL_BUDGET,
     )
     .await
 }
@@ -2242,7 +2307,7 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    serve_stdio_lazy_with_io_and_budget(
+    serve_stdio_lazy_with_io_and_budgets(
         raw_in,
         raw_out,
         lazy,
@@ -2250,10 +2315,12 @@ where
         max_side,
         arm_os_signals,
         POST_EOF_RESPONSE_DRAIN_BUDGET,
+        ACTIVE_STDOUT_WRITE_STALL_BUDGET,
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn serve_stdio_lazy_with_io_and_budget<R, W>(
     raw_in: R,
     raw_out: W,
@@ -2267,9 +2334,67 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let backend: Arc<dyn Backend> = lazy.clone();
-    let server =
+    serve_stdio_lazy_with_io_and_budgets(
+        raw_in,
+        raw_out,
+        lazy,
+        policy,
+        max_side,
+        arm_os_signals,
+        drain_budget,
+        drain_budget,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_stdio_lazy_with_server<R, W>(
+    mut server: CuaServer,
+    raw_in: R,
+    raw_out: W,
+    drain_budget: Duration,
+    write_stall_budget: Duration,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let lazy = server.lazy.clone().expect("serve_stdio_lazy_with_server requires lazy server");
+    run_lazy_server_stdio(&mut server, raw_in, raw_out, lazy, drain_budget, write_stall_budget).await
+}
+
+pub(crate) async fn serve_stdio_lazy_with_io_and_budgets<R, W>(
+    raw_in: R,
+    raw_out: W,
+    lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
+    policy: SessionPolicy,
+    max_side: Option<u32>,
+    arm_os_signals: bool,
+    drain_budget: Duration,
+    write_stall_budget: Duration,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut server =
         CuaServer::new_lazy(lazy.clone(), policy, max_side.unwrap_or(MAX_IMAGE_SIDE), arm_os_signals);
+    run_lazy_server_stdio(&mut server, raw_in, raw_out, lazy, drain_budget, write_stall_budget).await
+}
+
+async fn run_lazy_server_stdio<R, W>(
+    server: &mut CuaServer,
+    raw_in: R,
+    raw_out: W,
+    lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
+    drain_budget: Duration,
+    write_stall_budget: Duration,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let backend: Arc<dyn Backend> = lazy.clone();
     let left_button = server.left_button.clone();
     let shutdown_signaled = server.shutdown_signaled.clone();
     let shutdown_tx = server.shutdown_tx.clone();
@@ -2281,10 +2406,18 @@ where
         lazy.clone(),
         backend.clone(),
     ));
+    server.transport_guard = Some(transport_guard.clone());
 
     let result = tokio::select! {
         biased;
-        r = serve_lazy_io(server.clone(), raw_in, raw_out, transport_guard.clone(), drain_budget) => r,
+        r = serve_lazy_io(
+            server.clone(),
+            raw_in,
+            raw_out,
+            transport_guard.clone(),
+            drain_budget,
+            write_stall_budget,
+        ) => r,
         _ = async {
             while !*shutdown_rx.borrow_and_update() {
                 if shutdown_rx.changed().await.is_err() {
@@ -2296,6 +2429,7 @@ where
 
     shutdown_signaled.store(true, std::sync::atomic::Ordering::Release);
     let _ = shutdown_tx.send(true);
+    transport_guard.stop_and_join_tasks().await;
     backend.interrupt_active();
     let button_cleanup = cleanup_left_button(&left_button).await;
     backend.shutdown();
@@ -2303,12 +2437,13 @@ where
     server.stop_lazy_signals().await;
 
     // Locked rmcp 1.8.0 maps input read errors to `None` (normal close) and logs output write
-    // errors without returning them; always promote the first saved transport I/O or incomplete
-    // post-EOF drain error!
-    let effective_result = match (result, transport_guard.take_first_error()) {
-        (Err(e), _) => Err(e),
-        (Ok(()), Some(io_msg)) => Err(anyhow::anyhow!("{io_msg}")),
-        (Ok(()), None) => Ok(()),
+    // errors / response-drain timeouts without returning them; always preserve the FIRST recorded
+    // transport I/O or incomplete drain error through driver termination!
+    let first_transport_err = transport_guard.take_first_error();
+    let effective_result = match (first_transport_err, result) {
+        (Some(io_msg), _) => Err(anyhow::anyhow!("{io_msg}")),
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Ok(()),
     };
 
     match (effective_result, button_cleanup, lazy_cleanup) {
@@ -2328,17 +2463,59 @@ where
     }
 }
 
+struct TransportTasksGuard {
+    pump_stop_tx: tokio::sync::watch::Sender<bool>,
+    pump_handle: Option<tokio::task::JoinHandle<()>>,
+    watchdog_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TransportTasksGuard {
+    fn signal_and_abort(&mut self) {
+        let _ = self.pump_stop_tx.send(true);
+        if let Some(ref h) = self.watchdog_handle {
+            h.abort();
+        }
+        if let Some(ref h) = self.pump_handle {
+            h.abort();
+        }
+    }
+
+    async fn stop_and_join(&mut self) {
+        self.signal_and_abort();
+        if let Some(wh) = self.watchdog_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), wh).await;
+        }
+        if let Some(ph) = self.pump_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), ph).await;
+        }
+    }
+}
+
+impl Drop for TransportTasksGuard {
+    fn drop(&mut self) {
+        self.signal_and_abort();
+    }
+}
+
 struct LazyTransportGuard {
+    created_at: Instant,
     shutdown_signaled: Arc<std::sync::atomic::AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     eof_tx: tokio::sync::watch::Sender<bool>,
     eof_rx: tokio::sync::watch::Receiver<bool>,
+    pump_stop_tx: tokio::sync::watch::Sender<bool>,
+    pump_stop_rx: tokio::sync::watch::Receiver<bool>,
+    write_stall_notify: tokio::sync::Notify,
     lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
     backend: Arc<dyn Backend>,
     first_error: Mutex<Option<String>>,
+    in_flight_handlers: std::sync::atomic::AtomicUsize,
+    pending_request_ids: Mutex<std::collections::HashSet<String>>,
     writer_pending: std::sync::atomic::AtomicBool,
+    write_blocked_since_ns: std::sync::atomic::AtomicU64,
     abort_writes: std::sync::atomic::AtomicBool,
     blocked_writer_waker: Mutex<Option<std::task::Waker>>,
+    tasks: tokio::sync::Mutex<Option<TransportTasksGuard>>,
 }
 
 impl LazyTransportGuard {
@@ -2349,18 +2526,110 @@ impl LazyTransportGuard {
         backend: Arc<dyn Backend>,
     ) -> Self {
         let (eof_tx, eof_rx) = tokio::sync::watch::channel(false);
+        let (pump_stop_tx, pump_stop_rx) = tokio::sync::watch::channel(false);
         Self {
+            created_at: Instant::now(),
             shutdown_signaled,
             shutdown_tx,
             eof_tx,
             eof_rx,
+            pump_stop_tx,
+            pump_stop_rx,
+            write_stall_notify: tokio::sync::Notify::new(),
             lazy,
             backend,
             first_error: Mutex::new(None),
+            in_flight_handlers: std::sync::atomic::AtomicUsize::new(0),
+            pending_request_ids: Mutex::new(std::collections::HashSet::new()),
             writer_pending: std::sync::atomic::AtomicBool::new(false),
+            write_blocked_since_ns: std::sync::atomic::AtomicU64::new(0),
             abort_writes: std::sync::atomic::AtomicBool::new(false),
             blocked_writer_waker: Mutex::new(None),
+            tasks: tokio::sync::Mutex::new(None),
         }
+    }
+
+    fn now_offset_ns(&self) -> u64 {
+        let ns = self.created_at.elapsed().as_nanos();
+        (ns.min(u128::from(u64::MAX - 1)) as u64).max(1)
+    }
+
+    fn note_write_blocked(&self) {
+        let now_ns = self.now_offset_ns();
+        if self
+            .write_blocked_since_ns
+            .compare_exchange(
+                0,
+                now_ns,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.write_stall_notify.notify_waiters();
+        }
+    }
+
+    fn note_write_progress(&self, still_pending: bool) {
+        if still_pending {
+            self.write_blocked_since_ns.store(self.now_offset_ns(), std::sync::atomic::Ordering::Release);
+            self.write_stall_notify.notify_waiters();
+        } else {
+            self.write_blocked_since_ns.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn current_write_stall_deadline(&self, budget: Duration) -> Option<tokio::time::Instant> {
+        let since_ns = self.write_blocked_since_ns.load(std::sync::atomic::Ordering::Acquire);
+        if since_ns == 0 {
+            return None;
+        }
+        let blocked_at = self.created_at + Duration::from_nanos(since_ns);
+        Some(tokio::time::Instant::from_std(blocked_at + budget))
+    }
+
+    fn is_write_still_stalled(&self, budget: Duration) -> bool {
+        let since_ns = self.write_blocked_since_ns.load(std::sync::atomic::Ordering::Acquire);
+        if since_ns == 0 {
+            return false;
+        }
+        let blocked_at = self.created_at + Duration::from_nanos(since_ns);
+        Instant::now() >= blocked_at + budget
+    }
+
+    fn record_incoming_request_line(&self, line: &[u8]) {
+        let trimmed = match std::str::from_utf8(line) {
+            Ok(s) => s.trim(),
+            Err(_) => return,
+        };
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if val.get("method").and_then(|m| m.as_str()).is_some() {
+                if let Some(id_val) = val.get("id").filter(|v| !v.is_null()) {
+                    if let Ok(id_key) = serde_json::to_string(id_val) {
+                        self.pending_request_ids.lock().unwrap().insert(id_key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_flushed_response_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut set = self.pending_request_ids.lock().unwrap();
+        for id in ids {
+            set.remove(id);
+        }
+    }
+
+    fn has_incomplete_drain(&self) -> bool {
+        self.writer_pending.load(std::sync::atomic::Ordering::Acquire)
+            || self.in_flight_handlers.load(std::sync::atomic::Ordering::Acquire) > 0
+            || !self.pending_request_ids.lock().unwrap().is_empty()
     }
 
     fn record_first_error(&self, msg: String) {
@@ -2383,27 +2652,55 @@ impl LazyTransportGuard {
 
     fn on_stdin_error(&self, err_msg: String) {
         self.record_first_error(format!("MCP stdin read failed: {err_msg}"));
+        let _ = self.pump_stop_tx.send(true);
         self.close_admission_and_notify_sync();
         let _ = self.eof_tx.send(true);
     }
 
     fn on_stdout_error(&self, err: &std::io::Error) {
         self.record_first_error(format!("MCP stdout write failed: {err}"));
+        let _ = self.pump_stop_tx.send(true);
         self.close_admission_and_notify_sync();
         // Output failure (e.g. broken pipe with stdin still held open) cannot wait for stdin EOF:
-        // wake `serve_stdio_lazy_with_io` immediately!
+        // wake `run_lazy_server_stdio` immediately!
         let _ = self.shutdown_tx.send(true);
     }
 
-    fn abort_stalled_writes_after_eof(&self) {
+    fn abort_stalled_transport(&self, reason: &str) {
         self.abort_writes.store(true, std::sync::atomic::Ordering::Release);
-        if self.writer_pending.load(std::sync::atomic::Ordering::Acquire) {
+        self.record_first_error(reason.to_owned());
+        let _ = self.pump_stop_tx.send(true);
+        self.close_admission_and_notify_sync();
+        if let Some(w) = self.blocked_writer_waker.lock().unwrap().take() {
+            w.wake();
+        }
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    fn on_eof_drain_deadline_expired(&self) -> bool {
+        self.abort_writes.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.pump_stop_tx.send(true);
+        let incomplete = self.has_incomplete_drain();
+        if incomplete {
             self.record_first_error(
                 "MCP stdout response drain timed out after stdin EOF (incomplete output)".to_owned(),
             );
         }
         if let Some(w) = self.blocked_writer_waker.lock().unwrap().take() {
             w.wake();
+        }
+        if incomplete {
+            self.close_admission_and_notify_sync();
+            let _ = self.shutdown_tx.send(true);
+        }
+        incomplete
+    }
+
+    async fn stop_and_join_tasks(&self) {
+        if let Some(mut tg) = self.tasks.lock().await.take() {
+            tg.stop_and_join().await;
+        } else {
+            let _ = self.pump_stop_tx.send(true);
         }
     }
 
@@ -2517,28 +2814,114 @@ impl tokio::io::AsyncRead for ChannelInputReader {
     }
 }
 
+struct JsonRpcInputTracker<R> {
+    inner: R,
+    guard: Arc<LazyTransportGuard>,
+    line_buf: Vec<u8>,
+    oversized: bool,
+}
+
+impl<R> JsonRpcInputTracker<R> {
+    fn new(inner: R, guard: Arc<LazyTransportGuard>) -> Self {
+        Self { inner, guard, line_buf: Vec::new(), oversized: false }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for JsonRpcInputTracker<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let this = self.as_mut().get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Ok(()))) {
+            let added = &buf.filled()[before..];
+            for &b in added {
+                if b == b'\n' {
+                    if !this.oversized {
+                        this.guard.record_incoming_request_line(&this.line_buf);
+                    }
+                    this.line_buf.clear();
+                    this.oversized = false;
+                } else if !this.oversized {
+                    if this.line_buf.len() < (4 << 20) {
+                        this.line_buf.push(b);
+                    } else {
+                        this.line_buf.clear();
+                        this.oversized = true;
+                    }
+                }
+            }
+        }
+        poll
+    }
+}
+
 struct GuardedWriter<W> {
     inner: W,
     guard: Arc<LazyTransportGuard>,
     err_fired: bool,
+    out_line_buf: Vec<u8>,
+    out_line_oversized: bool,
+    unflushed_response_ids: Vec<String>,
+    has_unflushed_bytes: bool,
 }
 
 impl<W> GuardedWriter<W> {
     fn new(inner: W, guard: Arc<LazyTransportGuard>) -> Self {
-        Self { inner, guard, err_fired: false }
+        Self {
+            inner,
+            guard,
+            err_fired: false,
+            out_line_buf: Vec::new(),
+            out_line_oversized: false,
+            unflushed_response_ids: Vec::new(),
+            has_unflushed_bytes: false,
+        }
     }
 
     fn check_aborted(&mut self) -> Option<std::io::Error> {
         if self.guard.abort_writes.load(std::sync::atomic::Ordering::Acquire) {
-            self.guard.record_first_error(
-                "MCP stdout response drain timed out after stdin EOF (incomplete output)".to_owned(),
-            );
-            Some(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "MCP stdout write timed out after stdin EOF",
-            ))
+            self.guard
+                .record_first_error("MCP stdout response drain timed out (incomplete output)".to_owned());
+            Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "MCP stdout write timed out"))
         } else {
             None
+        }
+    }
+
+    fn observe_written_bytes(&mut self, written: &[u8]) {
+        if !written.is_empty() {
+            self.has_unflushed_bytes = true;
+        }
+        for &b in written {
+            if b == b'\n' {
+                if !self.out_line_oversized {
+                    if let Ok(s) = std::str::from_utf8(&self.out_line_buf) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(s.trim()) {
+                            if let Some(id_val) = val.get("id").filter(|v| !v.is_null()) {
+                                if let Ok(id_key) = serde_json::to_string(id_val) {
+                                    self.unflushed_response_ids.push(id_key);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.out_line_buf.clear();
+                self.out_line_oversized = false;
+            } else if !self.out_line_oversized {
+                if self.out_line_buf.len() < (8 << 20) {
+                    self.out_line_buf.push(b);
+                } else {
+                    self.out_line_buf.clear();
+                    self.out_line_oversized = true;
+                }
+            }
         }
     }
 
@@ -2552,12 +2935,16 @@ impl<W> GuardedWriter<W> {
             std::task::Poll::Pending => {
                 self.guard.writer_pending.store(true, std::sync::atomic::Ordering::Release);
                 *self.guard.blocked_writer_waker.lock().unwrap() = Some(cx.waker().clone());
+                self.guard.note_write_blocked();
             }
             std::task::Poll::Ready(Ok(_)) => {
-                self.guard.writer_pending.store(still_pending_bytes, std::sync::atomic::Ordering::Release);
+                let pending = still_pending_bytes || self.has_unflushed_bytes;
+                self.guard.writer_pending.store(pending, std::sync::atomic::Ordering::Release);
+                self.guard.note_write_progress(still_pending_bytes);
             }
             std::task::Poll::Ready(Err(e)) => {
                 self.guard.writer_pending.store(false, std::sync::atomic::Ordering::Release);
+                self.guard.note_write_progress(false);
                 if !self.err_fired {
                     self.err_fired = true;
                     self.guard.on_stdout_error(e);
@@ -2581,6 +2968,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for GuardedWriter<W
             return std::task::Poll::Ready(Err(err));
         }
         let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                this.observe_written_bytes(&buf[..*n]);
+            }
+        }
         let partial = matches!(&poll, std::task::Poll::Ready(Ok(n)) if *n < buf.len());
         this.track_poll(cx, &poll, partial);
         poll
@@ -2595,6 +2987,13 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for GuardedWriter<W
             return std::task::Poll::Ready(Err(err));
         }
         let poll = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        if matches!(&poll, std::task::Poll::Ready(Ok(()))) {
+            this.has_unflushed_bytes = false;
+            if !this.unflushed_response_ids.is_empty() {
+                this.guard.record_flushed_response_ids(&this.unflushed_response_ids);
+                this.unflushed_response_ids.clear();
+            }
+        }
         this.track_poll(cx, &poll, false);
         poll
     }
@@ -2608,12 +3007,20 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for GuardedWriter<W
             return std::task::Poll::Ready(Err(err));
         }
         let poll = std::pin::Pin::new(&mut this.inner).poll_shutdown(cx);
+        if matches!(&poll, std::task::Poll::Ready(Ok(()))) {
+            this.has_unflushed_bytes = false;
+            if !this.unflushed_response_ids.is_empty() {
+                this.guard.record_flushed_response_ids(&this.unflushed_response_ids);
+                this.unflushed_response_ids.clear();
+            }
+        }
         this.track_poll(cx, &poll, false);
         poll
     }
 }
 
 const POST_EOF_RESPONSE_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+const ACTIVE_STDOUT_WRITE_STALL_BUDGET: Duration = Duration::from_secs(10);
 
 async fn serve_lazy_io<R, W>(
     server: CuaServer,
@@ -2621,6 +3028,7 @@ async fn serve_lazy_io<R, W>(
     raw_out: W,
     guard: Arc<LazyTransportGuard>,
     drain_budget: Duration,
+    write_stall_budget: Duration,
 ) -> anyhow::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -2628,9 +3036,9 @@ where
 {
     use tokio::io::AsyncReadExt;
 
-    // Pump stdin independently with bounded buffering (32 * 8 KiB = 256 KiB, zero OS threads or
-    // sockets!) so stdin EOF/error is observed immediately even while rmcp or preflight is blocked
-    // inside an inline stdout write!
+    // Pump stdin independently with bounded buffering (32 * 8 KiB = 256 KiB, zero extra OS
+    // threads or sockets!) while selecting on `pump_stop_rx` so a full queue behind a stalled
+    // stdout writer breaks out promptly once `write_stall_budget` fires!
     let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let guard_in = guard.clone();
     let mut watched_in = EofWatchReader::new(raw_in, move |end, err_opt| match end {
@@ -2641,14 +3049,30 @@ where
             }
         }
     });
+    let mut pump_stop = guard.pump_stop_rx.clone();
     let pump_handle = tokio::spawn(async move {
         let mut chunk = [0u8; 8192];
         loop {
-            match watched_in.read(&mut chunk).await {
+            if *pump_stop.borrow() {
+                break;
+            }
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut pump_stop) => break,
+                r = watched_in.read(&mut chunk) => r,
+            };
+            match read_res {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if in_tx.send(chunk[..n].to_vec()).await.is_err() {
-                        break;
+                    let data = chunk[..n].to_vec();
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut pump_stop) => break,
+                        s = in_tx.send(data) => {
+                            if s.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2660,17 +3084,68 @@ where
     let ct_slot_watchdog = running_ct_slot.clone();
     let guard_watchdog = guard.clone();
     let mut eof_rx = guard.eof_rx.clone();
-    let watchdog = tokio::spawn(async move {
-        while !*eof_rx.borrow_and_update() {
-            if eof_rx.changed().await.is_err() {
+    let mut watchdog_stop = guard.pump_stop_rx.clone();
+    let watchdog_handle = tokio::spawn(async move {
+        let mut eof_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if *watchdog_stop.borrow() {
                 return;
             }
+            if eof_deadline.is_none() && *eof_rx.borrow_and_update() {
+                eof_deadline = Some(tokio::time::Instant::now() + drain_budget);
+            }
+            if let Some(edl) = eof_deadline {
+                if tokio::time::Instant::now() >= edl {
+                    let _ = guard_watchdog.on_eof_drain_deadline_expired();
+                    if let Some(ct) = ct_slot_watchdog.lock().unwrap().take() {
+                        ct.cancel();
+                    }
+                    return;
+                }
+            }
+            if guard_watchdog.is_write_still_stalled(write_stall_budget) {
+                guard_watchdog
+                    .abort_stalled_transport("MCP stdout write stalled without progress (incomplete output)");
+                if let Some(ct) = ct_slot_watchdog.lock().unwrap().take() {
+                    ct.cancel();
+                }
+                return;
+            }
+            let write_dl = guard_watchdog.current_write_stall_deadline(write_stall_budget);
+            let next_dl = match (eof_deadline, write_dl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let notified = guard_watchdog.write_stall_notify.notified();
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut watchdog_stop) => return,
+                _ = async {
+                    if eof_deadline.is_none() {
+                        let _ = eof_rx.changed().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                _ = notified => {}
+                _ = async {
+                    match next_dl {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
         }
-        tokio::time::sleep(drain_budget).await;
-        guard_watchdog.abort_stalled_writes_after_eof();
-        if let Some(ct) = ct_slot_watchdog.lock().unwrap().take() {
-            ct.cancel();
-        }
+    });
+
+    // Store RAII Drop guard on `guard.tasks` so cancelling/dropping `serve_lazy_io` via signal or
+    // EPIPE ALWAYS aborts and joins both tasks!
+    *guard.tasks.lock().await = Some(TransportTasksGuard {
+        pump_stop_tx: guard.pump_stop_tx.clone(),
+        pump_handle: Some(pump_handle),
+        watchdog_handle: Some(watchdog_handle),
     });
 
     let drive_res: anyhow::Result<()> = async {
@@ -2679,7 +3154,8 @@ where
         let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {
             return Ok(());
         };
-        let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(first_line.into_bytes()), stdin);
+        let chained = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(first_line.into_bytes()), stdin);
+        let reader = JsonRpcInputTracker::new(chained, guard.clone());
         let running = server.serve((reader, stdout)).await?;
         let ct = running.cancellation_token();
         if guard.abort_writes.load(std::sync::atomic::Ordering::Acquire) {
@@ -2693,8 +3169,9 @@ where
             }
         }
         let quit = running.waiting().await?;
-        if matches!(quit, rmcp::service::QuitReason::Cancelled)
-            && guard.abort_writes.load(std::sync::atomic::Ordering::Acquire)
+        if (matches!(quit, rmcp::service::QuitReason::Cancelled)
+            && guard.abort_writes.load(std::sync::atomic::Ordering::Acquire))
+            || guard.has_incomplete_drain()
         {
             guard.record_first_error(
                 "MCP stdout response drain timed out after stdin EOF (incomplete output)".to_owned(),
@@ -2704,9 +3181,16 @@ where
     }
     .await;
 
-    watchdog.abort();
-    pump_handle.abort();
+    guard.stop_and_join_tasks().await;
     drive_res
+}
+
+async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 async fn serve(server: CuaServer) -> anyhow::Result<()> {
@@ -3025,15 +3509,19 @@ mod preflight_tests {
                 )
                 .await
                 .unwrap();
-            // Drain ONLY the initialize response, then leave `cr_mal` completely undrained!
+            // Drain ONLY the initialize response (bounded by timeout), then leave `cr_mal` undrained!
             let mut line_buf = Vec::new();
             let mut b1 = [0u8; 1];
-            while cr_mal.read(&mut b1).await.unwrap() == 1 {
-                line_buf.push(b1[0]);
-                if b1[0] == b'\n' {
-                    break;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while cr_mal.read(&mut b1).await.unwrap() == 1 {
+                    line_buf.push(b1[0]);
+                    if b1[0] == b'\n' {
+                        break;
+                    }
                 }
-            }
+            })
+            .await
+            .expect("timed out reading initialize response");
             // Send malformed input (which triggers rmcp's inline `async_rw` parse-error send > 24 bytes)
             // AND immediately half-close stdin!
             cw_mal
@@ -3052,6 +3540,89 @@ mod preflight_tests {
                 mal_err.to_string().contains("incomplete output")
                     || mal_err.to_string().contains("timed out"),
                 "{mal_err:#}"
+            );
+
+            // 4c. R3 Blocker 2 exact reproduction: confirmed blocked preflight stdout writer +
+            // >32 separate queued stdin chunks filling the 32-slot channel + client half-close!
+            struct ShortChunkReader {
+                chunks_left: usize,
+            }
+            impl AsyncRead for ShortChunkReader {
+                fn poll_read(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    if self.chunks_left == 45 {
+                        self.chunks_left -= 1;
+                        let first =
+                            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}\n";
+                        buf.put_slice(first);
+                        std::task::Poll::Ready(Ok(()))
+                    } else if self.chunks_left > 0 {
+                        self.chunks_left -= 1;
+                        buf.put_slice(
+                            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}\n",
+                        );
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                }
+            }
+            struct BlockedNotifyWriter {
+                blocked: Arc<tokio::sync::Notify>,
+            }
+            impl tokio::io::AsyncWrite for BlockedNotifyWriter {
+                fn poll_write(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    _buf: &[u8],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    self.blocked.notify_waiters();
+                    std::task::Poll::Pending
+                }
+                fn poll_flush(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Pending
+                }
+                fn poll_shutdown(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+            let (lazy_fullq, pol_fullq) = make_lazy();
+            let writer_blocked = Arc::new(tokio::sync::Notify::new());
+            let wb_clone = writer_blocked.clone();
+            let srv_fullq = tokio::spawn(async move {
+                super::serve_stdio_lazy_with_io_and_budgets(
+                    ShortChunkReader { chunks_left: 45 },
+                    BlockedNotifyWriter { blocked: wb_clone },
+                    lazy_fullq,
+                    pol_fullq,
+                    Some(320),
+                    false,
+                    Duration::from_millis(500),
+                    Duration::from_millis(120),
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(1), writer_blocked.notified())
+                .await
+                .expect("BlockedNotifyWriter never reached poll_write");
+            let fullq_err = tokio::time::timeout(Duration::from_secs(2), srv_fullq)
+                .await
+                .expect(">32 queued reads behind blocked writer hung waiting for EOF!")
+                .unwrap()
+                .expect_err("stalled stdout writer with >32 queued reads must return Err");
+            assert!(
+                fullq_err.to_string().contains("incomplete output")
+                    || fullq_err.to_string().contains("stalled"),
+                "{fullq_err:#}"
             );
         }
     }
