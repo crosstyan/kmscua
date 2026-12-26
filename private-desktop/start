@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -19,10 +20,14 @@ from pathlib import Path
 
 from pointer import Pointer
 from session import (
+    ManagedGroup,
     allocate_runtime_and_home,
     bind_pinned_socket,
     build_guest_env,
+    new_app_id,
     open_session_dir,
+    stop_managed_groups,
+    sweep_session_orphans,
 )
 from tablet import Tablet
 
@@ -33,17 +38,31 @@ BUS = """<busconfig>
 </policy>
 </busconfig>"""
 
-def stop(child):
-    try:
-        os.killpg(child.pid, signal.SIGTERM)
+class SignalExit(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.code = 128 + signum
+
+
+def read_client_body(client: socket.socket, limit: int = 512 * 1024, timeout: float = 3.0) -> bytes:
+    deadline = time.monotonic() + timeout
+    client.setblocking(False)
+    chunks = bytearray()
+    while len(chunks) <= limit:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private control client read timed out")
+        readable, _, _ = select.select([client], [], [], left)
+        if not readable:
+            raise TimeoutError("private control client read timed out")
         try:
-            child.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    child.wait()
+            part = client.recv(min(65536, limit + 1 - len(chunks)))
+        except BlockingIOError:
+            continue
+        if not part:
+            return bytes(chunks)
+        chunks.extend(part)
+    raise ValueError("private control request too large")
 
 def focused(node):
     if node.get("focused") and "pid" in node:
@@ -238,26 +257,30 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer):
     threading.Thread(target=serve_preview, args=(preview, env), daemon=True).start()
     server.listen(8)
     server.settimeout(0.1)
-    while app.poll() is None:
-        if sway.poll() is not None or bus.poll() is not None:
+    while True:
+        owner_rc = app.exited_status()
+        if owner_rc is not None:
+            return owner_rc
+        if sway.exited_status() is not None or bus.exited_status() is not None:
             raise RuntimeError("private compositor or session bus exited")
         try:
             client, _ = server.accept()
         except TimeoutError:
             continue
         with client:
-            client.settimeout(3)
             try:
-                with client.makefile("rb") as stream:
-                    body = stream.read(512 * 1024)
+                body = read_client_body(client, limit=512 * 1024, timeout=3.0)
+                client.setblocking(True)
+                client.settimeout(3)
                 result = b"+" + request(json.loads(body), client)
             except (ValueError, subprocess.SubprocessError, OSError, RuntimeError, struct.error) as error:
                 result = b"-" + str(error).encode()
             try:
+                client.setblocking(True)
+                client.settimeout(3)
                 client.sendall(result)
             except OSError:
                 pass
-    return app.returncode
 
 def main():
     parser = argparse.ArgumentParser(
@@ -298,68 +321,106 @@ def main():
             if not shutil.which(tool, path=env["PATH"]):
                 parser.error(f"missing {tool} in PATH")
 
-        def launch(*cmd, child_env=env, pass_fds=()):
-            child = subprocess.Popen(
-                cmd, env=child_env, start_new_session=True, stdin=subprocess.DEVNULL,
+        def spawn_group(*cmd, child_env=env, pass_fds=()):
+            proc = subprocess.Popen(
+                cmd,
+                env=child_env,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
                 pass_fds=pass_fds,
             )
-            resources.callback(stop, child)
-            return child
+            return ManagedGroup(proc)
 
         if args.xwayland and not shutil.which("Xwayland", path=env["PATH"]):
             parser.error("missing Xwayland in PATH")
+        app_id = new_app_id()
         config = runtime / "sway.conf"
         config.write_text(
             f"xwayland {'force' if args.xwayland else 'disable'}\nswaybg_command -\ndefault_border none\n"
             f"output HEADLESS-1 mode {width}x{height} pos 0 0 scale 1\n"
         )
-        tablet = None
-        if args.tablet:
-            helper = local.parent / "tablet.so"
-            if not helper.is_file():
-                parser.error("run private-desktop/build-tablet before using --tablet")
-            channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            resources.enter_context(channel)
-            with child:
-                fd = child.fileno()
-                sway = launch(
-                    "sway", "-c", str(config), pass_fds=(fd,),
-                    child_env=dict(env, LD_PRELOAD=str(helper), KMSCUA_TABLET_FD=str(fd)),
-                )
-            tablet = Tablet(channel, width, height)
-        else:
-            sway = launch("sway", "-c", str(config))
-        ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
-        bus_config = runtime / "bus.conf"
-        bus_config.write_text(BUS.format(address=env["DBUS_SESSION_BUS_ADDRESS"]))
-        bus = launch("dbus-daemon", "--nofork", f"--config-file={bus_config}")
-        for _ in range(250):
-            if sway.poll() is not None or bus.poll() is not None:
-                raise RuntimeError("private compositor or session bus failed at startup")
-            displays = [p for p in runtime.glob("wayland-*") if p.is_socket()]
-            if len(displays) == 1 and ipc.is_socket() and (runtime / "bus").is_socket():
+        sway = None
+        bus = None
+        app = None
+        try:
+            tablet = None
+            if args.tablet:
+                helper = local.parent / "tablet.so"
+                if not helper.is_file():
+                    parser.error("run private-desktop/build-tablet before using --tablet")
+                channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                resources.enter_context(channel)
+                with child:
+                    fd = child.fileno()
+                    sway = spawn_group(
+                        "sway",
+                        "-c",
+                        str(config),
+                        pass_fds=(fd,),
+                        child_env=dict(env, LD_PRELOAD=str(helper), KMSCUA_TABLET_FD=str(fd)),
+                    )
+                tablet = Tablet(channel, width, height)
+            else:
+                sway = spawn_group("sway", "-c", str(config))
+            ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+            bus_config = runtime / "bus.conf"
+            bus_config.write_text(BUS.format(address=env["DBUS_SESSION_BUS_ADDRESS"]))
+            bus = spawn_group("dbus-daemon", "--nofork", f"--config-file={bus_config}")
+            for _ in range(250):
+                if sway.exited_status() is not None or bus.exited_status() is not None:
+                    raise RuntimeError("private compositor or session bus failed at startup")
+                displays = [p for p in runtime.glob("wayland-*") if p.is_socket()]
+                if len(displays) == 1 and ipc.is_socket() and (runtime / "bus").is_socket():
+                    try:
+                        check_geometry(str(ipc), width, height)
+                        break
+                    except (OSError, RuntimeError, ValueError, struct.error):
+                        pass
+                time.sleep(0.02)
+            else:
+                raise RuntimeError("private compositor startup timeout")
+            env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
+            pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
+            if args.xwayland:
+                env["DISPLAY"] = xwayland_display(env, runtime)
+                if shutil.which("xdotool", path=env["PATH"]):
+                    subprocess.run(["xdotool", "keyup", "Shift_L"], env=env, timeout=5, check=True)
+                for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
+                    del env[key]
+            guest_env = dict(env, KMSCUA_APP_ID=app_id)
+            app = spawn_group(*sys.argv[split + 1 :], child_env=guest_env)
+            return serve(server, preview, env, sway, bus, app, width, height, tablet, pointer)
+        finally:
+            teardown_deadline = time.monotonic() + 5.0
+            for listener in (server, preview):
                 try:
-                    check_geometry(str(ipc), width, height)
-                    break
-                except (OSError, RuntimeError, ValueError, struct.error):
+                    listener.close()
+                except OSError:
                     pass
-            time.sleep(0.02)
-        else:
-            raise RuntimeError("private compositor startup timeout")
-        env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY=str(displays[0]))
-        pointer = Pointer(env["WAYLAND_DISPLAY"], width, height)
-        if args.xwayland:
-            env["DISPLAY"] = xwayland_display(env, runtime)
-            if shutil.which("xdotool", path=env["PATH"]):
-                subprocess.run(["xdotool", "keyup", "Shift_L"], env=env, timeout=5, check=True)
-            for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
-                del env[key]
-        app = launch(*sys.argv[split + 1 :])
-        return serve(server, preview, env, sway, bus, app, width, height, tablet, pointer)
+            if app is not None:
+                stop_managed_groups([app], grace_s=1.0, deadline=teardown_deadline)
+            infra_pids = {g.pid for g in (sway, bus) if g is not None}
+            sweep_ok = sweep_session_orphans(
+                app_id,
+                runtime,
+                exclude_pids=infra_pids,
+                grace_s=1.0,
+                deadline=min(teardown_deadline, time.monotonic() + 2.0),
+            )
+            infra = [g for g in (sway, bus) if g is not None]
+            infra_ok = stop_managed_groups(infra, grace_s=1.0, deadline=teardown_deadline)
+            if not (sweep_ok and infra_ok) and sys.exc_info()[0] is None:
+                raise RuntimeError("incomplete private desktop process cleanup")
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    def _handle_signal(signum, _frame):
+        raise SignalExit(signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(_sig, _handle_signal)
     try:
         sys.exit(main())
+    except SignalExit as sig_exit:
+        sys.exit(sig_exit.code)
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"private desktop: {error}")

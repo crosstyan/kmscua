@@ -1,12 +1,17 @@
+import errno
 import fcntl
 import os
 import re
+import secrets
 import shutil
+import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -439,3 +444,330 @@ def build_guest_env(
     if app_id is not None:
         env["KMSCUA_APP_ID"] = app_id
     return env
+
+
+def new_app_id() -> str:
+    return secrets.token_hex(16)
+
+
+class ManagedGroup:
+    """Process-group leader observed with waitid(WNOWAIT) so its PGID stays
+    pinned in the kernel process table until group signaling completes."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+        self.reaped_code: int | None = None
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def exited_status(self) -> int | None:
+        if self.reaped_code is not None:
+            return self.reaped_code
+        try:
+            res = os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            rc = self.proc.poll()
+            self.reaped_code = 0 if rc is None else (rc if rc >= 0 else 128 - rc)
+            return self.reaped_code
+        if res is None:
+            return None
+        if res.si_code == os.CLD_EXITED:
+            return res.si_status
+        return 128 + res.si_status
+
+    def reap(self, timeout: float = 1.0) -> int | None:
+        if self.reaped_code is not None:
+            return self.reaped_code
+        try:
+            rc = self.proc.wait(timeout=max(0.05, timeout))
+        except subprocess.TimeoutExpired:
+            return None
+        self.reaped_code = rc if rc >= 0 else 128 - rc
+        return self.reaped_code
+
+
+def stop_managed_groups(
+    groups: list[ManagedGroup],
+    *,
+    grace_s: float = 1.0,
+    deadline: float | None = None,
+) -> bool:
+    pending = [g for g in groups if g.reaped_code is None]
+    if not pending:
+        return True
+    now = time.monotonic()
+    hard_deadline = (now + 5.0) if deadline is None else deadline
+    term_deadline = min(now + grace_s, hard_deadline)
+
+    for g in pending:
+        try:
+            os.killpg(g.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    while time.monotonic() < term_deadline:
+        if all(g.exited_status() is not None for g in pending):
+            break
+        time.sleep(0.02)
+
+    # Always issue SIGKILL to still-running leaders (and catch sub-members of exited leaders
+    # while the zombie leader still pins the PGID) before reaping.
+    for g in pending:
+        if g.reaped_code is None:
+            if g.exited_status() is None:
+                try:
+                    os.killpg(g.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                try:
+                    os.killpg(g.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    all_reaped = True
+    for g in pending:
+        left = max(0.05, hard_deadline - time.monotonic())
+        if g.reap(timeout=left) is None:
+            all_reaped = False
+            print(f"private desktop: timed out reaping child group {g.pid}", file=sys.stderr)
+    return all_reaped
+
+
+def parse_stat_starttime(stat_bytes: bytes) -> bytes | None:
+    idx = stat_bytes.rfind(b")")
+    if idx < 0:
+        return None
+    fields = stat_bytes[idx + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    ticks = fields[19]
+    return ticks if ticks.isdigit() else None
+
+
+def _read_bounded(path: Path, limit: int = 262144) -> bytes | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        chunks = bytearray()
+        while len(chunks) <= limit:
+            part = os.read(fd, min(65536, limit + 1 - len(chunks)))
+            if not part:
+                return bytes(chunks)
+            chunks.extend(part)
+        return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def match_session_orphan(
+    pid: int,
+    *,
+    uid: int,
+    want_id: bytes,
+    want_rt: bytes,
+    proc_root: Path = Path("/proc"),
+) -> bytes | None:
+    pdir = proc_root / str(pid)
+    try:
+        st = os.stat(pdir)
+    except OSError:
+        return None
+    if st.st_uid != uid:
+        return None
+    raw_env = _read_bounded(pdir / "environ")
+    if not raw_env:
+        return None
+    entries = set(raw_env.split(b"\0"))
+    if want_id not in entries or want_rt not in entries:
+        return None
+    raw_stat = _read_bounded(pdir / "stat", limit=16384)
+    if not raw_stat:
+        return None
+    return parse_stat_starttime(raw_stat)
+
+
+def scan_session_orphans(
+    app_id: str,
+    runtime: Path,
+    *,
+    uid: int | None = None,
+    exclude_pids: set[int] | None = None,
+    proc_root: Path = Path("/proc"),
+) -> dict[int, bytes]:
+    my_uid = os.getuid() if uid is None else uid
+    skip = {os.getpid()} | (exclude_pids or set())
+    want_id = f"KMSCUA_APP_ID={app_id}".encode()
+    want_rt = b"XDG_RUNTIME_DIR=" + os.fsencode(runtime)
+    found: dict[int, bytes] = {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return found
+    for entry in names:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in skip:
+            continue
+        ticks = match_session_orphan(
+            pid, uid=my_uid, want_id=want_id, want_rt=want_rt, proc_root=proc_root
+        )
+        if ticks is not None:
+            found[pid] = ticks
+    return found
+
+
+_DEFAULT_FN = object()
+
+
+def signal_verified_orphan(
+    pid: int,
+    ticks: bytes,
+    sig: int,
+    *,
+    app_id: str,
+    runtime: Path,
+    uid: int | None = None,
+    proc_root: Path = Path("/proc"),
+    pidfd_open=_DEFAULT_FN,
+    pidfd_send=_DEFAULT_FN,
+) -> bool:
+    open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
+    send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is _DEFAULT_FN else pidfd_send
+    if open_fn is None or send_fn is None:
+        raise OSError(errno.ENOSYS, "pidfd unavailable")
+    my_uid = os.getuid() if uid is None else uid
+    want_id = f"KMSCUA_APP_ID={app_id}".encode()
+    want_rt = b"XDG_RUNTIME_DIR=" + os.fsencode(runtime)
+    try:
+        fd = open_fn(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError as error:
+        if error.errno in (errno.ESRCH, errno.ENOENT):
+            return False
+        if error.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+            raise
+        return False
+    try:
+        cur_ticks = match_session_orphan(
+            pid, uid=my_uid, want_id=want_id, want_rt=want_rt, proc_root=proc_root
+        )
+        if cur_ticks != ticks:
+            return False
+        try:
+            send_fn(fd, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError as error:
+            if error.errno == errno.ESRCH:
+                return False
+            if error.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+                raise
+            return False
+    finally:
+        os.close(fd)
+
+
+def sweep_session_orphans(
+    app_id: str,
+    runtime: Path,
+    *,
+    exclude_pids: set[int] | None = None,
+    grace_s: float = 1.0,
+    deadline: float | None = None,
+    proc_root: Path = Path("/proc"),
+    pidfd_open=_DEFAULT_FN,
+    pidfd_send=_DEFAULT_FN,
+) -> bool:
+    open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
+    send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is _DEFAULT_FN else pidfd_send
+    if open_fn is None or send_fn is None:
+        print("private desktop: pidfd unavailable; skipping detached orphan sweep", file=sys.stderr)
+        return True
+
+    now = time.monotonic()
+    hard_deadline = (now + 3.0) if deadline is None else deadline
+    term_deadline = min(now + grace_s, hard_deadline)
+    warned_blocked = False
+    termed: dict[int, bytes] = {}
+
+    while True:
+        procs = scan_session_orphans(
+            app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root
+        )
+        if not procs:
+            return True
+        for pid, ticks in procs.items():
+            if termed.get(pid) == ticks:
+                continue
+            try:
+                signal_verified_orphan(
+                    pid,
+                    ticks,
+                    signal.SIGTERM,
+                    app_id=app_id,
+                    runtime=runtime,
+                    proc_root=proc_root,
+                    pidfd_open=open_fn,
+                    pidfd_send=send_fn,
+                )
+                termed[pid] = ticks
+            except OSError as error:
+                if error.errno == errno.ENOSYS:
+                    print(
+                        "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep",
+                        file=sys.stderr,
+                    )
+                    return True
+                if not warned_blocked:
+                    warned_blocked = True
+                    print(f"private desktop: pidfd signal warning: {error}", file=sys.stderr)
+        if time.monotonic() >= term_deadline:
+            break
+        time.sleep(min(0.1, max(0.01, term_deadline - time.monotonic())))
+
+    for attempt in range(2):
+        if time.monotonic() >= hard_deadline:
+            break
+        procs = scan_session_orphans(
+            app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root
+        )
+        if not procs:
+            return True
+        for pid, ticks in procs.items():
+            try:
+                signal_verified_orphan(
+                    pid,
+                    ticks,
+                    signal.SIGKILL,
+                    app_id=app_id,
+                    runtime=runtime,
+                    proc_root=proc_root,
+                    pidfd_open=open_fn,
+                    pidfd_send=send_fn,
+                )
+            except OSError:
+                pass
+        if attempt == 0 and time.monotonic() + 0.1 < hard_deadline:
+            time.sleep(0.1)
+
+    remaining = scan_session_orphans(
+        app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root
+    )
+    if remaining:
+        print(
+            f"private desktop: {len(remaining)} detached process(es) survived teardown",
+            file=sys.stderr,
+        )
+        return False
+    return True
+

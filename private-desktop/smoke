@@ -212,6 +212,7 @@ def test(directory, tablet, xwayland):
         assert Path(os.fsdecode(env[b"WAYLAND_DISPLAY"])).parent == runtime
         assert env[b"DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={runtime}/bus".encode()
         assert env[b"GTK_USE_PORTAL"] == b"0"
+        assert len(env[b"KMSCUA_APP_ID"]) == 32
         assert b"XDG_CURRENT_DESKTOP" not in env
         assert b"WAYLAND_SOCKET" not in env and b"XAUTHORITY" not in env
         assert b"KMSCUA_TABLET_FD" not in env and b"LD_PRELOAD" not in env
@@ -272,6 +273,7 @@ def test(directory, tablet, xwayland):
     print("Passed: private sockets, focus guard, PNG, typing, pointer, bounds and teardown")
 
     check_path_and_pin_safety(cmd, launch_env)
+    check_orphan_sweep_and_pidfd_safety(launch_env)
 
     if tablet and cua and find_spec("PyQt6"):
         probe = subprocess.Popen([*cmd, sys.executable, HERE / "tablet_probe.py"], env=launch_env)
@@ -376,6 +378,122 @@ def check_path_and_pin_safety(base_cmd, base_env):
             replacement.close()
             sock_path.unlink(missing_ok=True)
     print("Passed: directory flock, SUN_LEN check, XDG fallback and pinned socket preservation")
+
+def check_orphan_sweep_and_pidfd_safety(base_env):
+    import errno
+    import signal
+    from session import (
+        parse_stat_starttime,
+        signal_verified_orphan,
+        sweep_session_orphans,
+    )
+
+    # 1. Process names containing spaces and closing parens parse field 22 (starttime) cleanly.
+    fake_stat = b"4242 (tricky ) name)) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 1000 10"
+    assert parse_stat_starttime(fake_stat) == b"987654321"
+
+    # 2. Mock procfs tests: PID reuse between scan & pin, missing pidfd support, mismatched markers, permission errors.
+    with tempfile.TemporaryDirectory() as fake_proc_str:
+        fake_proc = Path(fake_proc_str)
+        rt = Path("/tmp/cua-rt-unit")
+        aid = "a" * 32
+
+        def write_proc(pid, ticks, env_items):
+            pdir = fake_proc / str(pid)
+            pdir.mkdir(exist_ok=True)
+            (pdir / "environ").write_bytes(b"\0".join(env_items) + b"\0")
+            (pdir / "stat").write_bytes(
+                f"{pid} (weird ) comm) S 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {ticks} 0 0".encode()
+            )
+
+        write_proc(101, 55555, [f"KMSCUA_APP_ID={aid}".encode(), f"XDG_RUNTIME_DIR={rt}".encode()])
+        # Same runtime but wrong app_id -> must NOT match.
+        write_proc(102, 55556, [b"KMSCUA_APP_ID=" + b"b" * 32, f"XDG_RUNTIME_DIR={rt}".encode()])
+        # Same DISPLAY=:4 without marker -> must NOT match.
+        write_proc(103, 55557, [b"DISPLAY=:4"])
+
+        signaled = []
+
+        def fake_open_reuse(pid, _flags):
+            r_fd, w_fd = os.pipe()
+            os.close(w_fd)
+            # Simulate PID 101 being recycled to a new starttime right as pidfd_open runs!
+            write_proc(pid, 99999, [f"KMSCUA_APP_ID={aid}".encode(), f"XDG_RUNTIME_DIR={rt}".encode()])
+            return r_fd
+
+        assert not signal_verified_orphan(
+            101,
+            b"55555",
+            signal.SIGTERM,
+            app_id=aid,
+            runtime=rt,
+            proc_root=fake_proc,
+            pidfd_open=fake_open_reuse,
+            pidfd_send=lambda fd, sig: signaled.append((fd, sig)),
+        )
+        assert signaled == [], "recycled PID must never receive signal"
+
+        # Missing pidfd support warns once and returns True without crashing.
+        assert sweep_session_orphans(
+            aid, rt, proc_root=fake_proc, pidfd_open=None, pidfd_send=None
+        )
+        def raise_enosys(_pid, _flags):
+            raise OSError(errno.ENOSYS, "enosys")
+        assert sweep_session_orphans(
+            aid, rt, proc_root=fake_proc, pidfd_open=raise_enosys, pidfd_send=lambda *_: None
+        )
+        def raise_eperm(_pid, _flags):
+            raise OSError(errno.EPERM, "eperm")
+        assert not sweep_session_orphans(
+            aid, rt, grace_s=0.05, deadline=time.monotonic() + 0.15,
+            proc_root=fake_proc, pidfd_open=raise_eperm, pidfd_send=lambda *_: None
+        )
+
+    # 3. Live detached double-fork + TERM-resistant grandchild dies at teardown, while unrelated
+    # sibling process (even sharing DISPLAY=:77) and another session survive untouched!
+    bystander = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=dict(os.environ, DISPLAY=":77"),
+        start_new_session=True,
+    )
+    try:
+        with tempfile.TemporaryDirectory() as sdir, tempfile.TemporaryDirectory() as pid_dir:
+            orphan_pid_file = Path(pid_dir) / "orphan.pid"
+            stubborn_script = (
+                "import os, signal, sys, time\n"
+                "if os.fork() > 0:\n"
+                "    time.sleep(30)\n"
+                "os.setsid()\n"
+                "if os.fork() > 0:\n"
+                "    os._exit(0)\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"open({str(orphan_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
+            t0 = time.monotonic()
+            p = subprocess.Popen(
+                [HERE / "start", sdir, "--size", "640x480", "--", sys.executable, "-c", stubborn_script],
+                env=base_env,
+            )
+            try:
+                subprocess.run([HERE / "control", sdir, "wait"], check=True, capture_output=True, timeout=10)
+                until = time.monotonic() + 4
+                while not orphan_pid_file.is_file() or not orphan_pid_file.read_text().strip():
+                    assert time.monotonic() < until, "detached grandchild never wrote pid"
+                    time.sleep(0.02)
+                orphan_pid = int(orphan_pid_file.read_text().strip())
+                assert Path(f"/proc/{orphan_pid}").exists()
+            finally:
+                p.send_signal(signal.SIGHUP)
+                rc = p.wait(timeout=6)
+            assert rc == 128 + signal.SIGHUP, rc
+            assert time.monotonic() - t0 < 6.0
+            assert not Path(f"/proc/{orphan_pid}").exists(), "detached TERM-resistant orphan survived"
+            assert bystander.poll() is None, "unrelated bystander process was killed"
+    finally:
+        bystander.kill()
+        bystander.wait()
+    print("Passed: waitid(WNOWAIT), detached TERM-resistant pidfd sweep, SIGHUP and bystander survival")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")
