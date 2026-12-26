@@ -249,9 +249,6 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
             pin, ["app-env"], timeout=5.0, max_bytes=MAX_APP_ENV_BYTES
         )
         info = validate_app_env(raw_reply)
-        if info["scope"] is not None:
-            join_verified_scope(info["scope"], peer_pid, pin)
-
         raw_info, info_peer = send_request(pin, ["info"], timeout=5.0, max_bytes=1024)
         if info_peer != peer_pid:
             raise RuntimeError("private desktop peer changed during launch preparation")
@@ -261,6 +258,16 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
             raise ValueError(f"malformed info response: {error}") from error
         if not isinstance(srv_info, dict):
             raise ValueError("invalid info response")
+        raw_mem_capped = srv_info.get("memory_capped", True)
+        if not isinstance(raw_mem_capped, bool):
+            raise ValueError("invalid info memory_capped flag")
+        if info["scope"] is not None:
+            join_verified_scope(
+                info["scope"],
+                peer_pid,
+                pin,
+                memory_capped=raw_mem_capped,
+            )
 
         local_deps = Path(__file__).resolve().parent / ".deps/usr"
         runtime = info["runtime"]

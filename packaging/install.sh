@@ -65,13 +65,13 @@ done
 case "$prefix" in
     /*) ;;
     *)
-        echo "install.sh: --prefix must be an absolute path: $prefix" >&2
+        echo "install.sh: --prefix must be an absolute path: $prefix" >&2;
         exit 2
         ;;
 esac
 case "/$prefix/" in
     */../*)
-        echo "install.sh: --prefix must not contain '..': $prefix" >&2
+        echo "install.sh: --prefix must not contain '..': $prefix" >&2;
         exit 2
         ;;
 esac
@@ -151,7 +151,19 @@ fi
 # commands: destination leaf dirs cannot be group/world-writable even if sticky (1777), and binary
 # targets must be absent or regular files (never symlinks or directories).
 "$py_bin" -I -B - "$prefix" "$privileged" "$my_uid" "$private_only" <<'PY'
-import os, re, stat, sys
+import errno, os, re, stat, sys
+
+
+def _lstat_or_none(path: str):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            return None
+        raise
+
 
 prefix = re.sub(r"/+", "/", sys.argv[1]).rstrip("/") or "/"
 privileged = sys.argv[2] == "1"
@@ -176,9 +188,9 @@ for check_path in dest_dirs:
     parts = [p for p in check_path.split("/") if p]
     for part in parts:
         cur = os.path.join(cur, part)
-        if not os.path.lexists(cur):
+        st = _lstat_or_none(cur)
+        if st is None:
             break
-        st = os.lstat(cur)
         if stat.S_ISLNK(st.st_mode):
             sys.exit(f"install.sh: refusing symlink component in destination: {cur}")
         if not stat.S_ISDIR(st.st_mode):
@@ -198,20 +210,20 @@ bin_leaves = [f"{prefix}/bin/cua"]
 if not private_only:
     bin_leaves.append(f"{prefix}/bin/cuad")
 for leaf in bin_leaves:
-    if not os.path.lexists(leaf):
+    lst = _lstat_or_none(leaf)
+    if lst is None:
         continue
-    lst = os.lstat(leaf)
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
         sys.exit(f"install.sh: existing binary target is not a regular file: {leaf}")
     if lst.st_uid not in want_owners:
         sys.exit(f"install.sh: untrusted owner on existing binary target: {leaf}")
 PY
 
-run_priv() {
+exec_priv() {
     if [ "$need_sudo" -eq 1 ]; then
-        sudo "$@"
+        exec sudo "$@"
     else
-        "$@"
+        exec "$@"
     fi
 }
 
@@ -245,9 +257,14 @@ else
     cuad_bin="$here/target/release/cuad"
 fi
 
-# Execute directory preparation, `.install.lock`, staging, backup, atomic publication, and
-# signal-protected rollback inside ONE consistent privilege context (`run_priv`).
-run_priv "$py_bin" -I -B - \
+quoted_cua="$(shell_quote "$prefix/bin/cua")"
+
+# Hand over process + signal ownership via `exec` so signals sent to the installer PID are
+# handled directly by the transaction (never returning 143 after a committed upgrade), and run
+# directory preparation, `.install.lock`, `0700`-parented staging, backup, publication, and
+# rollback inside ONE consistent privilege context.
+trap - EXIT INT TERM HUP
+exec_priv "$py_bin" -I -B - \
     "$here" \
     "$prefix" \
     "$private_only" \
@@ -257,15 +274,20 @@ run_priv "$py_bin" -I -B - \
     "$cuad_bin" \
     "$privileged" \
     "$my_uid" \
-    "${_KMSCUA_TEST_INSTALL_FAIL_AT:-}" <<'PY'
+    "$user" \
+    "$quoted_cua" \
+    "${_KMSCUA_TEST_INSTALL_FAIL_AT:-}" \
+    "${_KMSCUA_TEST_INSTALL_BARRIER_DIR:-}" <<'PY'
 import errno
 import os
 import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 
 (
     here,
@@ -277,8 +299,11 @@ import tempfile
     cuad_src,
     privileged_s,
     caller_uid_s,
+    target_user,
+    quoted_cua,
     raw_test_hook,
-) = sys.argv[1:11]
+    raw_barrier_dir,
+) = sys.argv[1:14]
 
 prefix = re.sub(r"/+", "/", raw_prefix).rstrip("/") or "/"
 private_only = priv_only_s == "1"
@@ -301,14 +326,35 @@ class _InstallAbort(Exception):
         self.exit_code = exit_code
 
 
+def _err_log(msg: str) -> None:
+    try:
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+def _lstat_or_none(path: str):
+    """Return `os.stat_result` if `path` exists, `None` ONLY on confirmed `ENOENT`,
+    and raise `OSError` on any other error (`EIO`, `EACCES`, `ELOOP`, etc.)."""
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            return None
+        raise
+
+
 def _validate_destinations() -> None:
     for check_path in dest_dirs:
         cur = "/"
         for part in [p for p in check_path.split("/") if p]:
             cur = os.path.join(cur, part)
-            if not os.path.lexists(cur):
+            st = _lstat_or_none(cur)
+            if st is None:
                 break
-            st = os.lstat(cur)
             if stat.S_ISLNK(st.st_mode):
                 raise _InstallAbort(f"install.sh: refusing symlink component in destination: {cur}", 1)
             if not stat.S_ISDIR(st.st_mode):
@@ -331,9 +377,9 @@ def _validate_destinations() -> None:
     if not private_only:
         bin_leaves.append(f"{bindir}/cuad")
     for leaf in bin_leaves:
-        if not os.path.lexists(leaf):
+        lst = _lstat_or_none(leaf)
+        if lst is None:
             continue
-        lst = os.lstat(leaf)
         if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
             raise _InstallAbort(
                 f"install.sh: existing binary target is not a regular file: {leaf}", 1
@@ -345,13 +391,13 @@ def _validate_destinations() -> None:
 
 
 def _ensure_dir_preserve_existing(target: str) -> None:
-    if os.path.lexists(target):
-        st = os.lstat(target)
+    st = _lstat_or_none(target)
+    if st is not None:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise _InstallAbort(f"install.sh: expected directory at {target}", 1)
         return
     parent = os.path.dirname(target)
-    if parent and parent != target and not os.path.lexists(parent):
+    if parent and parent != target and _lstat_or_none(parent) is None:
         _ensure_dir_preserve_existing(parent)
     os.mkdir(target, 0o755)
     os.chmod(target, 0o755)
@@ -363,8 +409,8 @@ def _install_file(src: str, dst: str, mode: int) -> None:
 
 
 def _atomic_replace_regular(src: str, dst: str) -> None:
-    if os.path.lexists(dst):
-        st = os.lstat(dst)
+    st = _lstat_or_none(dst)
+    if st is not None:
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise _InstallAbort(f"install.sh: refusing to replace non-regular target: {dst}", 1)
     os.replace(src, dst)
@@ -385,31 +431,9 @@ signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)
 for _s in SIGS:
     signal.signal(_s, _on_signal)
 
-_validate_destinations()
-
-# Test fault/signal hooks are honored ONLY for unprivileged `/tmp/...` test prefixes OR an
-# isolated test fixture explicitly marked with `<prefix>/.kmscua-test-fixture`.
-allow_test_hook = (not privileged and prefix.startswith("/tmp/")) or os.path.isfile(
-    os.path.join(prefix, ".kmscua-test-fixture")
-)
-test_hook = raw_test_hook if allow_test_hook else ""
-
-
-def _checkpoint(stage: str) -> None:
-    if test_hook == f"sigterm_{stage}":
-        os.kill(os.getpid(), signal.SIGTERM)
-    # Briefly unmask between atomic mutations so any pending OS signal is delivered cleanly here,
-    # never mid-mutation or mid-journal update.
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGS)
-    signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)
-    if pending_sig is not None:
-        code = SIG_EXIT.get(pending_sig, 128 + pending_sig)
-        raise _InstallAbort(f"install.sh: interrupted by signal {pending_sig} at {stage}", code)
-    if test_hook == stage or (test_hook == "fail_restore_lib" and stage == "after_cua"):
-        raise _InstallAbort(f"install.sh: injected test failure {test_hook}", 1)
-
-
+exit_code = 0
 lock_dir: str | None = None
+stage_parent: str | None = None
 stage_lib: str | None = None
 stage_lib_path: str | None = None
 stage_lib_ready = False
@@ -417,268 +441,361 @@ lib_backup_dir: str | None = None
 bin_work_dir: str | None = None
 publish_committed = False
 had_old_lib = False
+confirmed_absent_lib = False
 moved_lib = False
 had_old_cua = False
+confirmed_absent_cua = False
 moved_cua = False
 had_old_cuad = False
+confirmed_absent_cuad = False
 moved_cuad = False
 cua_new_staged = False
 cuad_new_staged = False
 
 try:
-    _ensure_dir_preserve_existing(bindir)
-    _ensure_dir_preserve_existing(kmscua_libdir)
-    _validate_destinations()
-
-    cand_lock = os.path.join(kmscua_libdir, ".install.lock")
     try:
-        os.mkdir(cand_lock, 0o700)
-    except FileExistsError:
-        raise _InstallAbort(
-            f"install.sh: another installation is in progress (lock held at {cand_lock})", 1
+        _validate_destinations()
+
+        fixture_st = _lstat_or_none(os.path.join(prefix, ".kmscua-test-fixture"))
+        allow_test_hook = (not privileged and prefix.startswith("/tmp/")) or (
+            fixture_st is not None and stat.S_ISREG(fixture_st.st_mode)
         )
-    lock_dir = cand_lock
+        test_hook = raw_test_hook if allow_test_hook else ""
+        barrier_dir = raw_barrier_dir if (allow_test_hook and raw_barrier_dir) else ""
 
-    _checkpoint("after_lock")
+        def _checkpoint(stage: str) -> None:
+            if barrier_dir:
+                hold_p = os.path.join(barrier_dir, f"{stage}.hold")
+                reached_p = os.path.join(barrier_dir, f"{stage}.reached")
+                if _lstat_or_none(hold_p) is not None:
+                    with open(reached_p, "w", encoding="utf-8") as rf:
+                        rf.write(f"{os.getpid()}\n")
+                    dl = time.monotonic() + 10.0
+                    while _lstat_or_none(hold_p) is not None and time.monotonic() < dl:
+                        time.sleep(0.01)
+            if test_hook == f"sigterm_{stage}":
+                os.kill(os.getpid(), signal.SIGTERM)
+            # Briefly unmask between atomic mutations so any pending OS signal is delivered cleanly
+            # here, never mid-mutation or mid-journal update.
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGS)
+            signal.pthread_sigmask(signal.SIG_BLOCK, SIGS)
+            if pending_sig is not None:
+                code = SIG_EXIT.get(pending_sig, 128 + pending_sig)
+                raise _InstallAbort(
+                    f"install.sh: interrupted by signal {pending_sig} at {stage}", code
+                )
+            if test_hook == "broken_stderr_after_cua" and stage == "after_cua":
+                r_err_fd, w_err_fd = os.pipe()
+                os.close(r_err_fd)
+                os.dup2(w_err_fd, 2)
+                os.close(w_err_fd)
+                raise _InstallAbort("install.sh: injected broken_stderr_after_cua", 1)
+            if test_hook == stage or (
+                test_hook in ("fail_restore_lib", "eio_lib_backup_reconcile")
+                and stage == "after_cua"
+            ):
+                raise _InstallAbort(f"install.sh: injected test failure {test_hook}", 1)
 
-    stage_lib = tempfile.mkdtemp(prefix=".private-desktop.stage.", dir=kmscua_libdir)
-    os.chmod(stage_lib, 0o755)
-    stage_lib_path = stage_lib
-    lib_backup_dir = tempfile.mkdtemp(prefix=".private-desktop.bak.", dir=kmscua_libdir)
-    os.chmod(lib_backup_dir, 0o700)
-    bin_work_dir = tempfile.mkdtemp(prefix=".kmscua-bin-stage.", dir=bindir)
-    os.chmod(bin_work_dir, 0o700)
+        _ensure_dir_preserve_existing(bindir)
+        _ensure_dir_preserve_existing(kmscua_libdir)
+        _validate_destinations()
 
-    for script in ("start", "control", "view"):
-        _install_file(
-            os.path.join(here, "private-desktop", script),
-            os.path.join(stage_lib, script),
-            0o755,
-        )
-    for module in ("session.py", "pointer.py", "tablet.py"):
-        _install_file(
-            os.path.join(here, "private-desktop", module),
-            os.path.join(stage_lib, module),
-            0o644,
-        )
-    if with_tablet:
-        deps_dir = os.path.join(stage_lib, ".deps")
-        os.mkdir(deps_dir, 0o755)
-        os.chmod(deps_dir, 0o755)
-        _install_file(
-            os.path.join(tablet_tmp, "tablet.so"),
-            os.path.join(deps_dir, "tablet.so"),
-            0o644,
-        )
+        cand_lock = os.path.join(kmscua_libdir, ".install.lock")
+        try:
+            os.mkdir(cand_lock, 0o700)
+        except FileExistsError:
+            raise _InstallAbort(
+                f"install.sh: another installation is in progress (lock held at {cand_lock})", 1
+            )
+        lock_dir = cand_lock
 
-    cua_new = os.path.join(bin_work_dir, "cua.new")
-    cua_bak = os.path.join(bin_work_dir, "cua.bak")
-    cua_dst = os.path.join(bindir, "cua")
-    _install_file(cua_src, cua_new, 0o755)
-    cua_new_staged = True
+        _checkpoint("after_lock")
 
-    cuad_new = os.path.join(bin_work_dir, "cuad.new")
-    cuad_bak = os.path.join(bin_work_dir, "cuad.bak")
-    cuad_dst = os.path.join(bindir, "cuad")
-    if not private_only:
-        _install_file(cuad_src, cuad_new, 0o755)
-        cuad_new_staged = True
+        # Build the 0755 helper tree inside a mode-0700 staging parent so partial contents are
+        # never world-traversable prior to atomic publication.
+        stage_parent = tempfile.mkdtemp(prefix=".private-desktop.stage.", dir=kmscua_libdir)
+        os.chmod(stage_parent, 0o700)
+        stage_lib = os.path.join(stage_parent, "private-desktop")
+        os.mkdir(stage_lib, 0o755)
+        os.chmod(stage_lib, 0o755)
+        stage_lib_path = stage_lib
 
-    if os.path.lexists(cua_dst):
-        st_c = os.lstat(cua_dst)
-        if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
-            raise _InstallAbort(f"install.sh: existing binary target is not a regular file: {cua_dst}", 1)
-        shutil.copy2(cua_dst, cua_bak)
-        had_old_cua = True
+        lib_backup_dir = tempfile.mkdtemp(prefix=".private-desktop.bak.", dir=kmscua_libdir)
+        os.chmod(lib_backup_dir, 0o700)
+        bin_work_dir = tempfile.mkdtemp(prefix=".kmscua-bin-stage.", dir=bindir)
+        os.chmod(bin_work_dir, 0o700)
 
-    if not private_only and os.path.lexists(cuad_dst):
-        st_d = os.lstat(cuad_dst)
-        if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISREG(st_d.st_mode):
-            raise _InstallAbort(f"install.sh: existing binary target is not a regular file: {cuad_dst}", 1)
-        shutil.copy2(cuad_dst, cuad_bak)
-        had_old_cuad = True
+        for script in ("start", "control", "view"):
+            _install_file(
+                os.path.join(here, "private-desktop", script),
+                os.path.join(stage_lib, script),
+                0o755,
+            )
+        for module in ("session.py", "pointer.py", "tablet.py"):
+            _install_file(
+                os.path.join(here, "private-desktop", module),
+                os.path.join(stage_lib, module),
+                0o644,
+            )
+        if with_tablet:
+            deps_dir = os.path.join(stage_lib, ".deps")
+            os.mkdir(deps_dir, 0o755)
+            os.chmod(deps_dir, 0o755)
+            _install_file(
+                os.path.join(tablet_tmp, "tablet.so"),
+                os.path.join(deps_dir, "tablet.so"),
+                0o644,
+            )
 
-    _checkpoint("before_old_lib_backup")
-
-    lib_bak_path = os.path.join(lib_backup_dir, "private-desktop")
-    if os.path.lexists(libdir):
-        st_l = os.lstat(libdir)
-        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISDIR(st_l.st_mode):
-            raise _InstallAbort(f"install.sh: existing helper target is not a directory: {libdir}", 1)
-        os.rename(libdir, lib_bak_path)
-        had_old_lib = True
-
-    _checkpoint("after_old_lib_backup")
-
-    stage_lib_ready = True
-    os.rename(stage_lib, libdir)
-    stage_lib = None
-    moved_lib = True
-
-    _checkpoint("after_lib")
-    _checkpoint("before_cua")
-
-    _atomic_replace_regular(cua_new, cua_dst)
-    moved_cua = True
-
-    _checkpoint("after_cua")
-
-    if not private_only:
-        _checkpoint("before_cuad")
-        _atomic_replace_regular(cuad_new, cuad_dst)
-        moved_cuad = True
-        _checkpoint("after_cuad")
-
-    publish_committed = True
-except BaseException as exc:
-    exit_code = exc.exit_code if isinstance(exc, _InstallAbort) else 1
-    msg = str(exc) if str(exc) else repr(exc)
-    print(msg, file=sys.stderr)
-
-    keep_lib_backup = False
-    keep_bin_backup = False
-    if not publish_committed and lock_dir is not None:
-        # Reconcile both recorded flags AND actual staged/backup state while holding `.install.lock`
-        # under `SIG_BLOCK`, and retain any backup whose restoration cannot be confirmed!
+        cua_new = os.path.join(bin_work_dir, "cua.new")
+        cua_bak = os.path.join(bin_work_dir, "cua.bak")
         cua_dst = os.path.join(bindir, "cua")
+        _install_file(cua_src, cua_new, 0o755)
+        cua_new_staged = True
+
+        cuad_new = os.path.join(bin_work_dir, "cuad.new")
+        cuad_bak = os.path.join(bin_work_dir, "cuad.bak")
         cuad_dst = os.path.join(bindir, "cuad")
-        cua_bak = os.path.join(bin_work_dir, "cua.bak") if bin_work_dir else ""
-        cuad_bak = os.path.join(bin_work_dir, "cuad.bak") if bin_work_dir else ""
-        cua_new = os.path.join(bin_work_dir, "cua.new") if bin_work_dir else ""
-        cuad_new = os.path.join(bin_work_dir, "cuad.new") if bin_work_dir else ""
-        lib_bak_path = os.path.join(lib_backup_dir, "private-desktop") if lib_backup_dir else ""
+        if not private_only:
+            _install_file(cuad_src, cuad_new, 0o755)
+            cuad_new_staged = True
 
-        eff_moved_cuad = moved_cuad or (cuad_new_staged and bool(cuad_new) and not os.path.lexists(cuad_new))
-        eff_had_cuad = had_old_cuad or (bool(cuad_bak) and os.path.isfile(cuad_bak))
-        if eff_moved_cuad:
-            if eff_had_cuad:
-                try:
-                    if not (cuad_bak and os.path.isfile(cuad_bak)):
-                        raise OSError(errno.ENOENT, "missing cuad backup")
-                    _atomic_replace_regular(cuad_bak, cuad_dst)
-                except BaseException as rerr:
-                    keep_bin_backup = True
-                    print(
-                        f"install.sh: failed to restore {cuad_dst} ({rerr}); retaining backup at {bin_work_dir}",
-                        file=sys.stderr,
-                    )
+        if test_hook == "eio_cua_backup_lookup":
+            raise OSError(errno.EIO, "injected EIO on cua backup lookup")
+        st_c = _lstat_or_none(cua_dst)
+        if st_c is None:
+            confirmed_absent_cua = True
+        else:
+            if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
+                raise _InstallAbort(
+                    f"install.sh: existing binary target is not a regular file: {cua_dst}", 1
+                )
+            shutil.copy2(cua_dst, cua_bak)
+            st_cb = _lstat_or_none(cua_bak)
+            if st_cb is None or not stat.S_ISREG(st_cb.st_mode):
+                raise _InstallAbort(f"install.sh: failed to verify backup at {cua_bak}", 1)
+            had_old_cua = True
+
+        if not private_only:
+            st_d = _lstat_or_none(cuad_dst)
+            if st_d is None:
+                confirmed_absent_cuad = True
             else:
-                try:
-                    if os.path.lexists(cuad_dst):
-                        os.unlink(cuad_dst)
-                except OSError as rerr:
-                    print(f"install.sh: failed to remove new {cuad_dst}: {rerr}", file=sys.stderr)
+                if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISREG(st_d.st_mode):
+                    raise _InstallAbort(
+                        f"install.sh: existing binary target is not a regular file: {cuad_dst}", 1
+                    )
+                shutil.copy2(cuad_dst, cuad_bak)
+                st_db = _lstat_or_none(cuad_bak)
+                if st_db is None or not stat.S_ISREG(st_db.st_mode):
+                    raise _InstallAbort(f"install.sh: failed to verify backup at {cuad_bak}", 1)
+                had_old_cuad = True
 
-        eff_moved_cua = moved_cua or (cua_new_staged and bool(cua_new) and not os.path.lexists(cua_new))
-        eff_had_cua = had_old_cua or (bool(cua_bak) and os.path.isfile(cua_bak))
-        if eff_moved_cua:
-            if eff_had_cua:
+        _checkpoint("before_old_lib_backup")
+
+        lib_bak_path = os.path.join(lib_backup_dir, "private-desktop")
+        st_l = _lstat_or_none(libdir)
+        if st_l is None:
+            confirmed_absent_lib = True
+        else:
+            if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISDIR(st_l.st_mode):
+                raise _InstallAbort(
+                    f"install.sh: existing helper target is not a directory: {libdir}", 1
+                )
+            os.rename(libdir, lib_bak_path)
+            had_old_lib = True
+
+        _checkpoint("after_old_lib_backup")
+
+        if not (had_old_lib or confirmed_absent_lib):
+            raise _InstallAbort("install.sh: helper backup state unconfirmed before publish", 1)
+        stage_lib_ready = True
+        os.rename(stage_lib, libdir)
+        stage_lib = None
+        moved_lib = True
+
+        _checkpoint("after_lib")
+        _checkpoint("before_cua")
+
+        if not (had_old_cua or confirmed_absent_cua):
+            raise _InstallAbort("install.sh: cua backup state unconfirmed before publish", 1)
+        _atomic_replace_regular(cua_new, cua_dst)
+        moved_cua = True
+
+        _checkpoint("after_cua")
+
+        if not private_only:
+            _checkpoint("before_cuad")
+            if not (had_old_cuad or confirmed_absent_cuad):
+                raise _InstallAbort("install.sh: cuad backup state unconfirmed before publish", 1)
+            _atomic_replace_regular(cuad_new, cuad_dst)
+            moved_cuad = True
+            _checkpoint("after_cuad")
+
+        publish_committed = True
+    except BaseException as exc:
+        exit_code = exc.exit_code if isinstance(exc, _InstallAbort) else 1
+        msg = str(exc) if str(exc) else repr(exc)
+        _err_log(msg)
+
+        # Preserve backups by default unless restoration (or confirmed non-existence) succeeds!
+        can_delete_lib_backup = False
+        can_delete_bin_backup = False
+        if not publish_committed and lock_dir is not None:
+            cua_dst = os.path.join(bindir, "cua")
+            cuad_dst = os.path.join(bindir, "cuad")
+            cua_bak = os.path.join(bin_work_dir, "cua.bak") if bin_work_dir else ""
+            cuad_bak = os.path.join(bin_work_dir, "cuad.bak") if bin_work_dir else ""
+            cua_new = os.path.join(bin_work_dir, "cua.new") if bin_work_dir else ""
+            cuad_new = os.path.join(bin_work_dir, "cuad.new") if bin_work_dir else ""
+            lib_bak_path = (
+                os.path.join(lib_backup_dir, "private-desktop") if lib_backup_dir else ""
+            )
+
+            cuad_ok = private_only
+            if not private_only:
                 try:
-                    if not (cua_bak and os.path.isfile(cua_bak)):
+                    st_cuad_new = _lstat_or_none(cuad_new) if cuad_new else None
+                    st_cuad_bak = _lstat_or_none(cuad_bak) if cuad_bak else None
+                    eff_moved_cuad = moved_cuad or (cuad_new_staged and st_cuad_new is None)
+                    eff_had_cuad = had_old_cuad or (st_cuad_bak is not None)
+                    if not eff_moved_cuad:
+                        cuad_ok = True
+                    elif eff_had_cuad:
+                        if st_cuad_bak is None or not stat.S_ISREG(st_cuad_bak.st_mode):
+                            raise OSError(errno.ENOENT, "missing cuad backup")
+                        _atomic_replace_regular(cuad_bak, cuad_dst)
+                        cuad_ok = True
+                    elif confirmed_absent_cuad:
+                        if _lstat_or_none(cuad_dst) is not None:
+                            os.unlink(cuad_dst)
+                        cuad_ok = True
+                    else:
+                        raise RuntimeError("unconfirmed prior cuad state; refusing to unlink target")
+                except BaseException as rerr:
+                    _err_log(
+                        f"install.sh: failed to restore {cuad_dst} ({rerr}); retaining backup at {bin_work_dir}"
+                    )
+
+            cua_ok = False
+            try:
+                st_cua_new = _lstat_or_none(cua_new) if cua_new else None
+                st_cua_bak = _lstat_or_none(cua_bak) if cua_bak else None
+                eff_moved_cua = moved_cua or (cua_new_staged and st_cua_new is None)
+                eff_had_cua = had_old_cua or (st_cua_bak is not None)
+                if not eff_moved_cua:
+                    cua_ok = True
+                elif eff_had_cua:
+                    if st_cua_bak is None or not stat.S_ISREG(st_cua_bak.st_mode):
                         raise OSError(errno.ENOENT, "missing cua backup")
                     _atomic_replace_regular(cua_bak, cua_dst)
-                except BaseException as rerr:
-                    keep_bin_backup = True
-                    print(
-                        f"install.sh: failed to restore {cua_dst} ({rerr}); retaining backup at {bin_work_dir}",
-                        file=sys.stderr,
-                    )
-            else:
-                try:
-                    if os.path.lexists(cua_dst):
+                    cua_ok = True
+                elif confirmed_absent_cua:
+                    if _lstat_or_none(cua_dst) is not None:
                         os.unlink(cua_dst)
-                except OSError as rerr:
-                    print(f"install.sh: failed to remove new {cua_dst}: {rerr}", file=sys.stderr)
-
-        lib_bak_exists = (
-            bool(lib_bak_path)
-            and os.path.lexists(lib_bak_path)
-            and not os.path.islink(lib_bak_path)
-            and os.path.isdir(lib_bak_path)
-        )
-        eff_moved_lib = moved_lib or (
-            stage_lib_ready
-            and bool(stage_lib_path)
-            and not os.path.lexists(stage_lib_path)
-            and os.path.lexists(libdir)
-        )
-        eff_had_lib = had_old_lib or lib_bak_exists
-        if eff_had_lib:
-            try:
-                if not lib_bak_exists:
-                    if not os.path.isdir(libdir):
-                        raise OSError(errno.ENOENT, "missing private-desktop helper backup")
+                    cua_ok = True
                 else:
-                    if test_hook == "fail_restore_lib":
-                        raise OSError(errno.EIO, "injected helper restore failure")
-                    if eff_moved_lib and os.path.lexists(libdir):
-                        shutil.rmtree(libdir)
-                    if os.path.lexists(libdir):
-                        raise OSError(errno.EEXIST, f"destination still exists at {libdir}")
-                    os.rename(lib_bak_path, libdir)
+                    raise RuntimeError("unconfirmed prior cua state; refusing to unlink target")
             except BaseException as rerr:
-                keep_lib_backup = True
-                print(
-                    f"install.sh: failed to restore {libdir} ({rerr}); retaining backup at {lib_backup_dir}",
-                    file=sys.stderr,
+                _err_log(
+                    f"install.sh: failed to restore {cua_dst} ({rerr}); retaining backup at {bin_work_dir}"
                 )
-        elif eff_moved_lib and os.path.lexists(libdir):
-            try:
-                shutil.rmtree(libdir)
-            except OSError as rerr:
-                print(f"install.sh: failed to remove staged {libdir}: {rerr}", file=sys.stderr)
 
-    if stage_lib is not None and os.path.lexists(stage_lib):
-        shutil.rmtree(stage_lib, ignore_errors=True)
-    if lib_backup_dir is not None and not keep_lib_backup and os.path.lexists(lib_backup_dir):
-        shutil.rmtree(lib_backup_dir, ignore_errors=True)
-    if bin_work_dir is not None and not keep_bin_backup and os.path.lexists(bin_work_dir):
-        shutil.rmtree(bin_work_dir, ignore_errors=True)
-    if lock_dir is not None and os.path.lexists(lock_dir):
+            can_delete_bin_backup = cua_ok and cuad_ok
+
+            try:
+                if test_hook == "eio_lib_backup_reconcile":
+                    raise OSError(errno.EIO, "injected EIO on helper backup lookup")
+                st_lib_bak = _lstat_or_none(lib_bak_path) if lib_bak_path else None
+                lib_bak_is_dir = (
+                    st_lib_bak is not None
+                    and not stat.S_ISLNK(st_lib_bak.st_mode)
+                    and stat.S_ISDIR(st_lib_bak.st_mode)
+                )
+                st_stage_cur = _lstat_or_none(stage_lib_path) if stage_lib_path else None
+                st_libdir_cur = _lstat_or_none(libdir)
+                eff_moved_lib = moved_lib or (
+                    stage_lib_ready and st_stage_cur is None and st_libdir_cur is not None
+                )
+                eff_had_lib = had_old_lib or (st_lib_bak is not None)
+                if eff_had_lib:
+                    if not lib_bak_is_dir:
+                        if not eff_moved_lib and st_libdir_cur is not None and stat.S_ISDIR(st_libdir_cur.st_mode):
+                            can_delete_lib_backup = True
+                        else:
+                            raise OSError(errno.ENOENT, "missing private-desktop helper backup")
+                    else:
+                        if test_hook == "fail_restore_lib":
+                            raise OSError(errno.EIO, "injected helper restore failure")
+                        if eff_moved_lib and _lstat_or_none(libdir) is not None:
+                            shutil.rmtree(libdir)
+                        if _lstat_or_none(libdir) is not None:
+                            raise OSError(errno.EEXIST, f"destination still exists at {libdir}")
+                        os.rename(lib_bak_path, libdir)
+                        can_delete_lib_backup = True
+                elif confirmed_absent_lib:
+                    if eff_moved_lib and st_libdir_cur is not None:
+                        shutil.rmtree(libdir)
+                    can_delete_lib_backup = True
+                elif not eff_moved_lib and st_lib_bak is None:
+                    can_delete_lib_backup = True
+                else:
+                    raise RuntimeError("unconfirmed prior helper state; retaining backup dir")
+            except BaseException as rerr:
+                can_delete_lib_backup = False
+                _err_log(
+                    f"install.sh: failed to restore {libdir} ({rerr}); retaining backup at {lib_backup_dir}"
+                )
+
+        if stage_parent is not None:
+            shutil.rmtree(stage_parent, ignore_errors=True)
+        if lib_backup_dir is not None and can_delete_lib_backup:
+            shutil.rmtree(lib_backup_dir, ignore_errors=True)
+        if bin_work_dir is not None and can_delete_bin_backup:
+            shutil.rmtree(bin_work_dir, ignore_errors=True)
+    else:
+        if stage_parent is not None:
+            shutil.rmtree(stage_parent, ignore_errors=True)
+        if lib_backup_dir is not None:
+            shutil.rmtree(lib_backup_dir, ignore_errors=True)
+        if bin_work_dir is not None:
+            shutil.rmtree(bin_work_dir, ignore_errors=True)
+finally:
+    if tablet_tmp:
+        shutil.rmtree(tablet_tmp, ignore_errors=True)
+    if lock_dir is not None:
         try:
             os.rmdir(lock_dir)
         except OSError:
             pass
+
+if exit_code != 0:
     sys.exit(exit_code)
 
-if stage_lib is not None and os.path.lexists(stage_lib):
-    shutil.rmtree(stage_lib, ignore_errors=True)
-if lib_backup_dir is not None and os.path.lexists(lib_backup_dir):
-    shutil.rmtree(lib_backup_dir, ignore_errors=True)
-if bin_work_dir is not None and os.path.lexists(bin_work_dir):
-    shutil.rmtree(bin_work_dir, ignore_errors=True)
-if lock_dir is not None and os.path.lexists(lock_dir):
-    os.rmdir(lock_dir)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGS)
+for _s in SIGS:
+    signal.signal(_s, signal.SIG_DFL)
+
+if private_only:
+    print(f"Installed cua and private-desktop helpers under {prefix}.")
+    print(f"codex mcp add kmscua-private -- {quoted_cua} --private-lazy mcp")
+    sys.exit(0)
+
+if subprocess.run(["getent", "group", "kmscua"], stdout=subprocess.DEVNULL).returncode != 0:
+    subprocess.run(["groupadd", "--system", "kmscua"], check=True)
+subprocess.run(["usermod", "-aG", "kmscua", target_user], check=True)
+_ensure_dir_preserve_existing("/etc/systemd/system")
+_install_file(os.path.join(here, "packaging", "cuad.service"), "/etc/systemd/system/cuad.service", 0o644)
+_ensure_dir_preserve_existing("/etc/systemd/system/cuad.service.d")
+with open("/etc/systemd/system/cuad.service.d/owner.conf", "w", encoding="utf-8") as oc:
+    oc.write(f"[Service]\nEnvironment=KMSCUA_OWNER={target_user}\n")
+os.chmod("/etc/systemd/system/cuad.service.d/owner.conf", 0o644)
+subprocess.run(["systemctl", "daemon-reload"], check=True)
+subprocess.run(["systemctl", "enable", "--now", "cuad.service"], check=True)
+time.sleep(2.0)
+subprocess.run(["systemctl", "--no-pager", "--lines=5", "status", "cuad.service"], check=False)
+
+print(f"Installed for {target_user}. Restart an existing daemon with sudo systemctl restart cuad.")
+print(f"codex mcp add kmscua -- {quoted_cua} mcp")
+print(f"codex mcp add kmscua-private -- {quoted_cua} --private-lazy mcp")
 PY
-
-bindir="$prefix/bin"
-quoted_cua="$(shell_quote "$bindir/cua")"
-
-if [ "$private_only" -eq 1 ]; then
-    printf 'Installed cua and private-desktop helpers under %s.\n' "$prefix"
-    printf 'codex mcp add kmscua-private -- %s --private-lazy mcp\n' "$quoted_cua"
-    exit 0
-fi
-
-ensure_dir_preserve_existing() {
-    if [ ! -d "$1" ]; then
-        if [ "$(dirname "$1")" != "$1" ] && [ ! -d "$(dirname "$1")" ]; then
-            ensure_dir_preserve_existing "$(dirname "$1")"
-        fi
-        run_priv mkdir -m 0755 "$1"
-    fi
-}
-
-getent group kmscua >/dev/null || run_priv groupadd --system kmscua
-run_priv usermod -aG kmscua "$user"
-run_priv install -m 0644 "$here/packaging/cuad.service" /etc/systemd/system/cuad.service
-ensure_dir_preserve_existing /etc/systemd/system/cuad.service.d
-printf "[Service]\nEnvironment=KMSCUA_OWNER=%s\n" "$user" | run_priv tee /etc/systemd/system/cuad.service.d/owner.conf >/dev/null
-run_priv systemctl daemon-reload
-run_priv systemctl enable --now cuad.service
-sleep 2
-run_priv systemctl --no-pager --lines=5 status cuad.service || true
-
-printf 'Installed for %s. Restart an existing daemon with sudo systemctl restart cuad.\n' "$user"
-printf 'codex mcp add kmscua -- %s mcp\n' "$quoted_cua"
-printf 'codex mcp add kmscua-private -- %s --private-lazy mcp\n' "$quoted_cua"

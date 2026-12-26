@@ -2010,14 +2010,10 @@ try:
                     cli.sendall(b"+" + json.dumps({{"count": int(wmode)}}).encode() + b"\n")
             elif args == ["screencopy"]:
                 cli.sendall(b"+" + str(wl_sock_path).encode())
-            elif (STATE / "refuse_key_then_rebind").exists() and (args[0] == "key" or (len(args) >= 4 and args[0] == "guard" and args[2] == "key")):
-                (STATE / "refuse_key_then_rebind").unlink(missing_ok=True)
+            elif (STATE / "refuse_key_only").exists() and (args[0] == "key" or (len(args) >= 4 and args[0] == "guard" and args[2] == "key")):
+                (STATE / "refuse_key_only").unlink(missing_ok=True)
                 cli.sendall(b"-DISTINCTIVE_RETIRED_REFUSAL_SECRET")
                 cli.close()
-                (sdir / "control.sock").unlink()
-                rep_k = socket.socket(socket.AF_UNIX)
-                rep_k.bind(str(sdir / "control.sock"))
-                rep_k.listen(1)
             elif (STATE / "hold_key_ms").is_file() and (args[0] == "key" or (len(args) >= 4 and args[0] == "guard" and args[2] == "key")):
                 ms = int((STATE / "hold_key_ms").read_text().strip())
                 (STATE / "hold_key_ms").unlink(missing_ok=True)
@@ -2295,8 +2291,8 @@ finally:
     db.mode(0o700);
     db.create(&ren_sdir).unwrap();
     let fake_rep_listener = UnixListener::bind(ren_sdir.join("control.sock")).unwrap();
-    let (pinned_rep_dir_fd, pinned_rep_dir_id, pinned_rep_sock_id) =
-        kmscua_desktop::private_desktop::open_pinned_dir_and_socket_ids(&ren_sdir, "control.sock").unwrap();
+    let pinned_rep =
+        kmscua_desktop::private_desktop::PinnedReplacementDir::open(&ren_sdir, "control.sock").unwrap();
 
     // Cancelled turn observing replacement MUST NOT drain the one-shot replacement notice!
     let (s_rc, _o_rc) = tokio::io::duplex(64);
@@ -2316,26 +2312,14 @@ finally:
     let ren_err2 = call_lazy(&sv_ren, "get_focused", json!({})).await.unwrap_err();
     assert!(!ren_err2.message.contains("Reconnect MCP to the intended session."));
     lz_ren.finish_shutdown().await.unwrap();
-    // R3 SF8: Verify both pinned replacement directory AND pinned replacement socket survived
-    // original owner teardown, then unlink ONLY matching leaves through the pinned directory FD!
-    {
-        use std::os::unix::fs::MetadataExt;
-        let cur_dir_meta = std::fs::symlink_metadata(&ren_sdir).expect("replacement dir missing");
-        assert_eq!(
-            (cur_dir_meta.dev(), cur_dir_meta.ino()),
-            pinned_rep_dir_id,
-            "replacement dir identity changed during original owner teardown!"
-        );
-        drop(fake_rep_listener);
-        kmscua_desktop::private_desktop::unlink_verified_in_pinned_dir(
-            &pinned_rep_dir_fd,
-            "control.sock",
-            pinned_rep_sock_id,
-        )
-        .expect("replacement control.sock missing or changed identity!");
-        drop(pinned_rep_dir_fd);
-        std::fs::remove_dir(&ren_sdir).expect("verified replacement dir was not empty after socket unlink");
-    }
+    // R4 SF10: Keep listener, `O_PATH` socket pin, directory FD, and parent directory FD open
+    // through teardown verification, verify intact before dropping the listener, and remove ONLY
+    // matching leaves through the pinned parent/dir descriptors!
+    pinned_rep.verify_intact().expect("replacement dir or socket changed during owner teardown!");
+    drop(fake_rep_listener);
+    pinned_rep
+        .unlink_and_rmdir_verified()
+        .expect("verified FD-pinned cleanup of replacement dir/socket failed!");
     let _ = std::fs::remove_dir_all(&moved_sdir);
 
     // 5. Blocker 7 + R2 SF3 + R3 SF10: Transient `doctor` (`focus`) failure AND per-server
@@ -2464,28 +2448,56 @@ finally:
     );
     lz_b8b.finish_shutdown().await.unwrap();
 
-    // R3 SF5a: `computer_batch` takes `screenshot` (`win_mode=0`), then `press_key` receives a
-    // distinctive helper refusal (`DISTINCTIVE_RETIRED_REFUSAL_SECRET`) followed by `control.sock`
-    // replacement BEFORE final turn observation -> returned `isError=true` result MUST scrub the
-    // retired-session refusal text, strip the old image & empty-screen hint, and rebuild safe
-    // `actions[1] failed:` + `PrivateReplaced`!
+    // R3 SF5 + R4 SF9: Deterministically pause at `pre_observation_barrier` AFTER `tool_router.call`
+    // has decoded `DISTINCTIVE_RETIRED_REFUSAL_SECRET` (proving the raw result contains the
+    // distinctive text!), rebind `control.sock` to a replacement listener while paused, then
+    // resume into `finish_turn_observation` and verify BOTH `computer_batch` and direct `press_key`
+    // scrub the retired refusal text and append `PrivateReplaced` once!
     std::fs::write(state_dir.join("win_mode"), "0").unwrap();
     let lz_b8c = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
     let sv_b8c = CuaServer::new_lazy(lz_b8c.clone(), SessionPolicy::resolve(&*lz_b8c), 320, false);
-    call_lazy(&sv_b8c, "get_focused", json!({})).await.unwrap();
-    std::fs::write(state_dir.join("refuse_key_then_rebind"), "1").unwrap();
-    let batch_res = call_lazy(
-        &sv_b8c,
-        "computer_batch",
-        json!({
-            "actions": [
-                { "action": "screenshot" },
-                { "action": "press_key", "key": "Return" }
-            ]
-        }),
-    )
-    .await
-    .expect("computer_batch returns CallToolResult::error");
+    let doc_b8c = call_lazy(&sv_b8c, "doctor", json!({})).await.unwrap();
+    let doc_b8c_j: Value = serde_json::from_str(&doc_b8c.content[0].as_text().unwrap().text).unwrap();
+    let sdir_b8c = std::path::PathBuf::from(doc_b8c_j["private_dir"].as_str().unwrap());
+
+    let pre_ent_c = Arc::new(tokio::sync::Notify::new());
+    let pre_res_c = Arc::new(tokio::sync::Notify::new());
+    *sv_b8c.pre_observation_barrier.lock().unwrap() =
+        Some(crate::mcp::SpawnedButtonBarrier { entered: pre_ent_c.clone(), resume: pre_res_c.clone() });
+    std::fs::write(state_dir.join("refuse_key_only"), "1").unwrap();
+    let sv_b8c_task = sv_b8c.clone();
+    let batch_fut = tokio::spawn(async move {
+        call_lazy(
+            &sv_b8c_task,
+            "computer_batch",
+            json!({
+                "actions": [
+                    { "action": "screenshot" },
+                    { "action": "press_key", "key": "Return" }
+                ]
+            }),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), pre_ent_c.notified())
+        .await
+        .expect("computer_batch never reached pre_observation_barrier");
+    let raw_before_c = sv_b8c
+        .last_raw_before_observation
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("missing raw pre-observation snapshot");
+    assert!(
+        raw_before_c.contains("DISTINCTIVE_RETIRED_REFUSAL_SECRET"),
+        "raw batch result did not decode distinctive refusal before rebind: {raw_before_c}"
+    );
+    std::fs::remove_file(sdir_b8c.join("control.sock")).unwrap();
+    let _rep_b8c = UnixListener::bind(sdir_b8c.join("control.sock")).unwrap();
+    pre_res_c.notify_one();
+
+    let batch_res = batch_fut.await.unwrap().expect("computer_batch returns CallToolResult::error");
+    *sv_b8c.pre_observation_barrier.lock().unwrap() = None;
     assert_eq!(batch_res.is_error, Some(true));
     assert!(
         batch_res.content.iter().all(|c| c.as_image().is_none()),
@@ -2505,17 +2517,44 @@ finally:
         joined_bt.contains("Private desktop replaced. Reconnect MCP to the intended session."),
         "missing one-shot PrivateReplaced notice: {joined_bt}"
     );
+    drop(_rep_b8c);
     lz_b8c.finish_shutdown().await.unwrap();
 
-    // R3 SF5b: Direct `press_key` receiving `DISTINCTIVE_RETIRED_REFUSAL_SECRET` followed by
-    // replacement at final probe ALSO scrubs retired-session refusal text and appends notice!
+    // Direct `press_key` deterministic pre-observation refusal -> rebind -> scrubbed error + notice:
     let lz_b8d = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
     let sv_b8d = CuaServer::new_lazy(lz_b8d.clone(), SessionPolicy::resolve(&*lz_b8d), 320, false);
+    let doc_b8d = call_lazy(&sv_b8d, "doctor", json!({})).await.unwrap();
+    let doc_b8d_j: Value = serde_json::from_str(&doc_b8d.content[0].as_text().unwrap().text).unwrap();
+    let sdir_b8d = std::path::PathBuf::from(doc_b8d_j["private_dir"].as_str().unwrap());
     call_lazy(&sv_b8d, "screenshot", json!({})).await.unwrap();
-    std::fs::write(state_dir.join("refuse_key_then_rebind"), "1").unwrap();
-    let direct_ref_err = call_lazy(&sv_b8d, "press_key", json!({ "key": "Return" }))
+
+    let pre_ent_d = Arc::new(tokio::sync::Notify::new());
+    let pre_res_d = Arc::new(tokio::sync::Notify::new());
+    *sv_b8d.pre_observation_barrier.lock().unwrap() =
+        Some(crate::mcp::SpawnedButtonBarrier { entered: pre_ent_d.clone(), resume: pre_res_d.clone() });
+    std::fs::write(state_dir.join("refuse_key_only"), "1").unwrap();
+    let sv_b8d_task = sv_b8d.clone();
+    let direct_fut =
+        tokio::spawn(async move { call_lazy(&sv_b8d_task, "press_key", json!({ "key": "Return" })).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), pre_ent_d.notified())
         .await
-        .expect_err("replaced direct press_key must return Err");
+        .expect("direct press_key never reached pre_observation_barrier");
+    let raw_before_d = sv_b8d
+        .last_raw_before_observation
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("missing raw pre-observation snapshot");
+    assert!(
+        raw_before_d.contains("DISTINCTIVE_RETIRED_REFUSAL_SECRET"),
+        "raw direct result did not decode distinctive refusal before rebind: {raw_before_d}"
+    );
+    std::fs::remove_file(sdir_b8d.join("control.sock")).unwrap();
+    let _rep_b8d = UnixListener::bind(sdir_b8d.join("control.sock")).unwrap();
+    pre_res_d.notify_one();
+
+    let direct_ref_err = direct_fut.await.unwrap().expect_err("replaced direct press_key must return Err");
+    *sv_b8d.pre_observation_barrier.lock().unwrap() = None;
     assert!(
         !direct_ref_err.message.contains("DISTINCTIVE_RETIRED_REFUSAL_SECRET"),
         "direct tool error leaked retired-session helper refusal text: {}",
@@ -2526,6 +2565,7 @@ finally:
         "{}",
         direct_ref_err.message
     );
+    drop(_rep_b8d);
     lz_b8d.finish_shutdown().await.unwrap();
 
     // 7. R3 SF7 + Blocker 3:
@@ -2536,7 +2576,7 @@ finally:
     {
         for marker in [
             "fail_next_key",
-            "refuse_key_then_rebind",
+            "refuse_key_only",
             "rebind_on_windows",
             "rebind_after_click",
             "hold_focus_in_dispatch",

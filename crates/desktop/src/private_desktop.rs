@@ -92,28 +92,92 @@ pub fn is_echild_os_error(err: &std::io::Error) -> bool {
 }
 
 #[doc(hidden)]
-pub fn open_pinned_dir_and_socket_ids(dir: &Path, sock_name: &str) -> Result<(File, (u64, u64), (u64, u64))> {
-    let fd =
-        open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
-    let dir_file = File::from(fd);
-    let dm = dir_file.metadata()?;
-    let sm = statat(&dir_file, sock_name, AtFlags::SYMLINK_NOFOLLOW)?;
-    Ok((dir_file, (dm.dev(), dm.ino()), (sm.st_dev as u64, sm.st_ino as u64)))
+pub struct PinnedReplacementDir {
+    parent_fd: File,
+    dir_leaf: String,
+    dir_fd: File,
+    dir_id: (u64, u64),
+    sock_name: String,
+    sock_pin: File,
+    sock_id: (u64, u64),
 }
 
-#[doc(hidden)]
-pub fn unlink_verified_in_pinned_dir(
-    dir_file: &File,
-    leaf_name: &str,
-    expected_id: (u64, u64),
-) -> Result<()> {
-    let cur = statat(dir_file, leaf_name, AtFlags::SYMLINK_NOFOLLOW)?;
-    ensure!(
-        (cur.st_dev as u64, cur.st_ino as u64) == expected_id,
-        "pinned directory entry {leaf_name} changed identity before unlink"
-    );
-    unlinkat(dir_file, leaf_name, AtFlags::empty())?;
-    Ok(())
+impl PinnedReplacementDir {
+    pub fn open(dir: &Path, sock_name: &str) -> Result<Self> {
+        let parent = dir.parent().context("replacement directory missing parent")?;
+        let dir_leaf = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid replacement directory leaf")?
+            .to_owned();
+        let pfd = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let parent_fd = File::from(pfd);
+        let dfd = openat(
+            &parent_fd,
+            &dir_leaf,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let dir_fd = File::from(dfd);
+        let dm = dir_fd.metadata()?;
+        let dir_id = (dm.dev(), dm.ino());
+        let p_entry = statat(&parent_fd, &dir_leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (p_entry.st_dev as u64, p_entry.st_ino as u64) == dir_id,
+            "replacement directory replaced during pin open"
+        );
+
+        let sfd =
+            openat(&dir_fd, sock_name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+        let sock_pin = File::from(sfd);
+        let sm = sock_pin.metadata()?;
+        ensure!(sm.file_type().is_socket(), "pinned replacement leaf {sock_name} is not a Unix socket");
+        let sock_id = (sm.dev(), sm.ino());
+        let s_entry = statat(&dir_fd, sock_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (s_entry.st_dev as u64, s_entry.st_ino as u64) == sock_id,
+            "replacement socket replaced during pin open"
+        );
+
+        Ok(Self { parent_fd, dir_leaf, dir_fd, dir_id, sock_name: sock_name.to_owned(), sock_pin, sock_id })
+    }
+
+    pub fn verify_intact(&self) -> Result<()> {
+        let p_entry = statat(&self.parent_fd, &self.dir_leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (p_entry.st_dev as u64, p_entry.st_ino as u64) == self.dir_id,
+            "replacement directory identity changed"
+        );
+        let pin_meta = self.sock_pin.metadata()?;
+        ensure!(
+            (pin_meta.dev(), pin_meta.ino()) == self.sock_id,
+            "pinned replacement socket fd identity changed"
+        );
+        let s_entry = statat(&self.dir_fd, &self.sock_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (s_entry.st_dev as u64, s_entry.st_ino as u64) == self.sock_id,
+            "replacement socket entry changed identity"
+        );
+        Ok(())
+    }
+
+    pub fn unlink_and_rmdir_verified(self) -> Result<()> {
+        self.verify_intact()?;
+        unlinkat(&self.dir_fd, &self.sock_name, AtFlags::empty())?;
+        drop(self.sock_pin);
+        drop(self.dir_fd);
+        let p_entry = statat(&self.parent_fd, &self.dir_leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (p_entry.st_dev as u64, p_entry.st_ino as u64) == self.dir_id,
+            "replacement directory changed identity before rmdir"
+        );
+        unlinkat(&self.parent_fd, &self.dir_leaf, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
 }
 
 /// Configure an owned/borrowed file descriptor into `O_NONBLOCK` mode.

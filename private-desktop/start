@@ -610,7 +610,16 @@ class RegisteredRuns:
                 raise RuntimeError("launch registration peer exited before handshake")
             if scope_unit is not None:
                 peer_rel = read_unified_cgroup(peer_pid, proc_root=proc_root)
-                if Path(peer_rel).name != scope_unit:
+                if scope_unit.startswith("/"):
+                    want_parts = Path(scope_unit).parts
+                    peer_parts = Path(peer_rel).parts
+                    in_scope = (
+                        len(peer_parts) >= len(want_parts)
+                        and peer_parts[: len(want_parts)] == want_parts
+                    )
+                else:
+                    in_scope = Path(peer_rel).name == scope_unit
+                if not in_scope:
                     raise RuntimeError(
                         f"launch registration peer is not inside scope {scope_unit}"
                     )
@@ -648,7 +657,16 @@ class RegisteredRuns:
                 raise RuntimeError("launch registration peer identity changed during handshake")
             if scope_unit is not None:
                 peer_rel_post = read_unified_cgroup(peer_pid, proc_root=proc_root)
-                if Path(peer_rel_post).name != scope_unit:
+                if scope_unit.startswith("/"):
+                    want_parts_p = Path(scope_unit).parts
+                    peer_parts_p = Path(peer_rel_post).parts
+                    in_scope_post = (
+                        len(peer_parts_p) >= len(want_parts_p)
+                        and peer_parts_p[: len(want_parts_p)] == want_parts_p
+                    )
+                else:
+                    in_scope_post = Path(peer_rel_post).name == scope_unit
+                if not in_scope_post:
                     raise RuntimeError(
                         f"launch registration peer left scope {scope_unit} during handshake"
                     )
@@ -1305,38 +1323,56 @@ def _read_elf64_pt_interp(path: str | Path) -> str | None:
     return None
 
 
-def _has_file_capabilities(real_exe: Path) -> bool:
+def _has_file_capabilities(real_exe: Path, *, require_cap_drop: bool = True) -> bool:
     """Inspect `security.capability` on a validated executable file.
-    Distinguishes confirmed absence of file capabilities (`ENODATA` / `ENOATTR` / `EOPNOTSUPP`
-    / `ENOSYS`) from inspection errors (`EACCES`, `EIO`, `EPERM`), raising `RuntimeError` on
-    the latter so capability-bearing binaries never silently bypass capability drop."""
+    Only `ENODATA` / `ENOATTR` / `EOPNOTSUPP` prove absence of file capabilities. If `getxattr`
+    is unavailable or blocked (`ENOSYS`), fall back to `listxattr`; if neither API can establish
+    absence, fail closed when `require_cap_drop=True`."""
+    unavailable_reasons: list[str] = []
     getxattr_fn = getattr(os, "getxattr", None)
     if getxattr_fn is not None:
-        no_attr_codes = {
+        confirmed_absent_codes = {
             errno.ENODATA,
             getattr(errno, "ENOATTR", errno.ENODATA),
             errno.EOPNOTSUPP,
-            errno.ENOSYS,
         }
         try:
             raw_cap = getxattr_fn(real_exe, "security.capability", follow_symlinks=False)
             return bool(raw_cap)
         except OSError as err:
-            if err.errno in no_attr_codes:
+            if err.errno in confirmed_absent_codes:
                 return False
-            raise RuntimeError(
-                f"cannot inspect security.capability xattr on {real_exe}: {err}"
-            ) from err
+            if err.errno == errno.ENOSYS:
+                unavailable_reasons.append(f"getxattr ENOSYS ({err})")
+            else:
+                raise RuntimeError(
+                    f"cannot inspect security.capability xattr on {real_exe}: {err}"
+                ) from err
+    else:
+        unavailable_reasons.append("os.getxattr missing")
+
     listxattr_fn = getattr(os, "listxattr", None)
     if listxattr_fn is not None:
         try:
             return "security.capability" in listxattr_fn(real_exe, follow_symlinks=False)
         except OSError as err:
-            if err.errno in (errno.EOPNOTSUPP, errno.ENOSYS):
+            if err.errno == errno.EOPNOTSUPP:
                 return False
-            raise RuntimeError(
-                f"cannot list xattrs on {real_exe}: {err}"
-            ) from err
+            if err.errno == errno.ENOSYS:
+                unavailable_reasons.append(f"listxattr ENOSYS ({err})")
+            else:
+                raise RuntimeError(
+                    f"cannot list xattrs on {real_exe}: {err}"
+                ) from err
+    else:
+        unavailable_reasons.append("os.listxattr missing")
+
+    detail = ", ".join(unavailable_reasons) or "no xattr inspection API available"
+    if require_cap_drop:
+        raise RuntimeError(
+            f"cannot verify absence of file capabilities on {real_exe} ({detail})"
+        )
+    _diag(f"private desktop: xattr inspection unavailable on {real_exe} ({detail})")
     return False
 
 
@@ -1354,7 +1390,7 @@ def _tablet_sway_argv(
     `--lazy-session`), any capability-inspection or loader-probe failure raises immediately."""
     my_uid = os.getuid() if uid is None else uid
     real_sway = _validate_trusted_executable_file(sway_bin, uid=my_uid, label="sway")
-    has_fscaps = _has_file_capabilities(real_sway)
+    has_fscaps = _has_file_capabilities(real_sway, require_cap_drop=require_cap_drop)
     if has_fscaps:
         try:
             interp_raw = _read_elf64_pt_interp(real_sway)
@@ -1434,6 +1470,7 @@ def serve(
     *,
     app_id: str = "",
     lazy_session: bool = False,
+    memory_capped: bool = False,
     registered_runs: RegisteredRuns | None = None,
     scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
@@ -1516,6 +1553,7 @@ def serve(
                     info["tablet"] = True
                 if lazy_session:
                     info["register_run"] = True
+                    info["memory_capped"] = bool(memory_capped)
                 return json.dumps(info).encode() + b"\n"
             case ["app-env"]:
                 return app_env_payload
@@ -2967,6 +3005,8 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 )
 
         scope_unit: str | None = None
+        verified_scope_rel: str | None = None
+        scope_memory_capped = False
         if scope_boot is not None:
             scope_unit = scope_boot["unit"]
             want_max_b = (
@@ -2974,7 +3014,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 if scope_boot.get("max_bytes") is not None
                 else None
             )
-            _rel, eff_max, eff_swap = verify_scope_limits(
+            verified_scope_rel, eff_max, eff_swap = verify_scope_limits(
                 scope_unit,
                 want_max_b,
                 scope_boot.get("swap_bytes"),
@@ -2982,6 +3022,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 cgroup_root=cgroup_root,
             )
             if want_max_b is not None:
+                scope_memory_capped = True
                 raise_oom_score_adj(300)
                 swap_note = f", memory.swap.max={eff_swap}" if eff_swap is not None else ""
                 _diag(f"private desktop: scope {scope_unit} verified (memory.max={eff_max}{swap_note})")
@@ -3404,8 +3445,9 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                     latch,
                     app_id=app_id,
                     lazy_session=args.lazy_session,
+                    memory_capped=scope_memory_capped,
                     registered_runs=registered_runs,
-                    scope_unit=scope_unit,
+                    scope_unit=verified_scope_rel,
                     proc_root=proc_root,
                     cgroup_root=cgroup_root,
                 )
@@ -3470,7 +3512,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         exclude_pids=infra_pids,
                         exclude_pgids=infra_pids,
                         min_starttime=session_min_starttime,
-                        scope_unit=scope_unit,
+                        scope_unit=verified_scope_rel,
                         cgroup_root=cgroup_root,
                         grace_s=0.8,
                         deadline=min(teardown_deadline, time.monotonic() + 1.8),
@@ -3500,7 +3542,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         runtime,
                         exclude_pids=set(),
                         min_starttime=session_min_starttime,
-                        scope_unit=scope_unit,
+                        scope_unit=verified_scope_rel,
                         cgroup_root=cgroup_root,
                         grace_s=0.2,
                         deadline=min(teardown_deadline, time.monotonic() + 0.8),
