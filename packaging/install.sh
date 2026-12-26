@@ -221,8 +221,19 @@ PY
 
 exec_priv() {
     if [ "$need_sudo" -eq 1 ]; then
+        if [ -n "$tablet_tmp" ]; then
+            # Keep outer shell EXIT cleanup alive across `sudo` in case the interactive password
+            # prompt is aborted before Python starts, while ignoring INT/TERM/HUP in the outer
+            # shell so terminal/group signals are handled solely by `sudo`/Python (never returning
+            # 143 from the outer shell after a committed exit-0 upgrade).
+            trap '' INT TERM HUP
+            sudo "$@"
+            exit $?
+        fi
+        trap - EXIT INT TERM HUP
         exec sudo "$@"
     else
+        trap - EXIT INT TERM HUP
         exec "$@"
     fi
 }
@@ -259,11 +270,10 @@ fi
 
 quoted_cua="$(shell_quote "$prefix/bin/cua")"
 
-# Hand over process + signal ownership via `exec` so signals sent to the installer PID are
+# Hand over process + signal ownership via `exec_priv` so signals sent to the installer PID are
 # handled directly by the transaction (never returning 143 after a committed upgrade), and run
 # directory preparation, `.install.lock`, `0700`-parented staging, backup, publication, and
 # rollback inside ONE consistent privilege context.
-trap - EXIT INT TERM HUP
 exec_priv "$py_bin" -I -B - \
     "$here" \
     "$prefix" \

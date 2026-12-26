@@ -2811,6 +2811,7 @@ def sweep_session_orphans(
                     pass
 
     def _pin_and_verify_orphan(pid: int, ticks: bytes) -> int | None:
+        nonlocal signal_failed, warned_blocked
         key = (pid, ticks)
         if key in confirmed_exited:
             return None
@@ -2837,7 +2838,13 @@ def sweep_session_orphans(
                 os.close(fd)
                 return None
             if real_proc:
-                exited_now, _ = _pidfd_poll_exited(fd, poll_fn=pidfd_poll)
+                exited_now, poll_err = _pidfd_poll_exited(fd, poll_fn=pidfd_poll)
+                if poll_err is not None:
+                    if not warned_blocked:
+                        warned_blocked = True
+                        _log_stderr(f"private desktop: pidfd poll warning: {poll_err}")
+                    if require_pidfd:
+                        signal_failed = True
                 if exited_now:
                     confirmed_exited.add(key)
                     os.close(fd)

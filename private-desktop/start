@@ -2093,8 +2093,6 @@ def _can_use_auto_lazy_scope(
     """Return True when an uncapped `--lazy-session` can establish a dedicated delegated
     per-session `systemd-run --user --scope` unit (`Delegate=yes`, no `MemoryMax`) for
     kernel-enforced cgroup membership tracking."""
-    if os.environ.get("_KMSCUA_TEST_DISABLE_AUTO_SCOPE") == "1":
-        return False
     if proc_root != Path("/proc") or cgroup_root != Path("/sys/fs/cgroup"):
         return False
     try:

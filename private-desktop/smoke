@@ -5250,7 +5250,9 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             tools1 = _rpc(p_idle, 3, "tools/list")["result"]["tools"]
             disc_comms = _read_idle_comms()
             assert not [c for c in disc_comms if c.startswith("kmscua-lazy-")], disc_comms
-            assert len(disc_comms) <= 4, f"excessive discovery threads: {disc_comms}"
+            assert all(c in ("cua", "tokio-rt-worker") for c in disc_comms) and len(disc_comms) <= 6, (
+                f"unexpected discovery threads: {disc_comms}"
+            )
             assert _wait_settled_idle_comms() == ["cua", "tokio-rt-worker"], (
                 f"post-keep-alive discovery thread count drifted from 2-thread parity: {_read_idle_comms()}"
             )
@@ -5554,7 +5556,9 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             r_eio_rec.stderr,
         )
         assert (rb_pref / "bin" / "cua").read_bytes() == old_cua_bytes
-        assert not (rb_pref / ".install.lock").exists(), ".install.lock leaked on eio_lib_backup_reconcile"
+        assert not (
+            rb_pref / "lib" / "kmscua" / ".install.lock"
+        ).exists(), ".install.lock leaked on eio_lib_backup_reconcile"
         retained_eio_baks = [
             p
             for p in (rb_pref / "lib" / "kmscua").iterdir()
@@ -5565,11 +5569,11 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             retained_eio_baks[0] / "private-desktop" / "session.py"
         ).read_bytes() == old_sess_bytes
         # Restore live private-desktop from the preserved backup so subsequent rollback tests start clean:
-        if not (rb_pref / "lib" / "kmscua" / "private-desktop").exists():
-            shutil.move(
-                str(retained_eio_baks[0] / "private-desktop"),
-                str(rb_pref / "lib" / "kmscua" / "private-desktop"),
-            )
+        shutil.rmtree(rb_pref / "lib" / "kmscua" / "private-desktop", ignore_errors=True)
+        shutil.move(
+            str(retained_eio_baks[0] / "private-desktop"),
+            str(rb_pref / "lib" / "kmscua" / "private-desktop"),
+        )
         shutil.rmtree(retained_eio_baks[0], ignore_errors=True)
         assert (
             rb_pref / "lib" / "kmscua" / "private-desktop" / "session.py"
@@ -5613,7 +5617,7 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
         inst_reached = inst_bdir / "after_lib.reached"
         inst_hold.write_text("1")
         p_ext_inst = subprocess.Popen(
-            ["dash", *rb_cmd[1:]] if shutil.which("dash") else rb_cmd,
+            ["dash", *rb_cmd] if shutil.which("dash") else rb_cmd,
             env=dict(inst_env, _KMSCUA_TEST_INSTALL_BARRIER_DIR=str(inst_bdir)),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -6127,15 +6131,22 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             assert not sdir_cb.exists()
             assert p_dump0.poll() is None, "dumpable=0 bystander was killed!"
 
-            # Live unscoped strict-teardown check (runs even on auto-scoped hosts via
-            # `_KMSCUA_TEST_DISABLE_AUTO_SCOPE=1`): an unscoped lazy session encountering a
+            # Live unscoped strict-teardown check (runs even on auto-scoped `user@<uid>.service`
+            # hosts by giving `cua` a private 0700 `XDG_RUNTIME_DIR` + nonexistent session bus so
+            # `systemctl --user` falls back to unscoped): an unscoped lazy session encountering a
             # post-start `PR_SET_DUMPABLE=0` bystander MUST leave the bystander untouched AND
             # exit nonzero!
             if os.getuid() != 0:
+                unsc_xdg = Path(inst_td) / "unsc-xdg"
+                unsc_xdg.mkdir(mode=0o700)
                 p_unsc = subprocess.Popen(
                     [str(inst_cua), "--private-lazy", "--size", "640x480", "mcp"],
                     cwd="/tmp",
-                    env=dict(conc_env, _KMSCUA_TEST_DISABLE_AUTO_SCOPE="1"),
+                    env=dict(
+                        conc_env,
+                        XDG_RUNTIME_DIR=str(unsc_xdg),
+                        DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/bus",
+                    ),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

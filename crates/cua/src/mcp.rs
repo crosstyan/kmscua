@@ -3393,7 +3393,15 @@ where
         };
         let chained = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(first_line.into_bytes()), stdin);
         let reader = JsonRpcInputTracker::new(chained, guard.clone());
-        let running = server.serve((reader, stdout)).await?;
+        let running = match server.serve((reader, stdout)).await {
+            Ok(r) => r,
+            Err(e) => {
+                if guard.shutdown_aborted_writes.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+        };
         let ct = running.cancellation_token();
         let abort_notified = guard.abort_notify.notified();
         tokio::pin!(abort_notified);
