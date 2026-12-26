@@ -1038,7 +1038,7 @@ def try_consume_scope_ack(
             if on_verified is not None:
                 pinned_fd = os.dup(fd)
                 os.set_inheritable(pinned_fd, False)
-                on_verified(unit, verified_cg, marker_id, pinned_fd)
+                on_verified(unit, verified_cg, marker_id, pinned_fd, (outer_dir.dev, outer_dir.ino))
             os.link(
                 marker_name,
                 ack_name,
@@ -1058,18 +1058,48 @@ def cleanup_scope_ack_if_same(
     token: str,
     marker_id: tuple[int, int] | None,
     pinned_fd: int = -1,
+    expected_dir_id: tuple[int, int] | None = None,
 ) -> None:
     try:
-        if marker_id is None or pinned_fd < 0 or not os.path.lexists(norm_dir):
+        if marker_id is None or pinned_fd < 0:
             return
         st = os.fstat(pinned_fd)
         if (st.st_dev, st.st_ino) != marker_id:
             return
         try:
-            outer_dir = open_session_dir(norm_dir, create=False, lock=False)
-        except (OSError, ValueError):
+            lst = os.lstat(norm_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        uid = os.getuid()
+        if not stat.S_ISDIR(lst.st_mode) or lst.st_uid != uid or (lst.st_mode & 0o077) != 0:
+            return
+        if expected_dir_id is not None and (lst.st_dev, lst.st_ino) != expected_dir_id:
             return
         try:
+            outer_dir = open_session_dir(norm_dir, create=False, lock=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except ValueError as err:
+            cause = err.__cause__
+            if isinstance(cause, (FileNotFoundError, NotADirectoryError)):
+                return
+            if isinstance(cause, OSError) and cause.errno == errno.ELOOP:
+                return
+            if isinstance(cause, OSError):
+                raise cause from err
+            msg = str(err)
+            if (
+                "symlink component refused" in msg
+                or "expected a directory" in msg
+                or "non-directory ancestor" in msg
+                or "must be owned by you with mode 0700" in msg
+                or "changed during open" in msg
+            ):
+                return
+            raise
+        try:
+            if expected_dir_id is not None and (outer_dir.dev, outer_dir.ino) != expected_dir_id:
+                return
             _unlink_if_same_id(outer_dir.fd, f".scope-{token}.ack", marker_id)
             _unlink_if_same_id(outer_dir.fd, f".scope-{token}", marker_id)
         finally:

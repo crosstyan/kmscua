@@ -1078,7 +1078,7 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                         }
                         Request::KeyCombo { .. } => {
                             if let Some(kg) = key_gate_bg.lock().unwrap().take() {
-                                kg.received.notify_waiters();
+                                kg.received.notify_one();
                                 let (lock, cv) = &*kg.gate;
                                 let mut done = lock.lock().unwrap();
                                 while !*done {
@@ -1624,7 +1624,9 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
             .with_arguments(json!({"key":"a", "repeat": 100}).as_object().unwrap().clone());
         srv_r3k.call_tool(req, ctx_r3k).await
     });
-    key_gate.received.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), key_gate.received.notified())
+        .await
+        .expect("timed out waiting for first key arrival");
     ct_r3k.cancel();
     key_gate.release();
     assert!(key_fut.await.unwrap().is_err());

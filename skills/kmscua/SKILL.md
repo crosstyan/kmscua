@@ -23,7 +23,7 @@ Pick the host and seat first. Commands run on the host driving the display under
 ```sh
 # Route 2 (cuad-virtual Weston); on bare Route 4 (inside the same xvfb-run shell),
 # use --ozone-platform=x11 --window-position=0,0 --window-size=1280,720
-profile=$(umask 077 && mktemp -d) || exit 1
+profile=$(umask 077 && mktemp -d /tmp/kmscua-browser.XXXXXXXXXX) || exit 1
 [ -n "$profile" ] || exit 1
 [ -d "$profile" ] || exit 1
 env -u CHROME_USER_DATA_DIR dbus-run-session -- /usr/bin/google-chrome-stable \

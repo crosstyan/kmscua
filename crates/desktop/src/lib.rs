@@ -400,23 +400,39 @@ fn guarded_paste_preflights_before_writing_clipboard() {
     .unwrap_err();
     assert!(err_lookup.to_string().contains("cancelled"), "{err_lookup}");
 
+    let clip_dir = tempfile::Builder::new().prefix("cua clip space ").tempdir().unwrap();
+    let ok_path = clip_dir.path().join("positive out.txt");
+    let ok_path_str = ok_path.to_str().unwrap();
+    let ok_args = [ok_path_str];
+    paste_with_lookup_cancellable(
+        &NoopBackend,
+        "wrote-ok",
+        "ctrl+v",
+        &|| false,
+        || Some(("/usr/bin/tee", &ok_args)),
+        || {},
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&ok_path).unwrap(), b"wrote-ok");
+
     let cancel_before_stdin = AtomicBool::new(false);
-    let out_file = tempfile::NamedTempFile::new().unwrap();
-    let out_arg = format!("cat > {}", out_file.path().display());
-    let out_args_vec = ["-c", out_arg.as_str()];
+    let cancel_path = clip_dir.path().join("cancel out.txt");
+    std::fs::write(&cancel_path, b"").unwrap();
+    let cancel_path_str = cancel_path.to_str().unwrap();
+    let cancel_args = [cancel_path_str];
     let err_stdin = paste_with_lookup_cancellable(
         &NoopBackend,
         "must-not-write",
         "ctrl+v",
         &|| cancel_before_stdin.load(Ordering::Acquire),
-        || Some(("/bin/sh", &out_args_vec)),
+        || Some(("/usr/bin/tee", &cancel_args)),
         || {
             cancel_before_stdin.store(true, Ordering::Release);
         },
     )
     .unwrap_err();
     assert!(err_stdin.to_string().contains("cancelled"), "{err_stdin}");
-    assert!(std::fs::read(out_file.path()).unwrap_or_default().is_empty(), "cancelled paste wrote stdin!");
+    assert!(std::fs::read(&cancel_path).unwrap().is_empty(), "cancelled paste wrote stdin!");
 }
 
 fn clipboard() -> Option<(&'static str, &'static [&'static str])> {

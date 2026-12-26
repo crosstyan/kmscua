@@ -1632,6 +1632,135 @@ def check_memory_scope(base_env):
                 else:
                     raise AssertionError("expected marker cleanup PermissionError to propagate")
             assert stage_trace == ["terminate", "cleanup_scope"], stage_trace
+
+            # R5 Nit 1: Secondary marker error is logged on stderr when a primary exception occurs,
+            # and `cleanup_scope_ack_if_same` distinguishes absence/replacement from access errors!
+            err_buf = io.StringIO()
+            hang_bin = Path(parent) / "hang-systemd-bin"
+            hang_bin.mkdir()
+            (hang_bin / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+            (hang_bin / "systemctl").chmod(0o755)
+            (hang_bin / "systemd-run").write_text(
+                f"#!{sys.executable}\n"
+                "import sys, time\n"
+                "if '--help' in sys.argv:\n"
+                "    print('systemd-run --expand-environment=no')\n"
+                "    sys.exit(0)\n"
+                "time.sleep(10)\n"
+            )
+            (hang_bin / "systemd-run").chmod(0o755)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "PATH": f"{hang_bin}:{os.environ.get('PATH', '')}",
+                        "_KMSCUA_TEST_CGROUP_ROOT": str(fake_cg_v2),
+                    },
+                ),
+                mock.patch.object(
+                    _sc_mod,
+                    "try_consume_scope_ack",
+                    side_effect=RuntimeError("primary handshake error"),
+                ),
+                mock.patch.object(
+                    _sc_mod,
+                    "cleanup_scope_ack_if_same",
+                    side_effect=PermissionError("secondary marker EACCES"),
+                ),
+                mock.patch("sys.stderr", err_buf),
+            ):
+                try:
+                    _sc_mod.supervise_scoped_launch(
+                        Path(parent) / "s-primary-and-marker",
+                        "512M",
+                        512 << 20,
+                        None,
+                        None,
+                        latch=sc_latch,
+                    )
+                except RuntimeError as rerr:
+                    assert "primary handshake error" in str(rerr), rerr
+                else:
+                    raise AssertionError("expected primary RuntimeError")
+            assert "secondary marker EACCES" in err_buf.getvalue(), err_buf.getvalue()
+
+            from session import cleanup_scope_ack_if_same
+
+            ack_test_dir = Path(parent) / "ack-clean-dir"
+            ack_test_dir.mkdir(mode=0o700)
+            ack_marker = ack_test_dir / ".scope-0123456789abcdef"
+            ack_marker.write_text('{"pid":1,"unit":"u"}')
+            os.chmod(ack_marker, 0o600)
+            ack_st = ack_marker.stat()
+            ack_m_id = (ack_st.st_dev, ack_st.st_ino)
+            ack_dir_st = ack_test_dir.stat()
+            ack_dir_id = (ack_dir_st.st_dev, ack_dir_st.st_ino)
+
+            # Wrapped ValueError from open_session_dir around an access error MUST raise (not pretend absence)!
+            pfd1 = os.open(ack_marker, os.O_RDONLY | os.O_CLOEXEC)
+            with mock.patch(
+                "session.open_session_dir",
+                side_effect=ValueError("cannot open session directory: Permission denied"),
+            ):
+                try:
+                    cleanup_scope_ack_if_same(
+                        ack_test_dir,
+                        "0123456789abcdef",
+                        ack_m_id,
+                        pinned_fd=pfd1,
+                        expected_dir_id=ack_dir_id,
+                    )
+                except ValueError as verr:
+                    assert "cannot open session directory" in str(verr), verr
+                else:
+                    raise AssertionError("expected wrapped open_session_dir access error to raise")
+
+            # Real chmod 0o000 on the session directory raises PermissionError and closes pinned_fd!
+            pfd2 = os.open(ack_marker, os.O_RDONLY | os.O_CLOEXEC)
+            os.chmod(ack_test_dir, 0o000)
+            try:
+                try:
+                    cleanup_scope_ack_if_same(
+                        ack_test_dir,
+                        "0123456789abcdef",
+                        ack_m_id,
+                        pinned_fd=pfd2,
+                        expected_dir_id=ack_dir_id,
+                    )
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("expected chmod 000 session dir to raise PermissionError")
+            finally:
+                os.chmod(ack_test_dir, 0o700)
+
+            # Replaced directory (different inode) returns cleanly without unlinking replacement files!
+            moved_ack_dir = Path(parent) / "ack-clean-moved"
+            os.rename(ack_test_dir, moved_ack_dir)
+            ack_test_dir.mkdir(mode=0o700)
+            rep_file = ack_test_dir / ".scope-0123456789abcdef"
+            rep_file.write_text("keep-replacement")
+            os.chmod(rep_file, 0o600)
+            pfd3 = os.open(moved_ack_dir / ".scope-0123456789abcdef", os.O_RDONLY | os.O_CLOEXEC)
+            cleanup_scope_ack_if_same(
+                ack_test_dir,
+                "0123456789abcdef",
+                ack_m_id,
+                pinned_fd=pfd3,
+                expected_dir_id=ack_dir_id,
+            )
+            assert rep_file.read_text() == "keep-replacement"
+            shutil.rmtree(ack_test_dir)
+            # Genuine absence returns cleanly!
+            pfd4 = os.open(moved_ack_dir / ".scope-0123456789abcdef", os.O_RDONLY | os.O_CLOEXEC)
+            cleanup_scope_ack_if_same(
+                ack_test_dir,
+                "0123456789abcdef",
+                ack_m_id,
+                pinned_fd=pfd4,
+                expected_dir_id=ack_dir_id,
+            )
+            shutil.rmtree(moved_ack_dir)
         finally:
             sc_latch.close()
 

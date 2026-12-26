@@ -44,7 +44,7 @@ codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" --env KMSCUA_SOCK
 Because `seat-kmscua` shares the Unix user's `$HOME`, launching Chrome or Chromium without a dedicated `--user-data-dir` forwards URLs to an existing `seat0` browser via `SingletonSocket` (and over SSH `XDG_SESSION_TYPE=tty` prevents automatic Wayland selection). Allocate one `0700` profile directory per independent browser session and isolate its session bus with `dbus-run-session --`:
 
 ```sh
-profile=$(umask 077 && mktemp -d) || exit 1
+profile=$(umask 077 && mktemp -d /tmp/kmscua-browser.XXXXXXXXXX) || exit 1
 [ -n "$profile" ] || exit 1
 [ -d "$profile" ] || exit 1
 env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u CHROME_USER_DATA_DIR \

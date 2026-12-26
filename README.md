@@ -94,7 +94,7 @@ codex mcp add x11-browser -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u WAYLA
     -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET -u CHROME_USER_DATA_DIR \
     xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
     sh -ceu '
-      profile=$(umask 077 && mktemp -d) || exit 1
+      profile=$(umask 077 && mktemp -d /tmp/kmscua-browser.XXXXXXXXXX) || exit 1
       [ -n "$profile" ] || exit 1
       [ -d "$profile" ] || exit 1
       dbus-run-session -- /usr/bin/google-chrome-stable --ozone-platform=x11 \
