@@ -249,6 +249,8 @@ pub struct CuaServer {
     pub(crate) last_raw_before_observation: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
     pub(crate) post_observation_barrier: Arc<Mutex<Option<SpawnedButtonBarrier>>>,
+    #[cfg(test)]
+    pub(crate) partial_line_notify: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
@@ -1600,6 +1602,8 @@ impl CuaServer {
             last_raw_before_observation: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             post_observation_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            partial_line_notify: Arc::new(Mutex::new(None)),
             dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
@@ -2418,12 +2422,18 @@ where
     let shutdown_tx = server.shutdown_tx.clone();
     let mut shutdown_rx = server.shutdown_rx.clone();
 
-    let transport_guard = Arc::new(LazyTransportGuard::new(
+    #[allow(unused_mut)]
+    let mut guard_init = LazyTransportGuard::new(
         shutdown_signaled.clone(),
         shutdown_tx.clone(),
         lazy.clone(),
         backend.clone(),
-    ));
+    );
+    #[cfg(test)]
+    {
+        guard_init.partial_line_notify = server.partial_line_notify.lock().unwrap().clone();
+    }
+    let transport_guard = Arc::new(guard_init);
     server.transport_guard = Some(transport_guard.clone());
 
     let result = {
@@ -2564,6 +2574,8 @@ struct LazyTransportGuard {
     abort_writes: std::sync::atomic::AtomicBool,
     shutdown_aborted_writes: std::sync::atomic::AtomicBool,
     blocked_writer_waker: Mutex<Option<std::task::Waker>>,
+    #[cfg(test)]
+    partial_line_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl LazyTransportGuard {
@@ -2598,6 +2610,8 @@ impl LazyTransportGuard {
             abort_writes: std::sync::atomic::AtomicBool::new(false),
             shutdown_aborted_writes: std::sync::atomic::AtomicBool::new(false),
             blocked_writer_waker: Mutex::new(None),
+            #[cfg(test)]
+            partial_line_notify: None,
         }
     }
 
@@ -2943,7 +2957,15 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for AtomicLineJsonRpc
         loop {
             let mut rbuf = tokio::io::ReadBuf::new(&mut scratch);
             match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Pending => {
+                    #[cfg(test)]
+                    if !this.pending_line.is_empty() {
+                        if let Some(n) = this.guard.as_ref().and_then(|g| g.partial_line_notify.as_ref()) {
+                            n.notify_one();
+                        }
+                    }
+                    return std::task::Poll::Pending;
+                }
                 std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
                 std::task::Poll::Ready(Ok(())) => {
                     let chunk = rbuf.filled();
@@ -2993,7 +3015,7 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for AtomicLineJsonRpc
     }
 }
 
-const MAX_TRACKED_JSONRPC_ID_BYTES: usize = 4 << 20;
+const MAX_TRACKED_JSONRPC_ID_BYTES: usize = MAX_JSONRPC_INPUT_LINE_BYTES;
 
 #[derive(Default)]
 struct ResponseIdScanner {
@@ -3542,19 +3564,67 @@ async fn serve(server: CuaServer) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn read_preflight_line_bounded<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if oversized {
+                return Ok(Some("\x00oversized_jsonrpc_line".to_owned()));
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(
+                String::from_utf8(buf).unwrap_or_else(|_| "\x00invalid_utf8_jsonrpc_line".to_owned()),
+            ));
+        }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if buf.len() + nl_pos <= max_bytes {
+                    buf.extend_from_slice(&avail[..=nl_pos]);
+                } else {
+                    buf.clear();
+                    oversized = true;
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if oversized {
+                return Ok(Some("\x00oversized_jsonrpc_line\n".to_owned()));
+            }
+            return Ok(Some(
+                String::from_utf8(buf).unwrap_or_else(|_| "\x00invalid_utf8_jsonrpc_line\n".to_owned()),
+            ));
+        }
+        let len = avail.len();
+        if !oversized {
+            if buf.len() + len <= max_bytes {
+                buf.extend_from_slice(avail);
+            } else {
+                buf.clear();
+                oversized = true;
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 async fn preflight_initialize<R, W>(reader: &mut R, writer: &mut W) -> anyhow::Result<Option<String>>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(line) = read_preflight_line_bounded(reader, MAX_JSONRPC_INPUT_LINE_BYTES).await? else {
             return Ok(None);
-        }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -4303,93 +4373,47 @@ mod preflight_tests {
                 .unwrap()
                 .expect("forced signal shutdown should exit cleanly");
 
-            // 9. R5 Blocker #3: Gated two-request concurrent reply vs partial buffered request:
-            // Hold Request A (`id: 10`) inside `call_tool` (`pre_observation_barrier`), feed ONLY
-            // the prefix of valid Request B (`id: 11`, `tools/list`, no `\n`), wait until the
-            // reader consumes B's prefix and parks `Pending`, release Request A and read A's
-            // complete `"id": 10` reply (forcing `rmcp` to cancel its in-flight `receive()`!),
-            // then send B's suffix + `\n` + EOF -> both valid IDs succeed with zero `-32700` parse
-            // error and clean EOF!
-            struct SplitPrefixReader {
-                stage0: Vec<u8>,
-                pos0: usize,
-                prefix_consumed: Arc<tokio::sync::Notify>,
-                notified_prefix: bool,
-                suffix_rx: tokio::sync::oneshot::Receiver<Vec<u8>>,
-                stage1: Option<Vec<u8>>,
-                pos1: usize,
-            }
-            impl AsyncRead for SplitPrefixReader {
-                fn poll_read(
-                    mut self: std::pin::Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                    buf: &mut ReadBuf<'_>,
-                ) -> std::task::Poll<std::io::Result<()>> {
-                    if self.pos0 < self.stage0.len() {
-                        let n = buf.remaining().min(self.stage0.len() - self.pos0);
-                        buf.put_slice(&self.stage0[self.pos0..self.pos0 + n]);
-                        self.pos0 += n;
-                        return std::task::Poll::Ready(Ok(()));
-                    }
-                    if !self.notified_prefix {
-                        self.notified_prefix = true;
-                        self.prefix_consumed.notify_one();
-                    }
-                    if self.stage1.is_none() {
-                        match std::pin::Pin::new(&mut self.suffix_rx).poll(cx) {
-                            std::task::Poll::Pending => return std::task::Poll::Pending,
-                            std::task::Poll::Ready(Ok(bytes)) => self.stage1 = Some(bytes),
-                            std::task::Poll::Ready(Err(_)) => self.stage1 = Some(Vec::new()),
-                        }
-                    }
-                    let s1 = self.stage1.as_ref().unwrap();
-                    if self.pos1 < s1.len() {
-                        let n = buf.remaining().min(s1.len() - self.pos1);
-                        buf.put_slice(&s1[self.pos1..self.pos1 + n]);
-                        self.pos1 += n;
-                        return std::task::Poll::Ready(Ok(()));
-                    }
-                    std::task::Poll::Ready(Ok(()))
-                }
-            }
-
+            // 9. R5 Blocker #3 + R6 Nit #3: Gated two-request concurrent reply vs partial buffered
+            // request: hold Request A (`id: 10`) inside `call_tool` (`pre_observation_barrier`),
+            // ONLY THEN send Request B's prefix (`id: 11`, `tools/list`, no `\n`), wait for
+            // `partial_line_notify` directly from inside `AtomicLineJsonRpcReader::poll_read`,
+            // release Request A and read A's complete `"id": 10` reply (forcing `rmcp` to cancel
+            // its in-flight `receive()`!), then send B's suffix + `\n` + EOF -> both valid IDs
+            // succeed with zero `-32700` parse error and clean EOF!
             let (lz_split, pol_split) = make_lazy();
             let sv_split = super::CuaServer::new_lazy(lz_split, pol_split, 320, false);
             let pre_ent_sp = Arc::new(tokio::sync::Notify::new());
             let pre_res_sp = Arc::new(tokio::sync::Notify::new());
             *sv_split.pre_observation_barrier.lock().unwrap() =
                 Some(super::SpawnedButtonBarrier { entered: pre_ent_sp.clone(), resume: pre_res_sp.clone() });
-            let prefix_consumed = Arc::new(tokio::sync::Notify::new());
-            let (suffix_tx, suffix_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+            let partial_in_reader = Arc::new(tokio::sync::Notify::new());
+            *sv_split.partial_line_notify.lock().unwrap() = Some(partial_in_reader.clone());
+            let (mut cli_split_in, srv_split_in) = tokio::io::duplex(65536);
             let (srv_split_out, cli_split_out) = tokio::io::duplex(65536);
-            let stage0 = concat!(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sp\",\"version\":\"1\"}}}\n",
-                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
-                "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_hold_probe\",\"arguments\":{}}}\n",
-                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/",
-            )
-            .as_bytes()
-            .to_vec();
-            let pc_clone = prefix_consumed.clone();
             let sv_split_drv = sv_split.clone();
             let drv_split = tokio::spawn(async move {
                 super::serve_stdio_lazy_with_server(
                     sv_split_drv,
-                    SplitPrefixReader {
-                        stage0,
-                        pos0: 0,
-                        prefix_consumed: pc_clone,
-                        notified_prefix: false,
-                        suffix_rx,
-                        stage1: None,
-                        pos1: 0,
-                    },
+                    srv_split_in,
                     srv_split_out,
                     Duration::from_secs(3),
                     Duration::from_secs(3),
                 )
                 .await
             });
+
+            cli_split_in
+                .write_all(
+                    concat!(
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sp\",\"version\":\"1\"}}}\n",
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+                        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_hold_probe\",\"arguments\":{}}}\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            cli_split_in.flush().await.unwrap();
 
             let mut out_lines = tokio::io::BufReader::new(cli_split_out);
             use tokio::io::AsyncBufReadExt;
@@ -4404,9 +4428,14 @@ mod preflight_tests {
             tokio::time::timeout(Duration::from_secs(1), pre_ent_sp.notified())
                 .await
                 .expect("Request A never reached pre_observation_barrier");
-            tokio::time::timeout(Duration::from_secs(1), prefix_consumed.notified())
+
+            // Send Request B's partial prefix ONLY AFTER Request A is held, and wait until
+            // `AtomicLineJsonRpcReader` itself acknowledges holding the partial line!
+            cli_split_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/").await.unwrap();
+            cli_split_in.flush().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), partial_in_reader.notified())
                 .await
-                .expect("reader never consumed Request B's partial prefix while A was held");
+                .expect("AtomicLineJsonRpcReader never acknowledged Request B's partial prefix");
 
             // Release Request A while Request B's prefix is buffered inside `AtomicLineJsonRpcReader`!
             *sv_split.pre_observation_barrier.lock().unwrap() = None;
@@ -4421,7 +4450,9 @@ mod preflight_tests {
             assert_eq!(v2["id"], 10, "expected Request A id=10 reply, got: {v2}");
 
             // Now complete Request B + EOF!
-            suffix_tx.send(b"list\",\"params\":{}}\n".to_vec()).unwrap();
+            cli_split_in.write_all(b"list\",\"params\":{}}\n").await.unwrap();
+            cli_split_in.flush().await.unwrap();
+            drop(cli_split_in);
             let mut l3 = String::new();
             tokio::time::timeout(Duration::from_secs(1), out_lines.read_line(&mut l3))
                 .await
@@ -4439,6 +4470,87 @@ mod preflight_tests {
                 .expect("split-request driver hung at EOF!")
                 .unwrap()
                 .expect("split-request driver failed clean EOF drain!");
+
+            // 10. R6 SF1 + R6 Nit #1:
+            // (a) Oversized >8 MiB first line at preflight is bounded, emits a `-32700` parse
+            // error, and recovers cleanly on the next valid `initialize` + post-init request;
+            // (b) A >4 MiB (`4.2 MiB`) string request ID accepted by `AtomicLineJsonRpcReader` is
+            // retired by `ResponseIdScanner` on flush so clean EOF succeeds!
+            let (mut cli_big_in, srv_big_in) = tokio::io::duplex(256 * 1024);
+            let (srv_big_out, cli_big_out) = tokio::io::duplex(256 * 1024);
+            let (lz_big_e2e, pol_big_e2e) = make_lazy();
+            let drv_big_e2e = tokio::spawn(async move {
+                super::serve_stdio_lazy_with_io_and_budgets(
+                    srv_big_in,
+                    srv_big_out,
+                    lz_big_e2e,
+                    pol_big_e2e,
+                    Some(320),
+                    false,
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                )
+                .await
+            });
+
+            let id_over_4mib = "I".repeat((4 << 20) + 131_072);
+            let req_over_4mib = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"{id_over_4mib}\",\"method\":\"tools/list\",\"params\":{{}}}}\n"
+            );
+            let writer_task = tokio::spawn(async move {
+                // Stream >8 MiB oversized preflight line in 64 KiB chunks without allocating >64 KiB at once:
+                let chunk_x = vec![b'X'; 65536];
+                for _ in 0..130 {
+                    cli_big_in.write_all(&chunk_x).await.unwrap();
+                }
+                cli_big_in.write_all(b"\n").await.unwrap();
+                cli_big_in
+                    .write_all(
+                        concat!(
+                            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bigid\",\"version\":\"1\"}}}\n",
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                cli_big_in.write_all(req_over_4mib.as_bytes()).await.unwrap();
+                cli_big_in.flush().await.unwrap();
+                drop(cli_big_in);
+            });
+
+            let mut big_out_lines = tokio::io::BufReader::new(cli_big_out);
+            let mut bl1 = String::new();
+            tokio::time::timeout(Duration::from_secs(3), big_out_lines.read_line(&mut bl1))
+                .await
+                .expect("oversized preflight parse error never arrived")
+                .unwrap();
+            let bv1: serde_json::Value = serde_json::from_str(bl1.trim()).unwrap();
+            assert_eq!(bv1["error"]["code"], -32700, "expected -32700 on oversized preflight line: {bv1}");
+
+            let mut bl2 = String::new();
+            tokio::time::timeout(Duration::from_secs(2), big_out_lines.read_line(&mut bl2))
+                .await
+                .expect("post-oversized initialize reply never arrived")
+                .unwrap();
+            let bv2: serde_json::Value = serde_json::from_str(bl2.trim()).unwrap();
+            assert_eq!(bv2["id"], 1, "expected recovery initialize reply id=1: {bv2}");
+
+            let mut bl3 = String::new();
+            tokio::time::timeout(Duration::from_secs(3), big_out_lines.read_line(&mut bl3))
+                .await
+                .expect(">4 MiB ID tools/list reply never arrived")
+                .unwrap();
+            let bv3: serde_json::Value = serde_json::from_str(bl3.trim()).unwrap();
+            assert_eq!(bv3["id"].as_str().map(str::len), Some(id_over_4mib.len()));
+            assert!(bv3["result"]["tools"].is_array());
+
+            writer_task.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), drv_big_e2e)
+                .await
+                .expect(">4 MiB ID driver hung at EOF")
+                .unwrap()
+                .expect(">4 MiB ID was not retired by ResponseIdScanner on flush!");
         }
     }
 

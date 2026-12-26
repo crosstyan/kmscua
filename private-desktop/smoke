@@ -4461,7 +4461,9 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                     b1_sigs.append((pid_v, int(sig_v)))
                     if sig_v == signal.SIGTERM:
                         pdb = fake_proc_b1 / str(pid_v)
-                        if (pdb / "environ").exists():
+                        # R6 Nit #2: Keep `environ` readable (`0600`) for `dir_stat_eio` so the
+                        # one-shot directory-stat `EIO` is strictly isolated from `environ` EACCES!
+                        if fault_kind != "dir_stat_eio" and (pdb / "environ").exists():
                             os.chmod(pdb / "environ", 0o000)
                         if sum(1 for _, s in b1_sigs if s == int(signal.SIGTERM)) >= 2:
                             inject_now = True
@@ -4539,6 +4541,8 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                     assert ok_b1 is False, (
                         f"expected strict sweep False under {fault_kind}, got True!"
                     )
+                    if fault_kind == "dir_stat_eio":
+                        assert dir_stat_fired, "one-shot dir_stat_eio fault never fired!"
                     killed_b1 = sorted(
                         pid_v for pid_v, s_v in b1_sigs if s_v == int(signal.SIGKILL)
                     )
@@ -5816,18 +5820,87 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             (fake_repo / "target" / "release" / "cuad").write_bytes(b"#!/bin/sh\necho NEW_CUAD\n")
             (fake_repo / "target" / "release" / "cuad").chmod(0o755)
 
+            acct_state = priv_root / "acct-state"
+            acct_state.mkdir(mode=0o755)
+            acct_calls_log = acct_state / "calls.log"
+            acct_group_flag = acct_state / "group_kmscua"
+            acct_members_file = acct_state / "members.txt"
+
+            def _reset_acct_state(*, group_present: bool, member_present: bool) -> None:
+                acct_calls_log.write_text("")
+                if group_present:
+                    acct_group_flag.write_text("1\n")
+                else:
+                    acct_group_flag.unlink(missing_ok=True)
+                acct_members_file.write_text("kmscua\n" if member_present else "users\n")
+
+            _reset_acct_state(group_present=True, member_present=False)
+
             fake_sys_bin = priv_root / "sys-bin"
             fake_sys_bin.mkdir(mode=0o755)
-            for stub_tool in ("git", "cargo", "getent", "groupadd", "usermod"):
+            for stub_tool in ("git", "cargo"):
                 sp = fake_sys_bin / stub_tool
                 sp.write_text("#!/bin/sh\nexit 0\n")
                 sp.chmod(0o755)
+            (fake_sys_bin / "getent").write_text(
+                "#!/bin/sh\n"
+                f'echo "getent $*" >> {str(acct_calls_log)!r}\n'
+                f'if [ "${{1:-}}" = "group" ] && [ "${{2:-}}" = "kmscua" ]; then\n'
+                f'  [ -f {str(acct_group_flag)!r} ] && exit 0 || exit 2\n'
+                "fi\n"
+                'exec /usr/bin/getent "$@"\n'
+            )
+            (fake_sys_bin / "getent").chmod(0o755)
+            (fake_sys_bin / "groupadd").write_text(
+                "#!/bin/sh\n"
+                f'echo "groupadd $*" >> {str(acct_calls_log)!r}\n'
+                f'echo 1 > {str(acct_group_flag)!r}\n'
+                "exit 0\n"
+            )
+            (fake_sys_bin / "groupadd").chmod(0o755)
+            (fake_sys_bin / "groupdel").write_text(
+                "#!/bin/sh\n"
+                f'echo "groupdel $*" >> {str(acct_calls_log)!r}\n'
+                f'rm -f {str(acct_group_flag)!r}\n'
+                "exit 0\n"
+            )
+            (fake_sys_bin / "groupdel").chmod(0o755)
+            (fake_sys_bin / "id").write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = "-Gn" ]; then\n'
+                f'  echo "id $*" >> {str(acct_calls_log)!r}\n'
+                f'  tr "\\n" " " < {str(acct_members_file)!r}; echo\n'
+                "  exit 0\n"
+                "fi\n"
+                'exec /usr/bin/id "$@"\n'
+            )
+            (fake_sys_bin / "id").chmod(0o755)
+            (fake_sys_bin / "usermod").write_text(
+                "#!/bin/sh\n"
+                f'echo "usermod $*" >> {str(acct_calls_log)!r}\n'
+                f'echo kmscua >> {str(acct_members_file)!r}\n'
+                "exit 0\n"
+            )
+            (fake_sys_bin / "usermod").chmod(0o755)
             systemctl_stub = fake_sys_bin / "systemctl"
             systemctl_stub.write_text(
                 "#!/bin/sh\n"
-                'if [ "${_TEST_FAIL_SYSTEMCTL_ENABLE:-0}" = "1" ] && [ "${1:-}" = "enable" ]; then\n'
-                "  echo 'injected systemctl enable failure' >&2\n"
-                "  exit 1\n"
+                f'echo "systemctl $*" >> {str(acct_calls_log)!r}\n'
+                'wants_l="/etc/systemd/system/multi-user.target.wants/cuad.service"\n'
+                'if [ "${1:-}" = "is-enabled" ]; then\n'
+                '  [ -L "$wants_l" ] && exit 0 || exit 1\n'
+                "fi\n"
+                'if [ "${1:-}" = "disable" ]; then\n'
+                '  rm -f "$wants_l"\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "enable" ]; then\n'
+                '  mkdir -p "/etc/systemd/system/multi-user.target.wants"\n'
+                '  ln -sfn "/etc/systemd/system/cuad.service" "$wants_l"\n'
+                '  if [ "${_TEST_FAIL_SYSTEMCTL_ENABLE:-0}" = "1" ]; then\n'
+                "    echo 'injected systemctl enable --now start failure' >&2\n"
+                "    exit 1\n"
+                "  fi\n"
                 "fi\n"
                 "exit 0\n"
             )
@@ -5925,7 +5998,51 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                     ]
                     assert left_p == [], f"privileged rollback ({ctx_label}) leaked {left_p} in {check_pd}"
 
+            # R6 Blocker #1: Lock contention on `.install.lock` MUST fail before ANY account
+            # inspection/mutation (`getent`/`groupadd`/`usermod` call log empty, membership unchanged)!
+            _reset_acct_state(group_present=False, member_present=False)
+            held_lock = fake_local / "lib" / "kmscua" / ".install.lock"
+            held_lock.mkdir(mode=0o700)
+            try:
+                lock_env = dict(
+                    os.environ,
+                    PATH=f"{fake_sys_bin}:{os.environ.get('PATH', '')}",
+                )
+                lock_env.pop("KMSCUA_PREBUILT_CUA", None)
+                lock_env.pop("SUDO_USER", None)
+                r_locked = subprocess.run(
+                    [
+                        unshare_bin,
+                        "-rm",
+                        "sh",
+                        "-c",
+                        ns_script,
+                        "sh",
+                        str(fake_usr),
+                        str(fake_local),
+                        str(fake_repo / "packaging" / "install.sh"),
+                        str(fake_etc),
+                    ],
+                    env=lock_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                assert r_locked.returncode != 0 and "lock held" in r_locked.stderr, (
+                    r_locked.returncode,
+                    r_locked.stderr,
+                )
+                assert acct_calls_log.read_text() == "", (
+                    f"contended install ran account/systemd commands: {acct_calls_log.read_text()!r}"
+                )
+                assert "kmscua" not in acct_members_file.read_text().split()
+                assert not acct_group_flag.exists()
+            finally:
+                held_lock.rmdir()
+            _assert_priv_restored("lock_contention")
+
             for priv_stage in ("after_cuad", "sigterm_before_cuad", "after_systemd_files"):
+                _reset_acct_state(group_present=True, member_present=False)
                 priv_env = dict(
                     os.environ,
                     PATH=f"{fake_sys_bin}:{os.environ.get('PATH', '')}",
@@ -5962,10 +6079,28 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                         r_priv.returncode != 0
                         and f"injected test failure {priv_stage}" in r_priv.stderr
                     ), (priv_stage, r_priv.returncode, r_priv.stderr)
+                assert "kmscua" not in acct_members_file.read_text().split(), (
+                    f"failed install ({priv_stage}) granted kmscua group membership!"
+                )
                 _assert_priv_restored(priv_stage)
 
-            # R5 Blocker #1a: Failing `systemctl enable --now cuad.service` rolls back binaries,
-            # helpers, `cuad.service`, AND `owner.conf` together!
+            # R5 Blocker #1a + R6 Blockers #1 & #2 + R6 SF2:
+            # Failing `systemctl enable --now cuad.service` AFTER `enable` created
+            # `multi-user.target.wants/cuad.service`:
+            # 1) Previously disabled unit: removes newly created wants link, preserves exact
+            #    original inode/UID/GID/mode (0640 on owner.conf!), rolls back newly created group,
+            #    and never calls `usermod`;
+            # 2) Previously enabled unit: preserves pre-existing wants link and pre-existing group
+            #    while restoring files and leaving user membership unchanged;
+            # 3) Fresh install (no prior unit/owner/binaries/helpers): removes newly created unit,
+            #    owner.conf, wants link (no dangling symlink!), binaries, helpers, and group!
+            wants_host_p = fake_etc / "systemd" / "system" / "multi-user.target.wants" / "cuad.service"
+            unit_host_p = fake_etc / "systemd" / "system" / "cuad.service"
+            owner_host_p = fake_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf"
+            owner_host_p.chmod(0o640)
+            orig_unit_st = unit_host_p.lstat()
+            orig_owner_st = owner_host_p.lstat()
+
             en_env = dict(
                 os.environ,
                 PATH=f"{fake_sys_bin}:{os.environ.get('PATH', '')}",
@@ -5973,7 +6108,11 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             )
             en_env.pop("KMSCUA_PREBUILT_CUA", None)
             en_env.pop("SUDO_USER", None)
-            r_en_fail = subprocess.run(
+
+            # Case 1: Previously disabled + group absent:
+            _reset_acct_state(group_present=False, member_present=False)
+            assert not os.path.lexists(wants_host_p)
+            r_en_dis = subprocess.run(
                 [
                     unshare_bin,
                     "-rm",
@@ -5991,8 +6130,114 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 text=True,
                 timeout=20,
             )
-            assert r_en_fail.returncode != 0, (r_en_fail.returncode, r_en_fail.stderr)
-            _assert_priv_restored("systemctl_enable_failure")
+            assert (
+                r_en_dis.returncode != 0
+                and "injected systemctl enable --now start failure" in r_en_dis.stderr
+            ), (r_en_dis.returncode, r_en_dis.stderr)
+            _assert_priv_restored("systemctl_enable_failure_prev_disabled")
+            assert not os.path.lexists(wants_host_p), (
+                "previously disabled unit remained enabled after failed enable --now!"
+            )
+            assert not acct_group_flag.exists(), "newly created kmscua group was not rolled back!"
+            assert "kmscua" not in acct_members_file.read_text().split()
+            rest_unit_st = unit_host_p.lstat()
+            rest_owner_st = owner_host_p.lstat()
+            assert (
+                rest_unit_st.st_ino == orig_unit_st.st_ino
+                and rest_unit_st.st_uid == orig_unit_st.st_uid
+                and rest_unit_st.st_gid == orig_unit_st.st_gid
+                and (rest_unit_st.st_mode & 0o7777) == 0o644
+            ), rest_unit_st
+            assert (
+                rest_owner_st.st_ino == orig_owner_st.st_ino
+                and rest_owner_st.st_uid == orig_owner_st.st_uid
+                and rest_owner_st.st_gid == orig_owner_st.st_gid
+                and (rest_owner_st.st_mode & 0o7777) == 0o640
+            ), rest_owner_st
+
+            # Case 2: Previously enabled + group & membership already present:
+            wants_host_p.parent.mkdir(parents=True, exist_ok=True)
+            wants_host_p.symlink_to("/etc/systemd/system/cuad.service")
+            _reset_acct_state(group_present=True, member_present=True)
+            try:
+                r_en_prev = subprocess.run(
+                    [
+                        unshare_bin,
+                        "-rm",
+                        "sh",
+                        "-c",
+                        ns_script,
+                        "sh",
+                        str(fake_usr),
+                        str(fake_local),
+                        str(fake_repo / "packaging" / "install.sh"),
+                        str(fake_etc),
+                    ],
+                    env=en_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                assert (
+                    r_en_prev.returncode != 0
+                    and "injected systemctl enable --now start failure" in r_en_prev.stderr
+                ), (r_en_prev.returncode, r_en_prev.stderr)
+                _assert_priv_restored("systemctl_enable_failure_prev_enabled")
+                assert wants_host_p.is_symlink(), (
+                    "pre-existing cuad.service enablement link was lost on rollback!"
+                )
+                assert acct_group_flag.exists()
+                assert "kmscua" in acct_members_file.read_text().split()
+                assert "usermod" not in acct_calls_log.read_text()
+            finally:
+                wants_host_p.unlink(missing_ok=True)
+                owner_host_p.chmod(0o644)
+
+            # Case 3: Fresh install (no prior unit, owner.conf, binaries, or helpers):
+            fresh_local = priv_root / "fresh-local"
+            fresh_local.mkdir(mode=0o755)
+            (fresh_local / ".kmscua-test-fixture").write_text("1\n")
+            fresh_etc = priv_root / "fresh-etc"
+            (fresh_etc / "systemd" / "system").mkdir(parents=True, mode=0o755)
+            for etc_f in ("passwd", "group", "ld.so.cache"):
+                src_ef = Path("/etc") / etc_f
+                if src_ef.is_file():
+                    shutil.copy2(src_ef, fresh_etc / etc_f)
+            _reset_acct_state(group_present=False, member_present=False)
+            r_en_fresh = subprocess.run(
+                [
+                    unshare_bin,
+                    "-rm",
+                    "sh",
+                    "-c",
+                    ns_script,
+                    "sh",
+                    str(fake_usr),
+                    str(fresh_local),
+                    str(fake_repo / "packaging" / "install.sh"),
+                    str(fresh_etc),
+                ],
+                env=en_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert (
+                r_en_fresh.returncode != 0
+                and "injected systemctl enable --now start failure" in r_en_fresh.stderr
+            ), (r_en_fresh.returncode, r_en_fresh.stderr)
+            assert not os.path.lexists(fresh_local / "bin" / "cua")
+            assert not os.path.lexists(fresh_local / "bin" / "cuad")
+            assert not os.path.lexists(fresh_local / "lib" / "kmscua" / "private-desktop")
+            assert not os.path.lexists(fresh_etc / "systemd" / "system" / "cuad.service")
+            assert not os.path.lexists(
+                fresh_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf"
+            )
+            assert not os.path.lexists(
+                fresh_etc / "systemd" / "system" / "multi-user.target.wants" / "cuad.service"
+            ), "fresh install failure left dangling multi-user.target.wants/cuad.service link!"
+            assert not acct_group_flag.exists()
+            assert "kmscua" not in acct_members_file.read_text().split()
 
             # R5 Blocker #1b: Symlinked `cuad.service` OR symlinked `owner.conf` pointing to a
             # mode-0666 sentinel (simulating `/dev/null` mask or linked unit) is refused BEFORE

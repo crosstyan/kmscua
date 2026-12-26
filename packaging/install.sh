@@ -403,6 +403,7 @@ systemd_dir = "/etc/systemd/system"
 systemd_unit_dst = "/etc/systemd/system/cuad.service"
 systemd_dropin_dir = "/etc/systemd/system/cuad.service.d"
 systemd_owner_dst = "/etc/systemd/system/cuad.service.d/owner.conf"
+systemd_wants_link = "/etc/systemd/system/multi-user.target.wants/cuad.service"
 
 
 def _validate_systemd_destinations() -> None:
@@ -469,6 +470,37 @@ def _stage_exclusive_copy(src: str, dst: str, mode: int) -> None:
     with open(src, "rb") as sf:
         data = sf.read()
     _stage_exclusive_regular_bytes(dst, data, mode)
+
+
+def _backup_regular_preserve_metadata(src: str, dst: str, expected_st) -> None:
+    """Back up a verified regular non-symlink file into its same-filesystem `0700` work dir via
+    no-follow hard link (preserving original inode, UID, GID, mode, ACLs, and xattrs), falling
+    back to metadata-preserving copy only on cross-device file bind mounts (`EXDEV`)."""
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except OSError as err:
+        if err.errno != errno.EXDEV:
+            raise
+        _stage_exclusive_copy(src, dst, expected_st.st_mode & 0o7777)
+        os.chown(dst, expected_st.st_uid, expected_st.st_gid, follow_symlinks=False)
+        os.chmod(dst, expected_st.st_mode & 0o7777)
+        st_b = _lstat_or_none(dst)
+        if (
+            st_b is None
+            or not stat.S_ISREG(st_b.st_mode)
+            or st_b.st_uid != expected_st.st_uid
+            or st_b.st_gid != expected_st.st_gid
+            or (st_b.st_mode & 0o7777) != (expected_st.st_mode & 0o7777)
+        ):
+            raise _InstallAbort(f"install.sh: failed to verify metadata on backup {dst}", 1)
+    else:
+        st_b = _lstat_or_none(dst)
+        if (
+            st_b is None
+            or not stat.S_ISREG(st_b.st_mode)
+            or (st_b.st_dev, st_b.st_ino) != (expected_st.st_dev, expected_st.st_ino)
+        ):
+            raise _InstallAbort(f"install.sh: failed to verify hard-linked backup at {dst}", 1)
 
 
 def _ensure_dir_preserve_existing(target: str) -> None:
@@ -546,6 +578,10 @@ had_old_owner = False
 confirmed_absent_owner = False
 moved_owner = False
 owner_new_staged = False
+created_kmscua_group = False
+had_prior_wants_link = False
+was_previously_enabled = False
+attempted_systemctl_enable = False
 
 try:
     try:
@@ -595,15 +631,9 @@ try:
         _ensure_dir_preserve_existing(bindir)
         _ensure_dir_preserve_existing(kmscua_libdir)
         _validate_destinations()
-        if not private_only:
-            _validate_systemd_destinations()
-            _ensure_dir_preserve_existing(systemd_dir)
-            _ensure_dir_preserve_existing(systemd_dropin_dir)
-            _validate_systemd_destinations()
-            if subprocess.run(["getent", "group", "kmscua"], stdout=subprocess.DEVNULL).returncode != 0:
-                subprocess.run(["groupadd", "--system", "kmscua"], check=True)
-            subprocess.run(["usermod", "-aG", "kmscua", target_user], check=True)
 
+        # Acquire `.install.lock` BEFORE any account (`getent`/`groupadd`/`usermod`) or systemd
+        # directory/enablement mutations so a contended install leaves accounts untouched!
         cand_lock = os.path.join(kmscua_libdir, ".install.lock")
         try:
             os.mkdir(cand_lock, 0o700)
@@ -614,6 +644,23 @@ try:
         lock_dir = cand_lock
 
         _checkpoint("after_lock")
+
+        if not private_only:
+            _validate_systemd_destinations()
+            _ensure_dir_preserve_existing(systemd_dir)
+            _ensure_dir_preserve_existing(systemd_dropin_dir)
+            _validate_systemd_destinations()
+            had_prior_wants_link = _lstat_or_none(systemd_wants_link) is not None
+            is_en_res = subprocess.run(
+                ["systemctl", "is-enabled", "--quiet", "cuad.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            was_previously_enabled = had_prior_wants_link or (is_en_res.returncode == 0)
+            if subprocess.run(["getent", "group", "kmscua"], stdout=subprocess.DEVNULL).returncode != 0:
+                subprocess.run(["groupadd", "--system", "kmscua"], check=True)
+                created_kmscua_group = True
 
         # Build the 0755 helper tree inside a mode-0700 staging parent so partial contents are
         # never world-traversable prior to atomic publication.
@@ -726,20 +773,14 @@ try:
             if st_u is None:
                 confirmed_absent_unit = True
             else:
-                _stage_exclusive_copy(systemd_unit_dst, unit_bak, st_u.st_mode & 0o777)
-                st_ub = _lstat_or_none(unit_bak)
-                if st_ub is None or not stat.S_ISREG(st_ub.st_mode):
-                    raise _InstallAbort(f"install.sh: failed to verify backup at {unit_bak}", 1)
+                _backup_regular_preserve_metadata(systemd_unit_dst, unit_bak, st_u)
                 had_old_unit = True
 
             st_o = _lstat_or_none(systemd_owner_dst)
             if st_o is None:
                 confirmed_absent_owner = True
             else:
-                _stage_exclusive_copy(systemd_owner_dst, owner_bak, st_o.st_mode & 0o777)
-                st_ob = _lstat_or_none(owner_bak)
-                if st_ob is None or not stat.S_ISREG(st_ob.st_mode):
-                    raise _InstallAbort(f"install.sh: failed to verify backup at {owner_bak}", 1)
+                _backup_regular_preserve_metadata(systemd_owner_dst, owner_bak, st_o)
                 had_old_owner = True
 
         _checkpoint("before_old_lib_backup")
@@ -796,7 +837,17 @@ try:
             _checkpoint("after_systemd_files")
 
             subprocess.run(["systemctl", "daemon-reload"], check=True)
+            attempted_systemctl_enable = True
             subprocess.run(["systemctl", "enable", "--now", "cuad.service"], check=True)
+            _checkpoint("before_usermod")
+            id_res = subprocess.run(
+                ["id", "-Gn", target_user],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            if "kmscua" not in id_res.stdout.split():
+                subprocess.run(["usermod", "-aG", "kmscua", target_user], check=True)
 
         publish_committed = True
     except BaseException as exc:
@@ -901,11 +952,44 @@ try:
                         f"install.sh: failed to restore {systemd_unit_dst} ({rerr}); retaining backup at {systemd_unit_work_dir}"
                     )
 
+                if attempted_systemctl_enable and not was_previously_enabled:
+                    need_daemon_reload = True
+                    try:
+                        dis_res = subprocess.run(
+                            ["systemctl", "disable", "cuad.service"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        st_wl_cur = _lstat_or_none(systemd_wants_link)
+                        if (
+                            not had_prior_wants_link
+                            and st_wl_cur is not None
+                            and stat.S_ISLNK(st_wl_cur.st_mode)
+                        ):
+                            os.unlink(systemd_wants_link)
+                            st_wl_cur = _lstat_or_none(systemd_wants_link)
+                        if dis_res.returncode != 0 and st_wl_cur is not None:
+                            _err_log(
+                                f"install.sh: recovery systemctl disable cuad.service failed (exit {dis_res.returncode}): {dis_res.stderr.strip()}"
+                            )
+                    except OSError as derr:
+                        _err_log(f"install.sh: recovery disable failed: {derr}")
+
                 if need_daemon_reload:
                     try:
-                        subprocess.run(["systemctl", "daemon-reload"], check=False)
-                    except OSError:
-                        pass
+                        rel_res = subprocess.run(
+                            ["systemctl", "daemon-reload"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if rel_res.returncode != 0:
+                            _err_log(
+                                f"install.sh: recovery systemctl daemon-reload failed (exit {rel_res.returncode}): {rel_res.stderr.strip()}"
+                            )
+                    except OSError as rel_err:
+                        _err_log(f"install.sh: recovery systemctl daemon-reload failed: {rel_err}")
 
             cuad_ok = private_only
             if not private_only:
@@ -1001,6 +1085,21 @@ try:
                 _err_log(
                     f"install.sh: failed to restore {libdir} ({rerr}); retaining backup at {lib_backup_dir}"
                 )
+
+            if not private_only and created_kmscua_group:
+                try:
+                    gd_res = subprocess.run(
+                        ["groupdel", "kmscua"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if gd_res.returncode != 0:
+                        _err_log(
+                            f"install.sh: recovery groupdel kmscua failed (exit {gd_res.returncode}): {gd_res.stderr.strip()}"
+                        )
+                except OSError as gd_err:
+                    _err_log(f"install.sh: recovery groupdel kmscua failed: {gd_err}")
 
         if stage_parent is not None:
             shutil.rmtree(stage_parent, ignore_errors=True)

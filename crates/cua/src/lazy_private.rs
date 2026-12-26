@@ -4945,6 +4945,7 @@ mod tests {
                         "    'dl = time.monotonic() + 2.0\\n'\n",
                         "    'while not g.exists() and time.monotonic() < dl:\\n'\n",
                         "    '    time.sleep(0.005)\\n'\n",
+                        "    'assert g.exists(), \"drain_write_gate timed out\"\\n'\n",
                         "    'os.write(2, b\"DISTINCT_TERMINAL_STDERR_TAIL\\\\n\")\\n'\n",
                         "    'os.close(2)\\n'\n",
                         "    'a.write_text(\"1\")\\n'\n",
@@ -5006,7 +5007,8 @@ mod tests {
             assert!(pre_err.message.contains("exited"), "{}", pre_err.message);
             std::fs::write(&drain_write_gate, "1").unwrap();
             let ack1_dl = Instant::now() + Duration::from_secs(2);
-            while !drain_write_ack.is_file() && Instant::now() < ack1_dl {
+            while !drain_write_ack.is_file() {
+                assert!(Instant::now() < ack1_dl, "pre-commit gated stderr writer never wrote ack!");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let _ = dr_res_tx.send(());

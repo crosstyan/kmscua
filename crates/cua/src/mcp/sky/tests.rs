@@ -2302,13 +2302,35 @@ finally:
         sock_id: (u64, u64),
     }
     impl PinnedReplacementDir {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))]
         const O_DIRECTORY: i32 = 0o40000;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))]
         const O_NOFOLLOW: i32 = 0o100000;
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        ))]
         const O_DIRECTORY: i32 = 0o200000;
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        ))]
         const O_NOFOLLOW: i32 = 0o400000;
         const O_RDONLY: i32 = 0;
         const O_CLOEXEC: i32 = 0o2000000;
