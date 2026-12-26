@@ -37,10 +37,28 @@ pub fn type_text(c: &dyn Backend, text: &str) -> Result<()> {
 }
 
 pub fn type_text_guarded(c: &dyn Backend, text: &str, layout_rev: u64) -> Result<()> {
-    let map = if c.types_unicode() { None } else { typing_map()? };
-    type_text_guarded_impl(c, text, layout_rev, map.as_ref(), paste)
+    type_text_guarded_cancellable(c, text, layout_rev, || false)
 }
 
+pub fn type_text_guarded_cancellable(
+    c: &dyn Backend,
+    text: &str,
+    layout_rev: u64,
+    is_cancelled: impl Fn() -> bool + Sync,
+) -> Result<()> {
+    if is_cancelled() {
+        bail!("request cancelled");
+    }
+    let map = if c.types_unicode() { None } else { typing_map()? };
+    if is_cancelled() {
+        bail!("request cancelled");
+    }
+    type_text_guarded_impl_cancellable(c, text, layout_rev, map.as_ref(), &is_cancelled, |b, clip, chord| {
+        paste_cancellable(b, clip, chord, &is_cancelled)
+    })
+}
+
+#[cfg(test)]
 fn type_text_guarded_impl(
     c: &dyn Backend,
     text: &str,
@@ -48,6 +66,38 @@ fn type_text_guarded_impl(
     map: Option<&TypingMap>,
     paste_fn: impl Fn(&dyn Backend, &str, &str) -> Result<()>,
 ) -> Result<()> {
+    type_text_guarded_impl_cancellable(c, text, layout_rev, map, &|| false, paste_fn)
+}
+
+fn type_text_guarded_impl_cancellable(
+    c: &dyn Backend,
+    text: &str,
+    layout_rev: u64,
+    map: Option<&TypingMap>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    paste_fn: impl Fn(&dyn Backend, &str, &str) -> Result<()>,
+) -> Result<()> {
+    struct CancelChecked<'a> {
+        inner: &'a dyn Backend,
+        is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    }
+    impl Backend for CancelChecked<'_> {
+        fn call(&self, req: &Request) -> Result<kmscua::Reply> {
+            if (self.is_cancelled)() {
+                bail!("request cancelled");
+            }
+            self.inner.call(req)
+        }
+        fn types_unicode(&self) -> bool {
+            self.inner.types_unicode()
+        }
+        fn requires_layout_guard(&self) -> bool {
+            self.inner.requires_layout_guard()
+        }
+    }
+    let checked = CancelChecked { inner: c, is_cancelled };
+    let c: &dyn Backend = &checked;
+
     if layout_rev == 0 {
         if c.requires_layout_guard() {
             bail!("guarded typing requires a verified nonzero layout_rev");
@@ -56,7 +106,12 @@ fn type_text_guarded_impl(
             c.call(&Request::Type { text: text.to_string(), delay_ms: None })?;
             return Ok(());
         }
-        return type_mapped(c, text, map, paste_fn);
+        return type_mapped(c, text, map, |backend, clip, chord| {
+            if is_cancelled() {
+                bail!("request cancelled");
+            }
+            paste_fn(backend, clip, chord)
+        });
     }
     struct Guarded<'a> {
         inner: &'a dyn Backend,
@@ -94,6 +149,9 @@ fn type_text_guarded_impl(
     }
     type_mapped(&guarded, text, map, |backend, clip, chord| {
         backend.call(&Request::Type { text: String::new(), delay_ms: None })?;
+        if is_cancelled() {
+            bail!("request cancelled");
+        }
         paste_fn(backend, clip, chord)
     })
 }
@@ -283,6 +341,41 @@ fn guarded_paste_preflights_before_writing_clipboard() {
     let plain = PlainKmsMock(Mutex::default());
     type_text(&plain, "hello").unwrap();
     assert!(matches!(plain.0.lock().unwrap().as_slice(), [Request::Type { text, .. }] if text == "hello"));
+
+    // Cancelling during the first request of a multi-step guarded typing + paste sequence
+    // stops immediately after that single call and never touches the clipboard!
+    use std::sync::atomic::AtomicBool;
+    struct CancelOnFirstCallMock {
+        cancelled: AtomicBool,
+        calls: Mutex<Vec<Request>>,
+    }
+    impl Backend for CancelOnFirstCallMock {
+        fn requires_layout_guard(&self) -> bool {
+            true
+        }
+        fn call(&self, req: &Request) -> Result<kmscua::Reply> {
+            self.calls.lock().unwrap().push(req.clone());
+            self.cancelled.store(true, Ordering::Release);
+            Ok(kmscua::Reply::ok(serde_json::json!({}), vec![]))
+        }
+    }
+    let cancel_mock = CancelOnFirstCallMock { cancelled: AtomicBool::new(false), calls: Mutex::default() };
+    let cancel_pastes = AtomicUsize::new(0);
+    let cancel_err = type_text_guarded_impl_cancellable(
+        &cancel_mock,
+        "hi水彩",
+        9,
+        None,
+        &|| cancel_mock.cancelled.load(Ordering::Acquire),
+        |_, _, _| {
+            cancel_pastes.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(cancel_err.to_string().contains("cancelled"), "{cancel_err}");
+    assert_eq!(cancel_mock.calls.lock().unwrap().len(), 1, "must stop after first chunk");
+    assert_eq!(cancel_pastes.load(Ordering::Acquire), 0, "cancelled typing must not write clipboard");
 }
 
 fn clipboard() -> Option<(&'static str, &'static [&'static str])> {
@@ -302,6 +395,18 @@ fn clipboard() -> Option<(&'static str, &'static [&'static str])> {
 }
 
 fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {
+    paste_cancellable(c, text, chord, &|| false)
+}
+
+fn paste_cancellable(
+    c: &dyn Backend,
+    text: &str,
+    chord: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    if is_cancelled() {
+        bail!("request cancelled");
+    }
     let (bin, args) = clipboard().context("no clipboard helper for the selected display")?;
     let mut child = Command::new(bin)
         .args(args)
@@ -315,7 +420,15 @@ fn paste(c: &dyn Backend, text: &str, chord: &str) -> Result<()> {
         bail!("{bin}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     sent?;
-    std::thread::sleep(std::time::Duration::from_millis(80));
+    for _ in 0..4 {
+        if is_cancelled() {
+            bail!("request cancelled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if is_cancelled() {
+        bail!("request cancelled");
+    }
     c.call(&Request::KeyCombo { keys: vec![chord.into()] })?;
     Ok(())
 }

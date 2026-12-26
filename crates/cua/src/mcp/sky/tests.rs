@@ -964,6 +964,7 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         stop: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Request>>>,
         next_screenshot_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        next_key_delay_ms: Arc<std::sync::atomic::AtomicU64>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -974,6 +975,10 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
 
         fn delay_next_screenshot_ms(&self, ms: u64) {
             self.next_screenshot_delay_ms.store(ms, Ordering::Release);
+        }
+
+        fn delay_next_key_ms(&self, ms: u64) {
+            self.next_key_delay_ms.store(ms, Ordering::Release);
         }
 
         fn bind_with_hook(
@@ -988,9 +993,11 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
             let stop = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(Mutex::new(Vec::new()));
             let next_screenshot_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let next_key_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let stop_bg = stop.clone();
             let calls_bg = calls.clone();
             let delay_bg = next_screenshot_delay_ms.clone();
+            let key_delay_bg = next_key_delay_ms.clone();
             let handle = std::thread::spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     let mut stream = match listener.accept() {
@@ -1050,6 +1057,13 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                                 "mime":"image/png", "grab_ms":0, "encode_ms":0, "layout_rev":rev
                             })
                         }
+                        Request::KeyCombo { .. } => {
+                            let d = key_delay_bg.swap(0, Ordering::AcqRel);
+                            if d > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(d));
+                            }
+                            json!({})
+                        }
                         _ => json!({}),
                     };
                     // Complete socket rebind BEFORE replying to actions[0] so actions[1] never races!
@@ -1065,7 +1079,7 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                     let _ = write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &payload);
                 }
             });
-            Self { stop, calls, next_screenshot_delay_ms, handle: Some(handle) }
+            Self { stop, calls, next_screenshot_delay_ms, next_key_delay_ms, handle: Some(handle) }
         }
 
         fn take(&self) -> Vec<Request> {
@@ -1567,5 +1581,108 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     call(&r2_srv, "screenshot", json!({"max_side":80})).await.unwrap();
     call(&r2_srv, "left_mouse_down", json!({})).await.unwrap();
     call(&r2_srv, "left_mouse_up", json!({})).await.unwrap();
+
+    // 11. R3 B1: Cancelling `press_key` (`repeat: 100`) while the first key reply is delayed
+    // stops immediately after that single call instead of sending 99 more combos!
+    r2_d.take();
+    r2_d.delay_next_key_ms(80);
+    let (s_r3k, _o_r3k) = tokio::io::duplex(64);
+    let svc_r3k = serve_directly(r2_srv.clone(), s_r3k, None);
+    let ctx_r3k = RequestContext::new(NumberOrString::Number(31), svc_r3k.peer().clone());
+    let ct_r3k = ctx_r3k.ct.clone();
+    let srv_r3k = r2_srv.clone();
+    let key_fut = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("press_key".to_owned())
+            .with_arguments(json!({"key":"a", "repeat": 100}).as_object().unwrap().clone());
+        srv_r3k.call_tool(req, ctx_r3k).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    ct_r3k.cancel();
+    assert!(key_fut.await.unwrap().is_err());
+    let key_calls = r2_d.take();
+    assert_eq!(key_calls.len(), 1, "cancelled repeat=100 press_key must stop after 1 send: {key_calls:?}");
+
+    // 12. R3 B2: Cancelling `left_mouse_down` while paused at the spawned-task barrier on the SAME
+    // listener clears the reservation without sending `down` or `up`, leaving zero button calls!
+    let same_down_barrier = r2_srv.install_spawned_button_barrier();
+    let (s_r3b, _o_r3b) = tokio::io::duplex(64);
+    let svc_r3b = serve_directly(r2_srv.clone(), s_r3b, None);
+    let ctx_r3b = RequestContext::new(NumberOrString::Number(32), svc_r3b.peer().clone());
+    let ct_r3b = ctx_r3b.ct.clone();
+    let srv_r3b = r2_srv.clone();
+    let down_fut = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("left_mouse_down".to_owned()).with_arguments(Default::default());
+        srv_r3b.call_tool(req, ctx_r3b).await
+    });
+    same_down_barrier.entered.notified().await;
+    ct_r3b.cancel();
+    same_down_barrier.resume.notify_waiters();
+    assert!(down_fut.await.unwrap().is_err());
+    let post_cancel_calls = r2_d.take();
+    assert!(
+        !post_cancel_calls.iter().any(|r| matches!(r, Request::PointerButton { .. })),
+        "cancelled pre-send left_mouse_down must send ZERO PointerButton calls: {post_cancel_calls:?}"
+    );
+    // Reservation was cleared, so a normal press + release on the same listener still works:
+    call(&r2_srv, "left_mouse_down", json!({})).await.unwrap();
+    call(&r2_srv, "left_mouse_up", json!({})).await.unwrap();
     drop(r2_d);
+
+    // 13. R3 B3: Temporary socket alias absence preserves a held button for same-inode recovery
+    // (both `left_mouse_up` retry and `shutdown_cleanup`), blocks new presses while missing,
+    // and retires with zero releases if a different replacement listener binds instead!
+    let alias_dir = TempDir0700::new();
+    let real_a_path = alias_dir.path().join("real-a.sock");
+    let alias_path = alias_dir.path().join("cuad.sock");
+    let real_a = MockCuad::bind(&real_a_path, "seat-kmscua", 10);
+    std::fs::hard_link(&real_a_path, &alias_path).unwrap();
+    let alias_srv = CuaServer::new_with_policy(
+        Arc::new(Client::new(&alias_path)),
+        SessionPolicy::from_status_with_sway(None, false),
+        80,
+    );
+    call(&alias_srv, "screenshot", json!({"max_side":80})).await.unwrap();
+    call(&alias_srv, "left_mouse_down", json!({})).await.unwrap();
+    real_a.take();
+
+    // Temporarily unlink the socket alias while `real_a` stays alive:
+    std::fs::remove_file(&alias_path).unwrap();
+    assert!(call(&alias_srv, "left_mouse_up", json!({})).await.is_err());
+    assert!(call(&alias_srv, "left_mouse_down", json!({})).await.is_err());
+    assert!(real_a.take().is_empty());
+
+    // Restore the alias to the VERY SAME listener inode -> `left_mouse_up` recovers and releases A!
+    std::fs::hard_link(&real_a_path, &alias_path).unwrap();
+    call(&alias_srv, "left_mouse_up", json!({})).await.unwrap();
+    let recovered_calls = real_a.take();
+    assert_eq!(recovered_calls.len(), 1, "expected 1 release on same-inode recovery: {recovered_calls:?}");
+    assert!(matches!(recovered_calls[0], Request::PointerButton { down: false, .. }));
+
+    // Same-inode recovery for `shutdown_cleanup` after temporary absence during/after press:
+    call(&alias_srv, "screenshot", json!({"max_side":80})).await.unwrap();
+    call(&alias_srv, "left_mouse_down", json!({})).await.unwrap();
+    real_a.take();
+    std::fs::remove_file(&alias_path).unwrap();
+    assert!(call(&alias_srv, "left_mouse_up", json!({})).await.is_err());
+    std::fs::hard_link(&real_a_path, &alias_path).unwrap();
+    alias_srv.shutdown_cleanup().await.unwrap();
+    let shut_recovered = real_a.take();
+    assert_eq!(shut_recovered.len(), 1);
+    assert!(matches!(shut_recovered[0], Request::PointerButton { down: false, .. }));
+
+    // Conversely, if a DIFFERENT replacement daemon binds after temporary absence, zero releases reach it!
+    let alias_srv2 = CuaServer::new_with_policy(
+        Arc::new(Client::new(&alias_path)),
+        SessionPolicy::from_status_with_sway(None, false),
+        80,
+    );
+    call(&alias_srv2, "screenshot", json!({"max_side":80})).await.unwrap();
+    call(&alias_srv2, "left_mouse_down", json!({})).await.unwrap();
+    std::fs::remove_file(&alias_path).unwrap();
+    assert!(call(&alias_srv2, "left_mouse_up", json!({})).await.is_err());
+    drop(real_a);
+    let rep_b = MockCuad::bind(&alias_path, "seat-kmscua", 11);
+    assert!(call(&alias_srv2, "left_mouse_up", json!({})).await.is_err());
+    assert!(rep_b.take().is_empty(), "replacement daemon after outage must receive zero releases");
+    drop(rep_b);
 }

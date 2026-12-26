@@ -101,6 +101,13 @@ impl Screen {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinCheck {
+    Matching,
+    Missing,
+    Replaced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingNotice {
     CuadReplaced,
     PrivateReplaced,
@@ -360,12 +367,18 @@ impl CuaServer {
         &self,
         f: impl FnOnce(&dyn Backend) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<T, ErrorData> {
+        self.check_not_cancelled()?;
         self.check_cuad_available()?;
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || f(&*backend))
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-            .map_err(err)
+        let cancel = self.turn_cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.as_ref().is_some_and(TurnCancel::is_cancelled) {
+                return Err(ErrorData::internal_error("request cancelled", None));
+            }
+            f(&*backend).map_err(err)
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
     }
 
     fn check_cuad_available(&self) -> Result<(), ErrorData> {
@@ -897,8 +910,12 @@ impl CuaServer {
         let combo = text.to_string();
         let n = repeat.clamp(1, 100);
         let requires_guard = self.backend.requires_layout_guard();
+        let cancel = self.turn_cancel.clone();
         self.blocking(move |c| {
             for _ in 0..n {
+                if cancel.as_ref().is_some_and(TurnCancel::is_cancelled) {
+                    anyhow::bail!("request cancelled");
+                }
                 let req =
                     guard_req(requires_guard, layout_rev, Request::KeyCombo { keys: vec![combo.clone()] });
                 c.call(&req)?;
@@ -919,26 +936,40 @@ impl CuaServer {
     async fn do_type(&self, text: &str, layout_rev: u64) -> Result<(), ErrorData> {
         self.check_not_cancelled()?;
         let t = text.to_string();
-        self.blocking(move |c| kmscua_desktop::type_text_guarded(c, &t, layout_rev)).await
+        let cancel = self.turn_cancel.clone();
+        self.blocking(move |c| {
+            kmscua_desktop::type_text_guarded_cancellable(c, &t, layout_rev, || {
+                cancel.as_ref().is_some_and(TurnCancel::is_cancelled)
+            })
+        })
+        .await
     }
 
-    fn endpoint_pin_still_matches(ep_state: &Mutex<EndpointState>, expected_pin: Option<(u64, u64)>) -> bool {
+    fn inspect_endpoint_pin(ep_state: &Mutex<EndpointState>, expected_pin: Option<(u64, u64)>) -> PinCheck {
         let Some(want) = expected_pin else {
-            return true;
+            return PinCheck::Matching;
         };
         let (recorded, endpoint) = {
             let ep = ep_state.lock().unwrap();
             (ep.pin.as_ref().map(|(_, id)| *id), ep.endpoint.clone())
         };
-        if recorded != Some(want) {
-            return false;
+        if recorded.is_some() && recorded != Some(want) {
+            return PinCheck::Replaced;
         }
         match endpoint {
-            Endpoint::Cuad { path } => open_cuad_socket_pin(&path).is_ok_and(|(_, cur)| cur == want),
+            Endpoint::Cuad { path } => match open_cuad_socket_pin(&path) {
+                Ok((_, cur)) if cur == want => PinCheck::Matching,
+                Ok((_, _)) => PinCheck::Replaced,
+                Err(_) => PinCheck::Missing,
+            },
             Endpoint::Private { dir, dir_pin, .. } => {
-                matches!(inspect_private_socket_pin(&dir, &dir_pin, Some(want)), PrivatePinStatus::Matching(cur) if cur == want)
+                match inspect_private_socket_pin(&dir, &dir_pin, Some(want)) {
+                    PrivatePinStatus::Matching(cur) if cur == want => PinCheck::Matching,
+                    PrivatePinStatus::Matching(_) | PrivatePinStatus::Replaced => PinCheck::Replaced,
+                    PrivatePinStatus::Missing => PinCheck::Missing,
+                }
             }
-            Endpoint::Untracked => true,
+            Endpoint::Untracked => PinCheck::Matching,
         }
     }
 
@@ -979,8 +1010,21 @@ impl CuaServer {
             if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
                 return Err(bad("take a screenshot before sending input"));
             }
-            if !Self::endpoint_pin_still_matches(&self.endpoint_state, pin_id) {
-                return Err(ErrorData::internal_error("daemon socket replaced before button press", None));
+            match Self::inspect_endpoint_pin(&self.endpoint_state, pin_id) {
+                PinCheck::Matching => {}
+                PinCheck::Missing => {
+                    return Err(ErrorData::internal_error(
+                        "daemon socket unavailable before button press",
+                        None,
+                    ));
+                }
+                PinCheck::Replaced => {
+                    st.stale_after_turnover = true;
+                    return Err(ErrorData::internal_error(
+                        "daemon socket replaced before button press",
+                        None,
+                    ));
+                }
             }
             if st.held.is_some() {
                 return Err(bad("left mouse button is already held; call left_mouse_up first"));
@@ -990,6 +1034,7 @@ impl CuaServer {
             let ep_state = self.endpoint_state.clone();
             let shutdown_signaled = self.shutdown_signaled.clone();
             let backend = self.backend.clone();
+            let turn_cancel = self.turn_cancel.clone();
             #[cfg(test)]
             let barrier = self.spawned_button_barrier.lock().unwrap().take();
             // Hold `OwnedMutexGuard` across `tokio::spawn` so no turnover reset or newer press
@@ -1002,38 +1047,67 @@ impl CuaServer {
                     b_hook.resume.notified().await;
                 }
                 if st.closing {
-                    if !Self::endpoint_pin_still_matches(&ep_state, pin_id)
-                        && st.held.as_ref().is_some_and(|h| h.press_id == press_id)
-                    {
+                    if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
                         st.held = None;
+                    }
+                    if Self::inspect_endpoint_pin(&ep_state, pin_id) == PinCheck::Replaced {
                         st.stale_after_turnover = true;
                     }
                     return Err(ErrorData::internal_error("server shutting down", None));
                 }
+                if turn_cancel.as_ref().is_some_and(TurnCancel::is_cancelled) {
+                    if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
+                        st.held = None;
+                    }
+                    return Err(ErrorData::internal_error("request cancelled", None));
+                }
                 let b = backend.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    b.call_timeout(&Request::PointerButton { button: p, down: true }, BUTTON_CALL_TIMEOUT)
+                let worker_cancel = turn_cancel.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    if worker_cancel.as_ref().is_some_and(TurnCancel::is_cancelled) {
+                        return None;
+                    }
+                    Some(b.call_timeout(&Request::PointerButton { button: p, down: true }, BUTTON_CALL_TIMEOUT))
                 })
-                .await
-                .map_err(|e| anyhow::anyhow!("join button down: {e}"))
-                .and_then(|r| r);
+                .await;
+                let res = match outcome {
+                    Ok(None) => {
+                        if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
+                            st.held = None;
+                        }
+                        return Err(ErrorData::internal_error("request cancelled", None));
+                    }
+                    Ok(Some(r)) => r,
+                    Err(e) => Err(anyhow::anyhow!("join button down: {e}")),
+                };
                 match res {
                     Ok(_) => {
-                        if !Self::endpoint_pin_still_matches(&ep_state, pin_id) {
-                            if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
-                                st.held = None;
+                        match Self::inspect_endpoint_pin(&ep_state, pin_id) {
+                            PinCheck::Replaced => {
+                                log::warn!(
+                                    "cuad socket replaced while {:?} mouse button press completed; release on previous daemon unconfirmed",
+                                    p
+                                );
+                                if st.held.as_ref().is_some_and(|h| h.press_id == press_id) {
+                                    st.held = None;
+                                }
+                                st.stale_after_turnover = true;
                             }
-                            st.stale_after_turnover = true;
-                        } else {
-                            st.stale_after_turnover = false;
+                            PinCheck::Matching | PinCheck::Missing => {
+                                st.stale_after_turnover = false;
+                            }
                         }
                         Ok(())
                     }
                     Err(e) => {
                         if shutdown_signaled.load(std::sync::atomic::Ordering::Acquire) {
-                            if !Self::endpoint_pin_still_matches(&ep_state, pin_id)
+                            if Self::inspect_endpoint_pin(&ep_state, pin_id) == PinCheck::Replaced
                                 && st.held.as_ref().is_some_and(|h| h.press_id == press_id)
                             {
+                                log::warn!(
+                                    "cuad socket replaced during {:?} mouse button press failure; retiring unreleasable hold",
+                                    p
+                                );
                                 st.held = None;
                                 st.stale_after_turnover = true;
                             }
@@ -1057,11 +1131,13 @@ impl CuaServer {
                                 Err(err(e))
                             }
                             Err(up_err) => {
-                                // If the pinned daemon was replaced, clearing the dead generation's
-                                // hold prevents blocking a replacement daemon session.
-                                if !Self::endpoint_pin_still_matches(&ep_state, pin_id)
+                                if Self::inspect_endpoint_pin(&ep_state, pin_id) == PinCheck::Replaced
                                     && st.held.as_ref().is_some_and(|h| h.press_id == press_id)
                                 {
+                                    log::warn!(
+                                        "cuad socket replaced during {:?} mouse button press/compensation failure; retiring hold",
+                                        p
+                                    );
                                     st.held = None;
                                     st.stale_after_turnover = true;
                                 }
@@ -1108,7 +1184,13 @@ impl CuaServer {
             }
             let (expected_press_id, expected_pin, p, b) = match &st.held {
                 Some(held) => {
-                    if held.pin_id != pin_id {
+                    if Self::inspect_endpoint_pin(&self.endpoint_state, held.pin_id) == PinCheck::Replaced {
+                        log::warn!(
+                            "cuad socket replaced while {:?} mouse button was held; release on previous daemon unconfirmed",
+                            held.button
+                        );
+                        st.held = None;
+                        st.stale_after_turnover = true;
                         return Err(ErrorData::internal_error(
                             "daemon socket replaced before button release",
                             None,
@@ -1120,16 +1202,27 @@ impl CuaServer {
                     if self.endpoint_state.lock().unwrap().needs_frame_after_turnover {
                         return Err(bad("take a screenshot before sending input"));
                     }
-                    if !Self::endpoint_pin_still_matches(&self.endpoint_state, pin_id) {
-                        return Err(ErrorData::internal_error(
-                            "daemon socket replaced before button release",
-                            None,
-                        ));
+                    match Self::inspect_endpoint_pin(&self.endpoint_state, pin_id) {
+                        PinCheck::Matching => {}
+                        PinCheck::Missing => {
+                            return Err(ErrorData::internal_error(
+                                "daemon socket unavailable before button release",
+                                None,
+                            ));
+                        }
+                        PinCheck::Replaced => {
+                            st.stale_after_turnover = true;
+                            return Err(ErrorData::internal_error(
+                                "daemon socket replaced before button release",
+                                None,
+                            ));
+                        }
                     }
                     (None, pin_id, fallback.unwrap_or(Button::Left), self.backend.clone())
                 }
             };
             let ep_state = self.endpoint_state.clone();
+            let turn_cancel = self.turn_cancel.clone();
             #[cfg(test)]
             let barrier = self.spawned_button_barrier.lock().unwrap().take();
             tokio::spawn(async move {
@@ -1141,6 +1234,9 @@ impl CuaServer {
                 if st.closing {
                     return Err(ErrorData::internal_error("server shutting down", None));
                 }
+                if turn_cancel.as_ref().is_some_and(TurnCancel::is_cancelled) {
+                    return Err(ErrorData::internal_error("request cancelled", None));
+                }
                 if let Some(want_id) = expected_press_id {
                     if !st.held.as_ref().is_some_and(|h| h.press_id == want_id && h.pin_id == expected_pin) {
                         return Err(ErrorData::internal_error(
@@ -1148,21 +1244,40 @@ impl CuaServer {
                             None,
                         ));
                     }
+                    if Self::inspect_endpoint_pin(&ep_state, expected_pin) == PinCheck::Replaced {
+                        log::warn!(
+                            "cuad socket replaced before {:?} mouse button release; retiring hold",
+                            p
+                        );
+                        st.held = None;
+                        st.stale_after_turnover = true;
+                        return Err(ErrorData::internal_error(
+                            "daemon socket replaced before button release",
+                            None,
+                        ));
+                    }
                 } else if st.held.is_some()
                     || st.stale_after_turnover
-                    || !Self::endpoint_pin_still_matches(&ep_state, expected_pin)
+                    || Self::inspect_endpoint_pin(&ep_state, expected_pin) != PinCheck::Matching
                 {
                     return Err(ErrorData::internal_error(
                         "button session state changed before release",
                         None,
                     ));
                 }
-                let res = tokio::task::spawn_blocking(move || {
-                    b.call_timeout(&Request::PointerButton { button: p, down: false }, BUTTON_CALL_TIMEOUT)
+                let worker_cancel = turn_cancel.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    if worker_cancel.as_ref().is_some_and(TurnCancel::is_cancelled) {
+                        return None;
+                    }
+                    Some(b.call_timeout(&Request::PointerButton { button: p, down: false }, BUTTON_CALL_TIMEOUT))
                 })
-                .await
-                .map_err(|e| anyhow::anyhow!("join button up: {e}"))
-                .and_then(|r| r);
+                .await;
+                let res = match outcome {
+                    Ok(None) => return Err(ErrorData::internal_error("request cancelled", None)),
+                    Ok(Some(r)) => r,
+                    Err(e) => Err(anyhow::anyhow!("join button up: {e}")),
+                };
                 match res {
                     Ok(_) => {
                         if let Some(want_id) = expected_press_id {
@@ -1174,9 +1289,13 @@ impl CuaServer {
                     }
                     Err(e) => {
                         if let Some(want_id) = expected_press_id {
-                            if !Self::endpoint_pin_still_matches(&ep_state, expected_pin)
+                            if Self::inspect_endpoint_pin(&ep_state, expected_pin) == PinCheck::Replaced
                                 && st.held.as_ref().is_some_and(|h| h.press_id == want_id)
                             {
+                                log::warn!(
+                                    "cuad socket replaced during {:?} mouse button release failure; retiring hold",
+                                    p
+                                );
                                 st.held = None;
                                 st.stale_after_turnover = true;
                             }

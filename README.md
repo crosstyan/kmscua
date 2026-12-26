@@ -29,25 +29,24 @@ export PATH="$PWD/target/release:$PATH"
 
 Requires Python 3.10+, Sway, grim, wtype and dbus-daemon. The demo and viewer use GTK 4 and PyGObject.
 
-For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, create a fresh `0700` session directory per client invocation, record its path for a second shell, run the MCP client on `private-desktop/start "$session" ... --mcp`, and remove the empty directory after the client exits:
+For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, create a fresh `0700` session directory per client invocation, print its unique path for a second shell, run the MCP client on `private-desktop/start "$session" ... --mcp`, and remove the empty directory after the client exits:
 
 ```sh
-# Shell 1 — allocate a fresh 0700 session directory and launch a one-shot MCP client:
-session=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX")
+# Shell 1 — allocate a fresh 0700 session directory, print its path, and run a one-shot MCP client:
+session=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX") || exit 1
 [ -n "$session" ] || exit 1
 [ -d "$session" ] || exit 1
-session_file="${XDG_RUNTIME_DIR:-/tmp}/cua-session.path"
-(umask 077 && printf '%s\n' "$session" > "$session_file")
+printf 'session=%s\n' "$session" || exit 1
 codex -c "mcp_servers.studio.command=\"$PWD/private-desktop/start\"" \
   -c "mcp_servers.studio.args=[\"$session\",\"--size\",\"1280x720\",\"--mcp\",\"$PWD/target/release/cua\"]"
-rm -f "$session_file"
 rmdir "$session"
 ```
 
 ```sh
-# Shell 2 — read that session path while the MCP client is running and launch apps into it:
-session=$(cat "${XDG_RUNTIME_DIR:-/tmp}/cua-session.path")
-[ -n "$session" ] && [ -d "$session" ]
+# Shell 2 — assign the unique `session` path printed by Shell 1 and launch apps into it:
+session=/run/user/1000/cua-s.XXXXXXXX
+[ -n "$session" ] || exit 1
+[ -d "$session" ] || exit 1
 private-desktop/control "$session" wait
 private-desktop/control "$session" run -- private-desktop/demo &
 ```
@@ -105,10 +104,12 @@ codex mcp add x11-browser -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u WAYLA
       cleanup() {
         kill -TERM "$browser" 2>/dev/null || true
         wait "$browser" 2>/dev/null || true
-        if ! pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
+        rc=0
+        pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1 || rc=$?
+        if ! kill -0 "$browser" 2>/dev/null && [ "$rc" -eq 1 ]; then
           rm -rf -- "$profile"
         else
-          printf "retaining live browser profile: %s\n" "$profile" >&2
+          printf "retaining browser profile (exit unconfirmed): %s\n" "$profile" >&2
         fi
       }
       trap cleanup EXIT

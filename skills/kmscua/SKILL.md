@@ -30,7 +30,8 @@ env -u CHROME_USER_DATA_DIR dbus-run-session -- /usr/bin/google-chrome-stable \
   --ozone-platform=wayland --user-data-dir="$profile" \
   --no-first-run --no-default-browser-check --start-maximized about:blank </dev/null >&2 &
 browser=$!
-# On teardown, stop "$browser" and confirm `! pgrep -f -- "--user-data-dir=$profile"` before `rm -rf -- "$profile"` (retain if still populated).
+# On teardown, stop "$browser", run `rc=0; pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1 || rc=$?`,
+# and `rm -rf -- "$profile"` ONLY when `! kill -0 "$browser" 2>/dev/null && [ "$rc" -eq 1 ]` (else retain and print "$profile").
 ```
 
 ## Observe, act, verify (`cua mcp`)

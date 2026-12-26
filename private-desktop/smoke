@@ -839,8 +839,12 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
     # `stop_fd` signals shutdown instead of blocking up to 10s!
     host_chan, dev_chan = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     tablet_events: list[bytes] = []
+    c_pen_a, c_pen_b = socket.socketpair(socket.AF_UNIX)
+    stop_r, stop_w = os.pipe()
+    stopping_flag = False
 
     def _mock_tablet_dev():
+        nonlocal stopping_flag
         dev_chan.sendall(b"ready")
         while True:
             try:
@@ -854,24 +858,17 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
                 dev_chan.sendall(b"ok")
             except OSError:
                 break
+            # R3 SF#5: Trigger stop deterministically right when the fake tablet observes `down`!
+            if pkt.startswith(b"down "):
+                stopping_flag = True
+                os.write(stop_w, b"\x01")
             if pkt == b"cancel":
                 break
 
     t_tab = threading.Thread(target=_mock_tablet_dev, daemon=True)
     t_tab.start()
-    c_pen_a, c_pen_b = socket.socketpair(socket.AF_UNIX)
-    stop_r, stop_w = os.pipe()
-    stopping_flag = False
     try:
         tab = Tablet(host_chan, 640, 480)
-
-        def _trigger_pen_stop():
-            nonlocal stopping_flag
-            time.sleep(0.04)
-            stopping_flag = True
-            os.write(stop_w, b"\x01")
-
-        threading.Thread(target=_trigger_pen_stop, daemon=True).start()
         t_pen = time.monotonic()
         long_stroke = json.dumps(
             {"eraser": False, "samples": [[0, 10, 10, 0.5, 0, 0], [5_000_000, 100, 100, 0.8, 0, 0]]}
@@ -908,23 +905,16 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
             time.sleep(0.005)
         raise AssertionError(f"timed out waiting for SignalLatch installation on pid {pid}")
 
-    def _wait_signal_delivered(pid: int, signum: int, timeout_s: float = 2.0) -> None:
-        # Wait until kernel pending bitmaps (SigPnd / ShdPnd) clear `signum` (or process exits)
-        # so a subsequent lower-numbered signal (SIGHUP=1 < SIGTERM=15) cannot win kernel ffs() order.
-        bit = 1 << (signum - 1)
+    def _wait_child_recorded_signal(log_path: Path, signum: int, timeout_s: float = 3.0) -> None:
+        want = str(signum)
         until = time.monotonic() + timeout_s
-        status_path = Path(f"/proc/{pid}/status")
         while time.monotonic() < until:
-            try:
-                pnd = 0
-                for line in status_path.read_text().splitlines():
-                    if line.startswith(("SigPnd:", "ShdPnd:")):
-                        pnd |= int(line.split()[1], 16)
-                if (pnd & bit) == 0:
+            if log_path.is_file():
+                recorded = [s.strip() for s in log_path.read_text().splitlines() if s.strip()]
+                if want in recorded:
                     return
-            except OSError:
-                return
-            time.sleep(0.002)
+            time.sleep(0.005)
+        raise AssertionError(f"timed out waiting for child SignalLatch to record signal {signum}")
 
     bystander = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -932,16 +922,21 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         start_new_session=True,
     )
     try:
-        # 4a. Synchronized repeated signals during startup must cleanly tear down without stranding Sway/D-Bus.
-        with tempfile.TemporaryDirectory() as s_early:
+        # 4a. Synchronized repeated signals during startup: wait until child Python handler records
+        # SIGTERM (failing hard on timeout), then send SIGHUP!
+        with tempfile.TemporaryDirectory() as s_early, tempfile.TemporaryDirectory() as sig_td:
+            sig_log_early = Path(sig_td) / "signals.log"
             p_early = subprocess.Popen(
                 [HERE / "start", s_early, "--size", "640x480"],
-                env=base_env,
+                env=dict(base_env, _KMSCUA_TEST_SIGNAL_LOG=str(sig_log_early)),
             )
             _wait_signal_handlers_installed(p_early.pid)
             p_early.send_signal(signal.SIGTERM)
-            _wait_signal_delivered(p_early.pid, signal.SIGTERM)
-            p_early.send_signal(signal.SIGHUP)
+            _wait_child_recorded_signal(sig_log_early, signal.SIGTERM)
+            try:
+                p_early.send_signal(signal.SIGHUP)
+            except ProcessLookupError:
+                pass
             rc_early = p_early.wait(timeout=6)
             assert rc_early == 128 + signal.SIGTERM, rc_early
             assert not (Path(s_early) / "control.sock").exists()
@@ -1044,6 +1039,7 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         # first signal is latched (128 + SIGHUP = 129), second signal does NOT bypass orphan sweep or infra stop!
         with tempfile.TemporaryDirectory() as sdir, tempfile.TemporaryDirectory() as pid_dir:
             orphan_pid_file = Path(pid_dir) / "orphan.pid"
+            sig_log_4b = Path(pid_dir) / "signals-4b.log"
             stubborn_script = (
                 "import os, signal, sys, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -1059,7 +1055,7 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
             t0 = time.monotonic()
             p = subprocess.Popen(
                 [HERE / "start", sdir, "--size", "640x480", "--", sys.executable, "-c", stubborn_script],
-                env=base_env,
+                env=dict(base_env, _KMSCUA_TEST_SIGNAL_LOG=str(sig_log_4b)),
             )
             sway_pid = None
             try:
@@ -1074,8 +1070,9 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
                 assert Path(f"/proc/{orphan_pid}").exists()
             finally:
                 p.send_signal(signal.SIGHUP)
-                time.sleep(0.15)  # arrives while stop_managed_groups([app]) is waiting out grace!
+                _wait_child_recorded_signal(sig_log_4b, signal.SIGHUP)
                 p.send_signal(signal.SIGTERM)
+                _wait_child_recorded_signal(sig_log_4b, signal.SIGTERM)
                 rc = p.wait(timeout=8)
             assert rc == 128 + signal.SIGHUP, rc
             assert time.monotonic() - t0 < 8.0
@@ -1429,21 +1426,23 @@ def check_memory_scope(base_env):
         t_pub.join(timeout=2.0)
         assert pub_errors == [], pub_errors
 
-        # Replacement before acknowledgement: neither outer nor inner unlinks the replacement file
-        # (and held FDs prevent inode reuse when unlinked and recreated)!
+        # R3 SF#2: Positive `.ack` hard-link required — holding an unlink/replacement gap open for
+        # >2 full poll intervals MUST NOT count as acknowledgement, and neither outer nor inner
+        # unlinks the replacement file!
         rep_token = "fedcba9876543210"
         rep_marker = hs_dir_path / f".scope-{rep_token}"
         pub_errors.clear()
 
-        def _replace_marker():
+        def _replace_marker_with_open_gap():
             rep_marker.unlink()
+            time.sleep(0.06)  # hold missing-marker gap open across multiple 20ms inner polls!
             rep_marker.write_text('{"replacement":true}')
             os.chmod(rep_marker, 0o600)
 
         def _run_replaced_pub():
             try:
                 publish_and_wait_scope_ack(
-                    hs_owned, token=rep_token, unit=hs_unit, pid=777, ack_timeout=0.4
+                    hs_owned, token=rep_token, unit=hs_unit, pid=777, ack_timeout=0.5
                 )
             except RuntimeError as exc:
                 pub_errors.append(exc)
@@ -1461,14 +1460,17 @@ def check_memory_scope(base_env):
                 unit=hs_unit,
                 proc_root=hs_proc,
                 cgroup_root=fake_cg_v2,
-                _before_unlink=_replace_marker,
+                _before_unlink=_replace_marker_with_open_gap,
             )
         except RuntimeError as err:
             assert "replaced before acknowledgement" in str(err), err
         else:
             raise AssertionError("expected replacement before unlink to fail closed")
         t_rep.join(timeout=2.0)
-        assert len(pub_errors) == 1 and "replaced before acknowledgement" in str(pub_errors[0])
+        assert len(pub_errors) == 1 and (
+            "without acknowledgement" in str(pub_errors[0])
+            or "replaced before acknowledgement" in str(pub_errors[0])
+        ), pub_errors
         assert rep_marker.read_text() == '{"replacement":true}', "replacement marker was unlinked!"
         rep_marker.unlink()
 
@@ -1585,11 +1587,13 @@ def check_memory_scope(base_env):
             "(cg / 'cgroup.procs').write_text(str(pid) + '\\n')\n"
             "(cg / 'cgroup.events').write_text('populated 1\\nfrozen 0\\n')\n"
             "marker = sdir / ('.scope-' + boot['token'])\n"
+            "ack = sdir / ('.scope-' + boot['token'] + '.ack')\n"
             "marker.write_text(json.dumps({'pid': pid, 'unit': boot['unit']}))\n"
             "os.chmod(marker, 0o600)\n"
             "until = time.monotonic() + 3.0\n"
-            "while marker.exists() and time.monotonic() < until:\n"
+            "while not ack.exists() and time.monotonic() < until:\n"
             "    time.sleep(0.01)\n"
+            "ack.unlink(missing_ok=True)\n"
             "os.kill(pid, signal.SIGSTOP)\n"
             "time.sleep(30)\n"
         )
@@ -1846,6 +1850,7 @@ def check_memory_scope(base_env):
             env=scope_env,
         )
         cg_dir = None
+        ran_live_subchecks = ["MemoryMax"]
         try:
             subprocess.check_output([HERE / "control", s_live, "wait"], timeout=15)
             app_env = json.loads(subprocess.check_output([HERE / "control", s_live, "app-env"], timeout=5))
@@ -1858,6 +1863,9 @@ def check_memory_scope(base_env):
             assert int((cg_dir / "memory.max").read_text().strip()) == 512 << 20
             if has_swap_cap:
                 assert int((cg_dir / "memory.swap.max").read_text().strip()) == 64 << 20
+                ran_live_subchecks.append("MemorySwapMax")
+            else:
+                print("Skipped: live MemorySwapMax subcheck (kernel lacks memory.swap.max)")
 
             until = time.monotonic() + 3
             while not arg_out.is_file():
@@ -1881,6 +1889,7 @@ def check_memory_scope(base_env):
                     timeout=10,
                 ).strip()
                 assert run_cg == sway_cg, (run_cg, sway_cg)
+                ran_live_subchecks.append("SO_PEERCRED join")
             else:
                 print("Skipped: live cross-slice SO_PEERCRED join subcheck (caller login cgroup lacks common ancestor delegation)")
         finally:
@@ -1891,7 +1900,8 @@ def check_memory_scope(base_env):
         while cg_dir.exists() and time.monotonic() < until:
             time.sleep(0.05)
         assert not cg_dir.exists(), f"transient scope cgroup {cg_dir} was not collected"
-    print("Passed: live cgroup v2 transient scope enforcement, SO_PEERCRED join and collection")
+        ran_live_subchecks.append("collection")
+    print(f"Passed: live cgroup v2 transient scope ({', '.join(ran_live_subchecks)})")
 
 
 def _session_grim_pids(runtime_str: str) -> list[int]:
@@ -2149,6 +2159,103 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
             ps_client.close()
             ps_srv._thread.join(timeout=2.0)
             ps_sock_path.unlink(missing_ok=True)
+
+        # 3d. R3 SF#1: PreviewServer post-spawn setup exception still reaps `grim`, and a reaper
+        # exception latches `_worker_clean = False` so `stop()` returns False instead of True!
+        ps_sock2 = Path(parent) / "unit-preview-err.sock"
+        ps_listener2 = socket.socket(socket.AF_UNIX)
+        ps_listener2.bind(str(ps_sock2))
+        ps_listener2.listen(2)
+
+        class _FaultySetblockingClient:
+            def __init__(self, sock):
+                self._sock = sock
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._sock.close()
+
+            def setblocking(self, _flag):
+                raise OSError("injected setup OSError")
+
+            def shutdown(self, how):
+                return self._sock.shutdown(how)
+
+        class _FaultyAcceptListener:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def setblocking(self, flag):
+                return self._inner.setblocking(flag)
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def accept(self):
+                conn, addr = self._inner.accept()
+                return _FaultySetblockingClient(conn), addr
+
+            def close(self):
+                return self._inner.close()
+
+        ps_srv2 = start_mod.PreviewServer(_FaultyAcceptListener(ps_listener2), dict(prev_env))
+        ps_client2 = socket.socket(socket.AF_UNIX)
+        setup_reaped_pids: list[int] = []
+        setup_reaped_evt = threading.Event()
+
+        def _track_setup_reap(groups, **kwargs):
+            for g in groups:
+                setup_reaped_pids.append(g.pid)
+            res = real_stop_groups(groups, **kwargs)
+            setup_reaped_evt.set()
+            return res
+
+        try:
+            with mock.patch.object(start_mod, "stop_managed_groups", side_effect=_track_setup_reap):
+                ps_srv2.start()
+                ps_client2.connect(str(ps_sock2))
+                assert setup_reaped_evt.wait(timeout=3.0), "setup OSError never triggered group cleanup!"
+                assert ps_srv2.stop(time.monotonic() + 2.0), "setup failure that cleanly reaps must return True"
+                assert len(setup_reaped_pids) == 1
+                assert not Path(f"/proc/{setup_reaped_pids[0]}").exists(), "setup OSError leaked grim!"
+        finally:
+            ps_client2.close()
+            ps_sock2.unlink(missing_ok=True)
+
+        ps_sock3 = Path(parent) / "unit-preview-reaperr.sock"
+        ps_listener3 = socket.socket(socket.AF_UNIX)
+        ps_listener3.bind(str(ps_sock3))
+        ps_listener3.listen(2)
+        ps_srv3 = start_mod.PreviewServer(ps_listener3, dict(prev_env))
+        grim_pid_file.unlink(missing_ok=True)
+        ps_client3 = socket.socket(socket.AF_UNIX)
+        spawned_reaperr: list[int] = []
+
+        def _failing_stop(groups, **_kwargs):
+            for g in groups:
+                spawned_reaperr.append(g.pid)
+            raise OSError("injected reaper OSError")
+
+        try:
+            with mock.patch.object(start_mod, "stop_managed_groups", side_effect=_failing_stop):
+                ps_srv3.start()
+                ps_client3.connect(str(ps_sock3))
+                until = time.monotonic() + 3.0
+                while not grim_pid_file.is_file() or not grim_pid_file.read_text().strip():
+                    assert time.monotonic() < until
+                    time.sleep(0.01)
+                assert not ps_srv3.stop(time.monotonic() + 1.5), "reaper OSError must report False from stop()"
+        finally:
+            ps_client3.close()
+            for gpid in spawned_reaperr:
+                try:
+                    os.killpg(gpid, signal.SIGKILL)
+                    os.waitid(os.P_PID, gpid, os.WEXITED)
+                except OSError:
+                    pass
+            ps_sock3.unlink(missing_ok=True)
 
         # 4. Killed Sway inside --mcp session exits nonzero and leaves zero sockets behind.
         s3 = Path(parent) / "mcp-crash"

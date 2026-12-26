@@ -873,12 +873,13 @@ def publish_and_wait_scope_ack(
     _before_link=None,
 ) -> None:
     """Atomically publish complete `.scope-<token>` handshake via exclusive tmp + link
-    while keeping `pub_fd` open across the entire handshake and cleanup so its inode
-    cannot be recycled."""
+    and require a positive `.scope-<token>.ack` hard-link to the exact pinned inode
+    before proceeding, keeping `pub_fd` open throughout so the inode cannot be reused."""
     if not SCOPE_TOKEN_RE.fullmatch(token):
         raise ValueError("invalid scope handshake token")
     my_pid = os.getpid() if pid is None else pid
     marker_name = f".scope-{token}"
+    ack_name = f".scope-{token}.ack"
     tmp_name = f".scope-{token}.{my_pid}.tmp"
     payload = json.dumps({"pid": my_pid, "unit": unit}, separators=(",", ":")).encode("utf-8")
 
@@ -921,9 +922,19 @@ def publish_and_wait_scope_ack(
         deadline = time.monotonic() + ack_timeout
         while time.monotonic() < deadline:
             try:
-                cur = os.stat(marker_name, dir_fd=session_dir.fd, follow_symlinks=False)
+                ack_st = os.stat(ack_name, dir_fd=session_dir.fd, follow_symlinks=False)
             except FileNotFoundError:
+                ack_st = None
+            if ack_st is not None:
+                if (ack_st.st_dev, ack_st.st_ino) != published_id:
+                    raise RuntimeError("scope handshake acknowledgement did not match published inode")
                 return
+            try:
+                cur = os.stat(marker_name, dir_fd=session_dir.fd, follow_symlinks=False)
+            except FileNotFoundError as error:
+                raise RuntimeError(
+                    "scope handshake marker disappeared without acknowledgement"
+                ) from error
             if (cur.st_dev, cur.st_ino) != published_id:
                 raise RuntimeError("scope handshake marker was replaced before acknowledgement")
             time.sleep(0.02)
@@ -932,6 +943,7 @@ def publish_and_wait_scope_ack(
         try:
             if published_marker:
                 _unlink_if_same_id(session_dir.fd, marker_name, published_id)
+                _unlink_if_same_id(session_dir.fd, ack_name, published_id)
         finally:
             os.close(pub_fd)
 
@@ -944,10 +956,11 @@ def try_consume_scope_ack(
     uid: int | None = None,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
+    on_verified=None,
     _before_unlink=None,
-) -> tuple[int, Path] | None:
-    """Inspect and acknowledge `.scope-<token>` inside a pinned session directory while
-    keeping the nonblocking marker FD open across verification and unlink."""
+) -> tuple[int, Path, tuple[int, int]] | tuple[int, Path] | None:
+    """Inspect and positively acknowledge `.scope-<token>` inside a pinned session directory
+    by hard-linking `.scope-<token>.ack` to the verified marker inode after calling `on_verified`."""
     if not SCOPE_TOKEN_RE.fullmatch(token):
         raise ValueError("invalid scope handshake token")
     if not os.path.lexists(norm_dir):
@@ -955,6 +968,7 @@ def try_consume_scope_ack(
     my_uid = os.getuid() if uid is None else uid
     outer_dir = open_session_dir(norm_dir, create=False, lock=False)
     marker_name = f".scope-{token}"
+    ack_name = f".scope-{token}.ack"
     try:
         try:
             fd = os.open(
@@ -993,6 +1007,7 @@ def try_consume_scope_ack(
             inner_rel = read_unified_cgroup(inner_pid, proc_root=proc_root)
             if Path(inner_rel).name != unit:
                 raise RuntimeError(f"inner launcher cgroup {inner_rel} does not match {unit}")
+            verified_cg = cgroup_root / inner_rel.lstrip("/")
             if _before_unlink is not None:
                 _before_unlink()
             if not outer_dir.matches_path():
@@ -1003,10 +1018,35 @@ def try_consume_scope_ack(
                 raise RuntimeError("scope handshake marker disappeared before acknowledgement") from error
             if (cur.st_dev, cur.st_ino) != marker_id:
                 raise RuntimeError("scope handshake marker replaced before acknowledgement")
-            os.unlink(marker_name, dir_fd=outer_dir.fd)
-            return inner_pid, cgroup_root / inner_rel.lstrip("/")
+            # Record verified scope in the outer supervisor BEFORE publishing `.ack` so the inner
+            # launcher can never unblock before `verified_cg_dir` is registered for cleanup!
+            if on_verified is not None:
+                on_verified(unit, verified_cg, marker_id)
+            os.link(
+                marker_name,
+                ack_name,
+                src_dir_fd=outer_dir.fd,
+                dst_dir_fd=outer_dir.fd,
+                follow_symlinks=False,
+            )
+            _unlink_if_same_id(outer_dir.fd, marker_name, marker_id)
+            return inner_pid, verified_cg
         finally:
             os.close(fd)
+    finally:
+        outer_dir.close()
+
+
+def cleanup_scope_ack_if_same(norm_dir: Path, token: str, marker_id: tuple[int, int] | None) -> None:
+    if marker_id is None or not os.path.lexists(norm_dir):
+        return
+    try:
+        outer_dir = open_session_dir(norm_dir, create=False, lock=False)
+    except (OSError, ValueError):
+        return
+    try:
+        _unlink_if_same_id(outer_dir.fd, f".scope-{token}.ack", marker_id)
+        _unlink_if_same_id(outer_dir.fd, f".scope-{token}", marker_id)
     finally:
         outer_dir.close()
 

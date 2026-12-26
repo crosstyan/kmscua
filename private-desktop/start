@@ -26,6 +26,7 @@ from session import (
     bind_pinned_socket,
     build_guest_env,
     check_geometry,
+    cleanup_scope_ack_if_same,
     cleanup_verified_scope,
     count_sway_windows,
     ensure_default_sigchld,
@@ -62,6 +63,7 @@ class SignalLatch:
     def __init__(self) -> None:
         self.first_signal: int | None = None
         self.signal_count: int = 0
+        self._trace_path: str | None = os.environ.get("_KMSCUA_TEST_SIGNAL_LOG")
         self._wake_r, self._wake_w = os.pipe()
         os.set_inheritable(self._wake_r, False)
         os.set_inheritable(self._wake_w, False)
@@ -89,6 +91,19 @@ class SignalLatch:
         if self.first_signal is None:
             self.first_signal = signum
         self.signal_count += 1
+        if self._trace_path:
+            try:
+                tfd = os.open(
+                    self._trace_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC,
+                    0o600,
+                )
+                try:
+                    os.write(tfd, f"{signum}\n".encode("ascii"))
+                finally:
+                    os.close(tfd)
+            except OSError:
+                pass
         if self._wake_w >= 0:
             try:
                 os.write(self._wake_w, b"\x01")
@@ -165,17 +180,19 @@ class PreviewServer:
             )
             group = ManagedGroup(proc)
             self._active_client = client
+            # Mark group outstanding immediately post-spawn; cleared ONLY after confirmed reap!
+            self._has_unreaped = True
 
-        assert proc is not None and proc.stdout is not None and group is not None
-        out_fd = proc.stdout.fileno()
-        flags = fcntl.fcntl(out_fd, fcntl.F_GETFL)
-        fcntl.fcntl(out_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        client.setblocking(False)
-
-        buf = bytearray()
-        total_read = 0
         eof = False
         try:
+            assert proc.stdout is not None
+            out_fd = proc.stdout.fileno()
+            flags = fcntl.fcntl(out_fd, fcntl.F_GETFL)
+            fcntl.fcntl(out_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+            client.setblocking(False)
+
+            buf = bytearray()
+            total_read = 0
             while not self._stopping:
                 if eof and not buf:
                     break
@@ -211,26 +228,35 @@ class PreviewServer:
         except OSError:
             pass
         finally:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
             try:
                 client.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            stop_until = self._teardown_deadline or (time.monotonic() + 1.0)
             reaped_ok = False
-            if eof and not self._stopping:
-                reaped_ok = (
-                    group.reap(timeout=max(0.1, min(1.0, stop_until - time.monotonic()))) is not None
-                    and not group.lost_ownership
-                )
-            if not reaped_ok and group.reaped_code is None and not group.lost_ownership:
-                reaped_ok = stop_managed_groups([group], grace_s=0.15, deadline=stop_until)
+            try:
+                stop_until = self._teardown_deadline or (time.monotonic() + 1.0)
+                if eof and not self._stopping:
+                    reaped_ok = (
+                        group.reap(timeout=max(0.1, min(1.0, stop_until - time.monotonic()))) is not None
+                        and not group.lost_ownership
+                    )
+                if not reaped_ok and group.reaped_code is None and not group.lost_ownership:
+                    reaped_ok = stop_managed_groups([group], grace_s=0.15, deadline=stop_until)
+                if group.reaped_code is None or group.lost_ownership:
+                    reaped_ok = False
+            except BaseException as err:
+                reaped_ok = False
+                print(f"private desktop: preview helper cleanup failed: {err}", file=sys.stderr)
             with self._lock:
                 self._active_client = None
-                if not reaped_ok or group.reaped_code is None or group.lost_ownership:
+                if reaped_ok:
+                    self._has_unreaped = False
+                else:
                     self._worker_clean = False
                     self._has_unreaped = True
 
@@ -701,9 +727,16 @@ def supervise_scoped_launch(
     child = subprocess.Popen(cmd, env=child_env)
     verified_unit: str | None = None
     verified_cg_dir: Path | None = None
+    verified_marker_id: tuple[int, int] | None = None
     shutdown_deadline: float | None = None
     forwarded_signals = 0
     cleanup_ok = True
+
+    def _record_verified(u_name: str, cg_path: Path, m_id: tuple[int, int]) -> None:
+        nonlocal verified_unit, verified_cg_dir, verified_marker_id
+        verified_unit = u_name
+        verified_cg_dir = cg_path
+        verified_marker_id = m_id
 
     def _sync_signal(budget_s: float) -> None:
         nonlocal shutdown_deadline, forwarded_signals
@@ -736,10 +769,9 @@ def supervise_scoped_launch(
                 uid=uid,
                 proc_root=proc_root,
                 cgroup_root=cgroup_root,
+                on_verified=_record_verified,
             )
             if consumed is not None:
-                _inner_pid, verified_cg_dir = consumed
-                verified_unit = unit
                 break
             now = time.monotonic()
             if now >= ack_deadline:
@@ -768,6 +800,7 @@ def supervise_scoped_launch(
                 latch.drain_wake()
     finally:
         cleanup_deadline = time.monotonic() + 4.5
+        cleanup_scope_ack_if_same(norm_dir, token, verified_marker_id)
         if verified_cg_dir is not None and child.poll() is None and verified_cg_dir.is_dir():
             kill_knob = verified_cg_dir / "cgroup.kill"
             if kill_knob.is_file():

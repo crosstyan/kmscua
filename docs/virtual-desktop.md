@@ -54,13 +54,15 @@ env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u 
     --start-maximized about:blank </dev/null >&2 &
 browser=$!
 
-# When finished, stop the wrapper and remove "$profile" only after confirming no browser process uses it:
+# When finished, stop the wrapper and remove "$profile" only when exit is positively confirmed (pgrep rc=1):
 kill -TERM "$browser" 2>/dev/null || true
 wait "$browser" 2>/dev/null || true
-if ! pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
+rc=0
+pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1 || rc=$?
+if ! kill -0 "$browser" 2>/dev/null && [ "$rc" -eq 1 ]; then
   rm -rf -- "$profile"
 else
-  printf 'retaining live browser profile: %s\n' "$profile" >&2
+  printf 'retaining browser profile (exit unconfirmed): %s\n' "$profile" >&2
 fi
 ```
 
