@@ -455,6 +455,44 @@ def new_app_id() -> str:
     return secrets.token_hex(16)
 
 
+def count_sway_windows(tree: object) -> int:
+    if not isinstance(tree, dict):
+        raise RuntimeError("invalid Sway tree root")
+    stack: list[object] = [tree]
+    seen_ids: set[int] = set()
+    count = 0
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            raise RuntimeError("invalid Sway tree node")
+        nodes = node.get("nodes", [])
+        floating = node.get("floating_nodes", [])
+        if not isinstance(nodes, list) or not isinstance(floating, list):
+            raise RuntimeError("invalid Sway tree children")
+        ntype = node.get("type")
+        if ntype in ("con", "floating_con"):
+            pid = node.get("pid")
+            has_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+            app_id = node.get("app_id")
+            has_app_id = isinstance(app_id, str) and len(app_id) > 0
+            shell = node.get("shell")
+            has_shell = isinstance(shell, str) and len(shell) > 0
+            win_id = node.get("window")
+            has_x11_win = isinstance(win_id, int) and not isinstance(win_id, bool) and win_id > 0
+            if has_pid or has_app_id or has_shell or has_x11_win:
+                nid = node.get("id")
+                if isinstance(nid, int) and not isinstance(nid, bool):
+                    if nid not in seen_ids:
+                        seen_ids.add(nid)
+                        count += 1
+                else:
+                    count += 1
+                continue
+        stack.extend(nodes)
+        stack.extend(floating)
+    return count
+
+
 def _validate_private_dir_field(value: object, field: str, uid: int) -> Path:
     if not isinstance(value, str) or not value or not SAFE_PATH_RE.fullmatch(value):
         raise ValueError(f"invalid app-env {field}")

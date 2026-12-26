@@ -24,6 +24,7 @@ from session import (
     allocate_runtime_and_home,
     bind_pinned_socket,
     build_guest_env,
+    count_sway_windows,
     new_app_id,
     normalize_no_resolve,
     open_session_dir,
@@ -169,11 +170,11 @@ def serve_preview(listener, env):
             except (OSError, subprocess.SubprocessError):
                 pass
 
-def query_sway(swaysock, kind):
+def query_sway(swaysock, kind, timeout=2.0):
     opcode = {"get_outputs": 3, "get_tree": 4}[kind]
     header = struct.Struct("=6sII")
     with socket.socket(socket.AF_UNIX) as ipc:
-        ipc.settimeout(2)
+        ipc.settimeout(timeout)
         ipc.connect(swaysock)
         ipc.sendall(header.pack(b"i3-ipc", 0, opcode))
         with ipc.makefile("rb") as stream:
@@ -231,6 +232,9 @@ def serve(server, env, sway, bus, owner_fn, width, height, tablet, pointer, app_
                 return json.dumps(info).encode() + b"\n"
             case ["app-env"]:
                 return app_env_payload
+            case ["windows"]:
+                tree = query_sway(env["SWAYSOCK"], "get_tree", timeout=0.12)
+                return json.dumps({"count": count_sway_windows(tree)}, separators=(",", ":")).encode() + b"\n"
             case ["focus"]:
                 return json.dumps(focused(query("get_tree")) or {}).encode() + b"\n"
             case ["screencopy"]:

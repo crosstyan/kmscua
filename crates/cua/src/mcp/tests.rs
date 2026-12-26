@@ -146,3 +146,136 @@ fn change_detection_compares_geometry_and_rgb_only() {
     assert_eq!(CuaServer::changed_ratio(&a, &b), 0.125);
     assert_eq!(CuaServer::changed_ratio(&a, &RgbaImage::new(2, 4)), 1.0);
 }
+
+#[tokio::test]
+async fn empty_private_desktop_hint_appends_only_on_explicit_private_screenshots_and_preserves_view() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let p = std::path::Path::new("/tmp").join(format!(
+        "cua-hint-t-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&p).unwrap();
+    struct Clean(std::path::PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _clean = Clean(p.clone());
+    let _sock = UnixListener::bind(p.join("control.sock")).unwrap();
+    let dir_pin = Arc::new(std::fs::File::open(&p).unwrap());
+    let sock_pin = kmscua_desktop::backend::open_cuad_socket_pin(&p.join("control.sock")).unwrap().0;
+
+    struct HintMock {
+        endpoint: Endpoint,
+        win_count: AtomicI64, // -1 => None (error/unknown), >=0 => Some(n)
+        probes: AtomicUsize,
+    }
+    impl Backend for HintMock {
+        fn handedness(&self) -> Option<Handedness> {
+            Some(Handedness::normal("mock private"))
+        }
+        fn requires_layout_guard(&self) -> bool {
+            true
+        }
+        fn endpoint(&self) -> Endpoint {
+            self.endpoint.clone()
+        }
+        fn window_count(&self) -> Option<u32> {
+            self.probes.fetch_add(1, Ordering::AcqRel);
+            let v = self.win_count.load(Ordering::Acquire);
+            (v >= 0).then_some(v as u32)
+        }
+        fn call(&self, req: &Request) -> anyhow::Result<Reply> {
+            let mut payload = Vec::new();
+            let data = match req {
+                Request::Screenshot { region, .. } => {
+                    let r = region.unwrap_or(Rect { x: 0, y: 0, width: 320, height: 200 });
+                    image::RgbaImage::new(r.width, r.height)
+                        .write_to(&mut std::io::Cursor::new(&mut payload), image::ImageFormat::Png)?;
+                    json!({
+                        "origin_x":r.x, "origin_y":r.y, "width":r.width, "height":r.height,
+                        "source_width":r.width, "source_height":r.height, "scale":1.0,
+                        "mime":"image/png", "grab_ms":0, "encode_ms":0, "layout_rev":1
+                    })
+                }
+                _ => json!({}),
+            };
+            Ok(Reply { header: Header { ok: true, error: None, data, bytes: payload.len() as u64 }, payload })
+        }
+    }
+
+    // 1. Private endpoint with 0 windows -> image at [0], exact hint at [1], View preserved!
+    let priv_mock = Arc::new(HintMock {
+        endpoint: Endpoint::Private {
+            dir: p.clone(),
+            dir_pin: dir_pin.clone(),
+            original_pin: sock_pin.clone(),
+        },
+        win_count: AtomicI64::new(0),
+        probes: AtomicUsize::new(0),
+    });
+    let server = CuaServer::new(priv_mock.clone(), 320);
+    let shot0 = server.screenshot(params(json!({}))).await.unwrap();
+    assert_eq!(shot0.content.len(), 2);
+    assert!(shot0.content[0].as_image().is_some());
+    assert_eq!(
+        shot0.content[1].as_text().unwrap().text,
+        "No app windows on this private desktop yet. Start an app with private-desktop/control DIR run -- PROGRAM."
+    );
+    assert_eq!(priv_mock.probes.load(Ordering::Acquire), 1);
+
+    // zoom, wait, wait_for_stable must NOT probe window_count!
+    let zoom_res = server.zoom(params(json!({"region":[0,0,40,40]}))).await.unwrap();
+    assert_eq!(zoom_res.content.len(), 1);
+    let wait_res = server.wait(params(json!({"duration":0.0}))).await.unwrap();
+    assert_eq!(wait_res.content.len(), 1);
+    let stable_res = server.wait_for_stable(params(json!({"quiet_ms":10, "timeout_ms":30}))).await.unwrap();
+    assert_eq!(stable_res.content.len(), 2); // text + image, no empty hint
+    assert_eq!(priv_mock.probes.load(Ordering::Acquire), 1, "implicit frames/samples must not probe windows");
+
+    // Failed/unknown window_count (None) returns [image] only AND keeps View alive for click!
+    priv_mock.win_count.store(-1, Ordering::Release);
+    let shot_unknown = server.screenshot(params(json!({}))).await.unwrap();
+    assert_eq!(shot_unknown.content.len(), 1);
+    assert!(server.view().is_ok());
+
+    // Populated desktop (count = 1) returns [image] only; batch ordering preserves hint right after screenshot!
+    priv_mock.win_count.store(0, Ordering::Release);
+    let (stream, _other) = tokio::io::duplex(64);
+    let service = rmcp::service::serve_directly(server.clone(), stream, None);
+    let ctx =
+        rmcp::service::RequestContext::new(rmcp::model::NumberOrString::Number(1), service.peer().clone());
+    let req = rmcp::model::CallToolRequestParams::new("computer_batch".to_owned()).with_arguments(
+        json!({"actions":[{"action":"screenshot"},{"action":"move","x":10,"y":10}]})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let batch0 = server.call_tool(req, ctx).await.unwrap();
+    assert_eq!(batch0.content.len(), 2);
+    assert!(batch0.content[0].as_image().is_some());
+    assert!(batch0.content[1].as_text().unwrap().text.contains("No app windows"));
+
+    priv_mock.win_count.store(1, Ordering::Release);
+    let shot1 = server.screenshot(params(json!({}))).await.unwrap();
+    assert_eq!(shot1.content.len(), 1);
+
+    // 2. Non-private (Untracked / Cuad) endpoint NEVER schedules window_count!
+    let non_priv = Arc::new(HintMock {
+        endpoint: Endpoint::Untracked,
+        win_count: AtomicI64::new(0),
+        probes: AtomicUsize::new(0),
+    });
+    let non_priv_server = CuaServer::new(non_priv.clone(), 320);
+    let np_shot = non_priv_server.screenshot(params(json!({}))).await.unwrap();
+    assert_eq!(np_shot.content.len(), 1);
+    assert_eq!(non_priv.probes.load(Ordering::Acquire), 0);
+}

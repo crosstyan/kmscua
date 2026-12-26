@@ -1,6 +1,7 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{SocketAddr, UnixStream};
@@ -180,6 +181,65 @@ impl PrivateDesktop {
 
     fn request(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         self.request_with_timeout(args, limit, DEFAULT_TIMEOUT)
+    }
+
+    fn query_window_count(&self, budget: Duration) -> Result<u32> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        let deadline = Instant::now() + budget;
+        let path = self.dir.join("control.sock");
+        self.verify_socket()?;
+        let mut conn = kmscua::connect_unix_until(&path, deadline)?;
+        self.verify_socket()?;
+        conn.set_nonblocking(true)?;
+
+        let req = b"[\"windows\"]";
+        let mut written = 0usize;
+        while written < req.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "window count write timed out");
+            let ts = Timespec::try_from(left)?;
+            let fd = conn.as_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+            ensure!(poll(&mut fds, Some(&ts))? > 0, "window count write poll timed out");
+            match conn.write(&req[written..]) {
+                Ok(0) => bail!("private control closed during write"),
+                Ok(n) => written += n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        conn.shutdown(Shutdown::Write)?;
+
+        const MAX_REPLY: usize = 1 + 128;
+        let mut buf = Vec::with_capacity(32);
+        let mut chunk = [0u8; 64];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "window count read timed out");
+            let ts = Timespec::try_from(left)?;
+            let fd = conn.as_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            ensure!(poll(&mut fds, Some(&ts))? > 0, "window count read poll timed out");
+            match conn.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    ensure!(buf.len() <= MAX_REPLY, "window count response too large");
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.verify_socket()?;
+        ensure!(buf.first() == Some(&b'+'), "private desktop rejected windows query");
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WindowsReply {
+            count: u32,
+        }
+        let parsed: WindowsReply = serde_json::from_slice(&buf[1..])?;
+        Ok(parsed.count)
     }
 
     fn request_with_timeout(&self, args: &[&str], limit: u64, timeout: Duration) -> Result<Vec<u8>> {
@@ -540,6 +600,10 @@ impl Backend for PrivateDesktop {
         }
     }
 
+    fn window_count(&self) -> Option<u32> {
+        self.query_window_count(Duration::from_millis(150)).ok()
+    }
+
     fn focused(&self) -> Option<Result<String>> {
         Some(self.focus_json().map(|v| Self::format_focus(&v)))
     }
@@ -752,6 +816,69 @@ mod tests {
         assert!(err.contains("private session replaced"), "{err}");
         let move_err = desk.call(&Request::PointerMove { x: 1, y: 1 }).unwrap_err().to_string();
         assert!(move_err.contains("private session replaced"), "{move_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn window_count_handles_exact_frames_legacy_errors_malformed_json_and_150ms_timeout() -> Result<()> {
+        let serve_once = |reply_fn: Box<dyn FnOnce() -> Vec<u8> + Send>| -> Result<Option<u32>> {
+            let dir =
+                tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+            let listener = UnixListener::bind(dir.path().join("control.sock"))?;
+            let handle = thread::spawn(move || -> Result<()> {
+                let mut f = Some(reply_fn);
+                for stream in listener.incoming() {
+                    let mut stream = stream?;
+                    let mut body = Vec::new();
+                    if stream.read_to_end(&mut body)? == 0 {
+                        break;
+                    }
+                    let args: Vec<String> = serde_json::from_slice(&body)?;
+                    match args[0].as_str() {
+                        "info" => {
+                            write!(stream, "+{}", json!({"backend":"sway","width":320,"height":200}))?;
+                        }
+                        "windows" => {
+                            let bytes = f.take().unwrap()();
+                            let _ = stream.write_all(&bytes);
+                            break;
+                        }
+                        other => bail!("unexpected {other}"),
+                    }
+                }
+                Ok(())
+            });
+            let desk = PrivateDesktop::open(dir.path())?;
+            let t0 = Instant::now();
+            let out = desk.window_count();
+            let elapsed = t0.elapsed();
+            assert!(elapsed < Duration::from_millis(250), "window_count took {elapsed:?}");
+            let _ = handle.join().unwrap();
+            Ok(out)
+        };
+
+        assert_eq!(serve_once(Box::new(|| b"+{\"count\":0}\n".to_vec()))?, Some(0));
+        assert_eq!(serve_once(Box::new(|| b"+{\"count\":3}\n".to_vec()))?, Some(3));
+        // Old launcher rejecting `windows`:
+        assert_eq!(serve_once(Box::new(|| b"-invalid private desktop command or arguments".to_vec()))?, None);
+        // Negative, extra fields, or oversized (>128B JSON) responses:
+        assert_eq!(serve_once(Box::new(|| b"+{\"count\":-1}\n".to_vec()))?, None);
+        assert_eq!(serve_once(Box::new(|| b"+{\"count\":0,\"title\":\"leak\"}\n".to_vec()))?, None);
+        assert_eq!(
+            serve_once(Box::new(|| {
+                let pad = " ".repeat(140);
+                format!("+{{\"count\":0{pad}}}\n").into_bytes()
+            }))?,
+            None
+        );
+        // Hung launcher sleeping 400ms must time out within ~150ms without blocking screenshot!
+        assert_eq!(
+            serve_once(Box::new(|| {
+                thread::sleep(Duration::from_millis(400));
+                b"+{\"count\":0}\n".to_vec()
+            }))?,
+            None
+        );
         Ok(())
     }
 }

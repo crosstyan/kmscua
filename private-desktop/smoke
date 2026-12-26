@@ -389,10 +389,33 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
     import errno
     import signal
     from session import (
+        count_sway_windows,
         parse_stat_starttime,
         signal_verified_orphan,
         sweep_session_orphans,
     )
+
+    # 0. Sway get_tree window count fixtures: empty, split+unfocused, floating, scratchpad/hidden, Xwayland, malformed.
+    assert count_sway_windows({"type": "root", "nodes": [{"type": "output", "name": "HEADLESS-1", "nodes": [{"type": "workspace", "nodes": [], "floating_nodes": []}]}]}) == 0
+    assert count_sway_windows({
+        "type": "root",
+        "nodes": [
+            {"type": "output", "name": "__i3", "nodes": [{"type": "workspace", "floating_nodes": [{"id": 7, "type": "floating_con", "pid": 400, "focused": False}]}]},
+            {"type": "output", "name": "HEADLESS-1", "nodes": [{"type": "workspace", "nodes": [
+                {"id": 2, "type": "con", "nodes": [
+                    {"id": 3, "type": "con", "pid": 100, "app_id": "foot", "focused": False},
+                    {"id": 4, "type": "con", "window": 4194308, "shell": "xwayland", "focused": True},
+                ]},
+            ], "floating_nodes": [{"id": 5, "type": "floating_con", "app_id": "dialog"}]}]},
+        ],
+    }) == 4
+    for malformed in (None, [], {"type": "root", "nodes": "bad"}):
+        try:
+            count_sway_windows(malformed)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"accepted malformed tree {malformed}")
 
     # 1. Process names containing spaces and closing parens parse field 22 (starttime) cleanly.
     fake_stat = b"4242 (tricky ) name)) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 1000 10"
@@ -902,6 +925,13 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
             assert tools.isdisjoint({"hold_key", "left_mouse_down", "left_mouse_up", "pen_stroke"})
 
             # Launch demo into s1 via local `control DIR run --` and drive it over p1's MCP stdio!
+            # Before launching demo, empty s1 must report 0 windows and append the empty-screen hint!
+            assert json.loads(subprocess.check_output([HERE / "control", s1, "windows"], timeout=5)) == {"count": 0}
+            empty_shot = rpc(p1, 90, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+            assert len(empty_shot["content"]) == 2, empty_shot
+            assert empty_shot["content"][0]["type"] == "image"
+            assert "No app windows on this private desktop yet." in empty_shot["content"][1]["text"]
+
             run_cmd = [HERE / "control", s1, "run", "--"]
             if xwayland:
                 run_cmd.extend(["env", "GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb"])
@@ -916,7 +946,9 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
                 assert time.monotonic() < until, foc
                 time.sleep(0.05)
 
+            assert json.loads(subprocess.check_output([HERE / "control", s1, "windows"], timeout=5)) == {"count": 1}
             shot = rpc(p1, 5, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+            assert len(shot["content"]) == 1, "populated desktop must omit empty-screen hint"
             png = base64.b64decode(shot["content"][0]["data"])
             assert struct.unpack(">II", png[16:24]) == (320, 240)
 

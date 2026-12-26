@@ -476,6 +476,10 @@ pub fn request_timeout(req: &Request) -> Duration {
     }
 }
 
+pub fn connect_unix_until(path: &Path, deadline: Instant) -> Result<UnixStream> {
+    connect_cancellable(path, deadline, &CancelHandle::new())
+}
+
 fn connect_cancellable(path: &Path, deadline: Instant, cancel: &CancelHandle) -> Result<UnixStream> {
     use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 

@@ -153,6 +153,8 @@ const CLEANUP_BUTTON_TIMEOUT: Duration = Duration::from_millis(500);
 const PRIVATE_REPLACED_NOTICE: &str = "Private desktop replaced. Reconnect MCP to the intended session.";
 const CUAD_REPLACED_NEEDS_SHOT_NOTICE: &str = "cuad socket replaced. Use a fresh screenshot before input.";
 const CUAD_REPLACED_NEW_SHOT_NOTICE: &str = "cuad socket replaced. Use the new screenshot for input.";
+const EMPTY_PRIVATE_DESKTOP_HINT: &str =
+    "No app windows on this private desktop yet. Start an app with private-desktop/control DIR run -- PROGRAM.";
 
 #[derive(Clone)]
 pub struct CuaServer {
@@ -1075,7 +1077,15 @@ impl CuaServer {
             let _ = self.wait_pixels(None, Until::Stable(600), 8000, 0.002).await?;
         }
         let max_side = p.max_side.or(Some(self.max_side));
-        Ok(CallToolResult::success(vec![self.shot_full_side(max_side).await?]))
+        let image = self.shot_full_side(max_side).await?;
+        let mut content = vec![image];
+        if matches!(self.backend.endpoint(), Endpoint::Private { .. }) {
+            let backend = self.backend.clone();
+            if let Ok(Some(0)) = tokio::task::spawn_blocking(move || backend.window_count()).await {
+                content.push(Content::text(EMPTY_PRIVATE_DESKTOP_HINT));
+            }
+        }
+        Ok(CallToolResult::success(content))
     }
 
     #[tool(

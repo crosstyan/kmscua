@@ -106,6 +106,10 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    fn window_count(&self) -> Option<u32> {
+        None
+    }
+
     fn doctor(&self, buttons: Option<Handedness>) -> String {
         let v = match self.call(&Request::Status).and_then(|r| r.data::<Status>()) {
             Ok(s) => serde_json::json!({ "daemon": s, "buttons": buttons }),
