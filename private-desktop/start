@@ -2063,7 +2063,16 @@ def _can_use_auto_lazy_scope(
         self_rel = read_unified_cgroup("self", proc_root=proc_root)
     except (OSError, RuntimeError):
         return False
-    if not self_rel.startswith("/user.slice/"):
+    uid = os.getuid()
+    user_svc_prefix = f"/user.slice/user-{uid}.slice/user@{uid}.service/"
+    user_svc_procs = (
+        cgroup_root / f"user.slice/user-{uid}.slice/user@{uid}.service/cgroup.procs"
+    )
+    # Require that the caller itself already resides inside `user@<uid>.service/...` (with
+    # writable `user@<uid>.service/cgroup.procs` LCA) so `control DIR run --` from the same
+    # session (e.g. excluding SSH `session-N.scope` outside `user@<uid>.service`) can always
+    # migrate into the delegated scope without `EACCES` on root-owned `user-<uid>.slice`.
+    if not self_rel.startswith(user_svc_prefix) or not os.access(user_svc_procs, os.W_OK):
         return False
     try:
         _sr, _sc, has_expand_no = _probe_scoped_manager(

@@ -4125,7 +4125,7 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
                 b"%d (guest) S 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 900 0 0\n"
             )
             for pid_r3, cg_unit, env_payload, unreadable in (
-                (921, "cua-appsvo.scope", b"", True),
+                (921, "cua-appsvo.scope/delegated-sub", b"", True),
                 (922, "other.scope", b"", True),
                 (
                     923,
@@ -4605,6 +4605,26 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
             aside_p.rmdir()
             (repl_p / "replacement-sentinel.txt").unlink()
             repl_p.rmdir()
+
+        # SSH `session-N.scope` outside `user@<uid>.service/...` MUST disable auto-lazy-scope
+        # so `control DIR run --` over SSH never hits `EACCES` migrating across `user-<uid>.slice`!
+        ssh_latch = u_start.SignalLatch()
+        try:
+            with _mock.patch.object(
+                u_start,
+                "read_unified_cgroup",
+                return_value=f"/user.slice/user-{os.getuid()}.slice/session-7.scope",
+            ):
+                assert (
+                    u_start._can_use_auto_lazy_scope(
+                        proc_root=Path("/proc"),
+                        cgroup_root=Path("/sys/fs/cgroup"),
+                        latch=ssh_latch,
+                    )
+                    is False
+                )
+        finally:
+            ssh_latch.close()
 
         # R3 Nit #2: `start`, `control`, and `view` share an identical bootstrap implementation!
         start_lns = (HERE / "start").read_text().splitlines()
@@ -5732,8 +5752,24 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
         try:
             cap_modes: list[list[str]] = [[]]
             has_swap_zero = False
+            self_cg_line = (
+                Path("/proc/self/cgroup").read_text().strip()
+                if Path("/proc/self/cgroup").is_file()
+                else ""
+            )
+            self_cg_rel = (
+                self_cg_line.split("0::", 1)[1].strip() if "0::" in self_cg_line else ""
+            )
+            my_uid_e2e = os.getuid()
+            user_svc_procs_e2e = Path(
+                f"/sys/fs/cgroup/user.slice/user-{my_uid_e2e}.slice/user@{my_uid_e2e}.service/cgroup.procs"
+            )
+            in_user_service_cg = self_cg_rel.startswith(
+                f"/user.slice/user-{my_uid_e2e}.slice/user@{my_uid_e2e}.service/"
+            ) and os.access(user_svc_procs_e2e, os.W_OK)
             if (
-                shutil.which("systemctl")
+                in_user_service_cg
+                and shutil.which("systemctl")
                 and shutil.which("systemd-run")
                 and Path("/sys/fs/cgroup/cgroup.controllers").is_file()
             ):
@@ -5784,7 +5820,7 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                     "Skipped: capped cua --private-lazy lifecycle (user cgroup v2 memory scope unavailable)"
                 )
 
-            auto_scoped = len(cap_modes) > 1
+            auto_scoped = len(cap_modes) > 1 and in_user_service_cg
 
             def _read_proc_env_dict(pid: int) -> dict[str, str]:
                 raw = Path(f"/proc/{pid}/environ").read_bytes()

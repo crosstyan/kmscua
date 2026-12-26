@@ -2287,13 +2287,13 @@ def _stream_environ_has_markers(
         os.close(fd)
 
 
-def _read_unified_cgroup_leaf_strict(
+def _read_unified_cgroup_parts_strict(
     pdir: Path,
     *,
     strict: bool,
-) -> tuple[str | None, bool]:
-    """Read unified cgroup v2 leaf name from world-readable `/proc/<pid>/cgroup`.
-    Returns `(leaf_name, vanished)`. Raises `_ProcInspectError` when `strict=True` and
+) -> tuple[tuple[str, ...] | None, bool]:
+    """Read unified cgroup v2 path components from world-readable `/proc/<pid>/cgroup`.
+    Returns `(parts_tuple, vanished)`. Raises `_ProcInspectError` when `strict=True` and
     `cgroup` is unreadable or malformed while the process still exists."""
     try:
         raw_cg = _read_bounded_strict(pdir / "cgroup", limit=16384)
@@ -2313,7 +2313,7 @@ def _read_unified_cgroup_leaf_strict(
         if strict:
             raise _ProcInspectError(f"invalid cgroup path for {pdir}: {rel!r}")
         return None, False
-    return Path(rel).name, False
+    return Path(rel).parts, False
 
 
 def match_session_orphan(
@@ -2367,17 +2367,17 @@ def match_session_orphan(
     # - Out-of-scope processes with unreadable `environ` (`EACCES`) are positively proved not
     #   to belong to this session's scope (never signaled; readable `environ` is still checked).
     if scope_unit is not None:
-        cg_leaf, vanished = _read_unified_cgroup_leaf_strict(pdir, strict=strict)
+        cg_parts, vanished = _read_unified_cgroup_parts_strict(pdir, strict=strict)
         if vanished:
             return None
-        if cg_leaf == scope_unit:
+        if cg_parts is not None and scope_unit in cg_parts:
             return ticks
         try:
             matched = _stream_environ_has_markers(
                 pdir / "environ", want_id, want_rt, owner_uid=uid
             )
         except _ProcInspectError:
-            if cg_leaf is not None:
+            if cg_parts is not None:
                 return None
             if strict:
                 raise
@@ -2754,6 +2754,7 @@ def sweep_session_orphans(
             send_fn(pfd, sig)
             return True
         except ProcessLookupError:
+            confirmed_exited.add(key)
             pinned.pop(key, None)
             try:
                 os.close(pfd)
@@ -2762,6 +2763,7 @@ def sweep_session_orphans(
             return False
         except OSError as err:
             if err.errno == errno.ESRCH:
+                confirmed_exited.add(key)
                 pinned.pop(key, None)
                 try:
                     os.close(pfd)

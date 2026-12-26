@@ -411,6 +411,8 @@ def _checkpoint(stage: str) -> None:
 
 lock_dir: str | None = None
 stage_lib: str | None = None
+stage_lib_path: str | None = None
+stage_lib_ready = False
 lib_backup_dir: str | None = None
 bin_work_dir: str | None = None
 publish_committed = False
@@ -441,6 +443,7 @@ try:
 
     stage_lib = tempfile.mkdtemp(prefix=".private-desktop.stage.", dir=kmscua_libdir)
     os.chmod(stage_lib, 0o755)
+    stage_lib_path = stage_lib
     lib_backup_dir = tempfile.mkdtemp(prefix=".private-desktop.bak.", dir=kmscua_libdir)
     os.chmod(lib_backup_dir, 0o700)
     bin_work_dir = tempfile.mkdtemp(prefix=".kmscua-bin-stage.", dir=bindir)
@@ -507,6 +510,7 @@ try:
 
     _checkpoint("after_old_lib_backup")
 
+    stage_lib_ready = True
     os.rename(stage_lib, libdir)
     stage_lib = None
     moved_lib = True
@@ -592,6 +596,12 @@ except BaseException as exc:
             and not os.path.islink(lib_bak_path)
             and os.path.isdir(lib_bak_path)
         )
+        eff_moved_lib = moved_lib or (
+            stage_lib_ready
+            and bool(stage_lib_path)
+            and not os.path.lexists(stage_lib_path)
+            and os.path.lexists(libdir)
+        )
         eff_had_lib = had_old_lib or lib_bak_exists
         if eff_had_lib:
             try:
@@ -601,7 +611,7 @@ except BaseException as exc:
                 else:
                     if test_hook == "fail_restore_lib":
                         raise OSError(errno.EIO, "injected helper restore failure")
-                    if moved_lib and os.path.lexists(libdir):
+                    if eff_moved_lib and os.path.lexists(libdir):
                         shutil.rmtree(libdir)
                     if os.path.lexists(libdir):
                         raise OSError(errno.EEXIST, f"destination still exists at {libdir}")
@@ -612,7 +622,7 @@ except BaseException as exc:
                     f"install.sh: failed to restore {libdir} ({rerr}); retaining backup at {lib_backup_dir}",
                     file=sys.stderr,
                 )
-        elif moved_lib and os.path.lexists(libdir):
+        elif eff_moved_lib and os.path.lexists(libdir):
             try:
                 shutil.rmtree(libdir)
             except OSError as rerr:

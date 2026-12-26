@@ -2605,13 +2605,15 @@ impl LazyTransportGuard {
         if trimmed.is_empty() {
             return;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if val.get("method").and_then(|m| m.as_str()).is_some() {
-                if let Some(id_val) = val.get("id").filter(|v| !v.is_null()) {
-                    if let Ok(id_key) = serde_json::to_string(id_val) {
-                        self.pending_request_ids.lock().unwrap().insert(id_key);
-                    }
-                }
+        // Only track requests that deserialize as `rmcp::model::ClientJsonRpcMessage::Request`
+        // (matching `rmcp`'s own codec); malformed requests or unknown methods that fail
+        // `ClientRequest` deserialization produce `"id": null` parse errors in `rmcp` rather
+        // than an ID-bearing response.
+        if let Ok(rmcp::model::JsonRpcMessage::Request(req)) =
+            serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(trimmed)
+        {
+            if let Ok(id_key) = serde_json::to_string(&req.id) {
+                self.pending_request_ids.lock().unwrap().insert(id_key);
             }
         }
     }
@@ -2895,30 +2897,48 @@ impl<W> GuardedWriter<W> {
         }
     }
 
+    fn extract_response_id_key(buf: &[u8], oversized: bool) -> Option<String> {
+        let s = std::str::from_utf8(buf).ok()?.trim_start();
+        if !oversized {
+            let val = serde_json::from_str::<serde_json::Value>(s.trim_end()).ok()?;
+            if let Some(id_val) = val.get("id").filter(|v| !v.is_null()) {
+                if let Ok(req_id) = serde_json::from_value::<rmcp::model::RequestId>(id_val.clone()) {
+                    return serde_json::to_string(&req_id).ok();
+                }
+                return serde_json::to_string(id_val).ok();
+            }
+            return None;
+        }
+        // `rmcp` serializes `JsonRpcResponse` and `JsonRpcError` as
+        // `{"jsonrpc":"2.0","id":<RequestId>,"result":...}` or `,"error":...}`; stream-deserialize
+        // `<RequestId>` directly from the retained prefix so >8 MiB screenshot responses still
+        // clear their pending request ID!
+        let rest = s.strip_prefix("{\"jsonrpc\":\"2.0\",\"id\":")?;
+        let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<rmcp::model::RequestId>();
+        let req_id = stream.next()?.ok()?;
+        serde_json::to_string(&req_id).ok()
+    }
+
     fn observe_written_bytes(&mut self, written: &[u8]) {
+        const MAX_FULL_OUT_LINE: usize = 8 << 20;
+        const OVERSIZED_PREFIX_KEEP: usize = 4096;
         if !written.is_empty() {
             self.has_unflushed_bytes = true;
         }
         for &b in written {
             if b == b'\n' {
-                if !self.out_line_oversized {
-                    if let Ok(s) = std::str::from_utf8(&self.out_line_buf) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(s.trim()) {
-                            if let Some(id_val) = val.get("id").filter(|v| !v.is_null()) {
-                                if let Ok(id_key) = serde_json::to_string(id_val) {
-                                    self.unflushed_response_ids.push(id_key);
-                                }
-                            }
-                        }
-                    }
+                if let Some(id_key) =
+                    Self::extract_response_id_key(&self.out_line_buf, self.out_line_oversized)
+                {
+                    self.unflushed_response_ids.push(id_key);
                 }
                 self.out_line_buf.clear();
                 self.out_line_oversized = false;
             } else if !self.out_line_oversized {
-                if self.out_line_buf.len() < (8 << 20) {
+                if self.out_line_buf.len() < MAX_FULL_OUT_LINE {
                     self.out_line_buf.push(b);
                 } else {
-                    self.out_line_buf.clear();
+                    self.out_line_buf.truncate(OVERSIZED_PREFIX_KEEP);
                     self.out_line_oversized = true;
                 }
             }
@@ -3103,6 +3123,9 @@ where
                     return;
                 }
             }
+            let notified = guard_watchdog.write_stall_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if guard_watchdog.is_write_still_stalled(write_stall_budget) {
                 guard_watchdog
                     .abort_stalled_transport("MCP stdout write stalled without progress (incomplete output)");
@@ -3118,7 +3141,6 @@ where
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
-            let notified = guard_watchdog.write_stall_notify.notified();
             tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut watchdog_stop) => return,
@@ -3129,7 +3151,7 @@ where
                         std::future::pending::<()>().await;
                     }
                 } => {}
-                _ = notified => {}
+                _ = &mut notified => {}
                 _ = async {
                     match next_dl {
                         Some(dl) => tokio::time::sleep_until(dl).await,
@@ -3623,6 +3645,51 @@ mod preflight_tests {
                 fullq_err.to_string().contains("incomplete output")
                     || fullq_err.to_string().contains("stalled"),
                 "{fullq_err:#}"
+            );
+        }
+
+        // 7. Unknown post-init JSON-RPC method (which `rmcp` answers with `"id": null` parse error)
+        // followed by clean EOF MUST succeed cleanly (`Ok(())`), AND `GuardedWriter` extracts IDs
+        // from >8 MiB response lines via retained prefix!
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (mut c_in, s_in) = tokio::io::duplex(16 * 1024);
+            let (s_out, c_out) = tokio::io::duplex(64 * 1024);
+            let (lazy_unk, pol_unk) = make_lazy();
+            let srv_unk = tokio::spawn(async move {
+                super::serve_stdio_lazy_with_io(s_in, s_out, lazy_unk, pol_unk, Some(320), false).await
+            });
+            let mut lines_unk = BufReader::new(c_out).lines();
+            let init_lines = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"unk\",\"version\":\"1\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+            );
+            c_in.write_all(init_lines.as_bytes()).await.unwrap();
+            c_in.flush().await.unwrap();
+            let _ = lines_unk.next_line().await.unwrap().expect("init reply");
+            c_in.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"custom/unknown_probe\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+            c_in.flush().await.unwrap();
+            let unk_reply = lines_unk.next_line().await.unwrap().expect("unknown method error reply");
+            assert!(unk_reply.contains("\"error\""), "{unk_reply}");
+            drop(c_in);
+            while lines_unk.next_line().await.unwrap().is_some() {}
+            srv_unk.await.unwrap().expect("unknown post-init method falsely poisoned EOF drain!");
+
+            // Also verify >8 MiB response line clears its pending request ID via retained prefix!
+            let big_prefix = b"{\"jsonrpc\":\"2.0\",\"id\":\"big-shot-9\",\"result\":{\"blob\":\"".as_slice();
+            assert_eq!(
+                super::GuardedWriter::<tokio::io::Sink>::extract_response_id_key(big_prefix, true).as_deref(),
+                Some("\"big-shot-9\"")
+            );
+            let big_num_prefix = b"{\"jsonrpc\":\"2.0\",\"id\":4242,\"result\":{\"blob\":\"".as_slice();
+            assert_eq!(
+                super::GuardedWriter::<tokio::io::Sink>::extract_response_id_key(big_num_prefix, true)
+                    .as_deref(),
+                Some("4242")
             );
         }
     }
