@@ -8,7 +8,7 @@ Linux computer use over stdio MCP. The host agent supplies the model.
 
 | Use case | MCP server | Input and focus | Cost and limits |
 |---|---|---|---|
-| Isolated desktop on demand (zero idle cost) | [`cua --private-lazy mcp`](docs/private-desktop.md) | Headless Sway launched on first tool call, independent pointer, keyboard, optional tablet, read-only viewer | 0 processes/sockets while idle; CPU rendering, temporary home, optional Xwayland & cgroup memory cap |
+| Isolated desktop on demand (zero idle cost) | [`cua --private-lazy mcp`](docs/private-desktop.md) | Headless Sway launched on first tool call, independent pointer, keyboard, optional tablet, read-only viewer | 0 additional processes/sockets while idle; CPU rendering, temporary home, optional Xwayland & cgroup memory cap |
 | Paint or persist across MCP reconnects | [`cua --private DIR mcp`](docs/private-desktop.md) | Attach to a running headless Sway session | Manual lifetime (`private-desktop/start DIR ...`) |
 | Run an X11 app in CI | `cua --x11 env mcp` | Xvfb and XTEST, independent focus | No root, GPU, Wayland or pen. Optional window manager |
 | Test the DRM and uinput path off seat0 | [`cuad` on vkms](docs/virtual-desktop.md) | Weston, virtual DRM card, udev seat | Root setup, kernel support, software rendering, host session bus |
@@ -37,7 +37,7 @@ packaging/install.sh --private-only
 codex mcp add studio -- /usr/local/bin/cua --private-lazy mcp
 ```
 
-`initialize` and `tools/list` open zero sockets, spawn zero processes, and create zero directories. The first recognized `tools/call` (such as `doctor` or `screenshot`) starts an isolated headless Sway desktop and tears everything down automatically when MCP disconnects (including `SIGKILL` of `cua`). Call MCP `doctor` (or take an initial `screenshot`) to get `run_argv_prefix` (`["<control>", "<dir>", "run", "--"]`) for launching apps into that session. Optional flags before `mcp`: `--size WIDTHxHEIGHT`, `--xwayland`, `--tablet` (requires `install.sh --with-tablet` or `private-desktop/build-tablet`), and `--memory-max SIZE [--memory-swap-max SIZE]`.
+`initialize` and `tools/list` open zero sockets, spawn zero additional processes, and create zero directories. The first recognized `tools/call` (such as `doctor` or `screenshot`) starts an isolated headless Sway desktop and tears everything down automatically when MCP disconnects (including `SIGKILL` of `cua`). A successful MCP `doctor` call returns `run_argv_prefix` (`["<control>", "<dir>", "run", "--"]`) for launching apps into that session, and an explicit `screenshot` when no windows exist yet appends a POSIX-quoted `<control> <dir> run -- PROGRAM` shell hint. Optional flags before `mcp`: `--size WIDTHxHEIGHT`, `--xwayland`, `--tablet` (requires `install.sh --with-tablet` or `private-desktop/build-tablet`), and `--memory-max SIZE [--memory-swap-max SIZE]`.
 
 For an eager MCP-owned desktop at a caller-chosen `0700` session directory, run `private-desktop/start "$session" ... --mcp` and remove the empty directory after the client exits:
 

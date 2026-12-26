@@ -22,9 +22,25 @@ class Pointer:
         self.connection = socket.socket(socket.AF_UNIX)
         try:
             self._check_live()
-            self.connection.settimeout(2)
-            self.connection.connect(display)
             self.connection.setblocking(False)
+            connect_deadline = time.monotonic() + 2.0
+            try:
+                self.connection.connect(display)
+            except BlockingIOError:
+                while True:
+                    self._check_live()
+                    left = connect_deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("private display connect timed out") from None
+                    rlist = [self._stop_fd] if self._stop_fd >= 0 else []
+                    readable, writable, _ = select.select(rlist, [self.connection], [], left)
+                    if readable:
+                        self._check_live()
+                    if self.connection in writable:
+                        err = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if err != 0:
+                            raise OSError(err, f"private display connect failed: {err}") from None
+                        break
             self.manager = None
             self.send(DISPLAY, 1, words(REGISTRY))
             self.sync(MANAGER)

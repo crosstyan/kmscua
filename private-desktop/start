@@ -1,21 +1,72 @@
 #!/usr/bin/env python3
 
+import os
+import stat
+import sys
+
+
+def _constrain_import_paths() -> None:
+    sys.dont_write_bytecode = True
+    uid = os.getuid()
+    helper_dir = os.path.dirname(os.path.realpath(__file__))
+    hst = os.lstat(helper_dir)
+    if not stat.S_ISDIR(hst.st_mode) or hst.st_uid not in (0, uid) or (hst.st_mode & 0o022):
+        raise RuntimeError(f"untrusted private-desktop helper directory: {helper_dir}")
+    for mod_file in ("session.py", "pointer.py", "tablet.py"):
+        mp = os.path.join(helper_dir, mod_file)
+        if os.path.lexists(mp):
+            mst = os.lstat(mp)
+            if (
+                stat.S_ISLNK(mst.st_mode)
+                or not stat.S_ISREG(mst.st_mode)
+                or mst.st_uid not in (0, uid)
+                or (mst.st_mode & 0o022)
+            ):
+                raise RuntimeError(f"untrusted private-desktop helper module: {mp}")
+
+    def _trusted_stdlib_entry(entry: str) -> bool:
+        if not entry or not entry.startswith("/"):
+            return False
+        real = os.path.realpath(entry)
+        cur = "/"
+        parts = [p for p in real.split("/") if p]
+        for idx, part in enumerate(parts):
+            cur = os.path.join(cur, part)
+            try:
+                cst = os.lstat(cur)
+            except OSError:
+                return False
+            if stat.S_ISLNK(cst.st_mode) or cst.st_uid not in (0, uid):
+                return False
+            if idx == len(parts) - 1:
+                if (cst.st_mode & 0o022) != 0:
+                    return False
+            elif (cst.st_mode & 0o022) and not (cst.st_mode & stat.S_ISVTX):
+                return False
+        return True
+
+    cleaned = [helper_dir]
+    for item in sys.path:
+        if item != helper_dir and _trusted_stdlib_entry(item) and item not in cleaned:
+            cleaned.append(item)
+    sys.path[:] = cleaned
+
+
+_constrain_import_paths()
+
 import argparse
 import array
 import errno
 import fcntl
 import json
-import os
 import re
 import secrets
 import select
 import shutil
 import signal
 import socket
-import stat
 import struct
 import subprocess
-import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -24,6 +75,7 @@ from pathlib import Path
 from pointer import Pointer
 from session import (
     PEERCRED_STRUCT,
+    SAFE_PATH_RE,
     ManagedGroup,
     OwnedDir,
     PinnedSocket,
@@ -41,6 +93,7 @@ from session import (
     open_pinned_socket,
     open_session_dir,
     parse_memory_limit,
+    parse_stat_starttime,
     parse_stat_state_and_starttime,
     publish_and_wait_scope_ack,
     query_sway,
@@ -61,6 +114,7 @@ SCOPE_BOOT_ENV = "_KMSCUA_SCOPE_BOOT"
 MAX_PREVIEW_BYTES = 80 << 20
 MAX_READY_LINE_BYTES = 4096
 SO_PASSCRED = getattr(socket, "SO_PASSCRED", 16)
+SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
 SCM_CREDENTIALS = getattr(socket, "SCM_CREDENTIALS", 2)
 SCM_RIGHTS = getattr(socket, "SCM_RIGHTS", 1)
 MSG_CMSG_CLOEXEC = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
@@ -106,26 +160,56 @@ def _diag(msg: str) -> None:
         pass
 
 
-class _CheckedExitStack(ExitStack):
-    """Runs all registered ExitStack callbacks in LIFO order and fails closed (or logs
-    when unwinding an earlier exception) if any tracked filesystem cleanup returned False."""
+class _FsCleanupTracker:
+    """Separates genuine cleanup exceptions (`io_errors`, always propagated/logged even in
+    manual/eager mode) from `False` status returns (`false_labels`, fatal in strict lazy mode)."""
 
-    def __init__(self, *, strict: bool, failures: list[str]) -> None:
+    def __init__(self) -> None:
+        self.false_labels: list[str] = []
+        self.io_errors: list[tuple[str, BaseException]] = []
+
+    def track(self, label: str, fn) -> None:
+        try:
+            if fn() is False:
+                self.false_labels.append(label)
+        except BaseException as err:
+            self.io_errors.append((label, err))
+
+
+class _CheckedExitStack(ExitStack):
+    """Runs all registered ExitStack callbacks in LIFO order, always surfaces genuine I/O
+    exceptions, and fails closed on `False` status returns in `strict=True` lazy mode."""
+
+    def __init__(self, *, strict: bool, tracker: _FsCleanupTracker) -> None:
         super().__init__()
         self._strict = strict
-        self._failures = failures
+        self._tracker = tracker
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         suppressed = super().__exit__(exc_type, exc_val, exc_tb)
-        if self._failures:
-            if exc_type is None or suppressed:
-                if self._strict:
-                    raise RuntimeError(
-                        f"incomplete private desktop filesystem cleanup: {', '.join(self._failures)}"
+        io_errs = self._tracker.io_errors
+        false_lbls = self._tracker.false_labels
+        if not io_errs and not false_lbls:
+            return suppressed
+        if exc_type is None or suppressed:
+            if io_errs:
+                for lbl, err in io_errs[1:]:
+                    _diag(f"private desktop: secondary filesystem cleanup error ({lbl}): {err}")
+                if false_lbls:
+                    _diag(
+                        f"private desktop: filesystem cleanup incomplete: {', '.join(false_lbls)}"
                     )
-            else:
+                raise io_errs[0][1]
+            if self._strict and false_lbls:
+                raise RuntimeError(
+                    f"incomplete private desktop filesystem cleanup: {', '.join(false_lbls)}"
+                )
+        else:
+            for lbl, err in io_errs:
+                _diag(f"private desktop: filesystem cleanup error ({lbl}): {err}")
+            if false_lbls:
                 _diag(
-                    f"private desktop: filesystem cleanup incomplete: {', '.join(self._failures)}"
+                    f"private desktop: filesystem cleanup incomplete: {', '.join(false_lbls)}"
                 )
         return suppressed
 
@@ -336,38 +420,63 @@ class RegisteredRuns:
             os.close(fd)
 
     @classmethod
-    def _entry_is_alive(
-        cls, pfd: int, pid: int, ticks: bytes, *, proc_root: Path = Path("/proc")
-    ) -> bool:
-        poller = select.poll()
-        poller.register(pfd, select.POLLIN)
-        try:
-            if poller.poll(0):
-                return False
-        except OSError:
-            return False
-        raw_stat = cls._read_bounded_proc(proc_root / str(pid) / "stat")
-        if not raw_stat:
-            return False
-        parsed = parse_stat_state_and_starttime(raw_stat)
-        if parsed is None:
-            return False
-        state, cur_ticks, _sid = parsed
-        if cur_ticks != ticks or state in (b"Z", b"X", b"x"):
-            return False
-        return True
+    def _probe_state(
+        cls,
+        pfd: int,
+        pid: int,
+        ticks: bytes,
+        *,
+        proc_root: Path = Path("/proc"),
+        poll_fn=None,
+    ) -> str:
+        """Return `'exited'`, `'alive'`, or `'indeterminate'`.
 
-    def prune(self, *, proc_root: Path = Path("/proc")) -> None:
+        Once a kernel `pidfd` is pinned at registration time, `pfd` is the sole liveness
+        authority across `execvpe`: unreadable/malformed `/proc/<pid>/stat` or `poll` errors
+        NEVER classify a live `pidfd` as exited."""
+        try:
+            if poll_fn is not None:
+                events = poll_fn(pfd)
+            else:
+                poller = select.poll()
+                poller.register(pfd, select.POLLIN)
+                events = poller.poll(0)
+        except OSError:
+            return "indeterminate"
+        if events:
+            for _fd, revents in events:
+                if revents & (select.POLLERR | select.POLLNVAL):
+                    return "indeterminate"
+                if revents & select.POLLIN:
+                    return "exited"
+        raw_stat = cls._read_bounded_proc(proc_root / str(pid) / "stat")
+        if raw_stat:
+            parsed = parse_stat_state_and_starttime(raw_stat)
+            if parsed is not None:
+                state, cur_ticks, _sid = parsed
+                if cur_ticks == ticks and state in (b"Z", b"X", b"x"):
+                    return "exited"
+        return "alive"
+
+    def prune(self, *, proc_root: Path = Path("/proc"), poll_fn=None) -> None:
         kept: list[tuple[int, int, bytes]] = []
         for pfd, pid, ticks in self._entries:
-            if self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root):
-                kept.append((pfd, pid, ticks))
-            else:
+            if self._probe_state(pfd, pid, ticks, proc_root=proc_root, poll_fn=poll_fn) == "exited":
                 try:
                     os.close(pfd)
                 except OSError:
                     pass
+            else:
+                kept.append((pfd, pid, ticks))
         self._entries = kept
+
+    def close_all(self) -> None:
+        entries, self._entries = self._entries, []
+        for pfd, _, _ in entries:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
 
     def register(
         self,
@@ -377,6 +486,7 @@ class RegisteredRuns:
         latch: SignalLatch,
         proc_root: Path = Path("/proc"),
         cgroup_root: Path = Path("/sys/fs/cgroup"),
+        use_peerpidfd: bool = True,
     ) -> None:
         if latch.stopping():
             raise AbortedBySignal()
@@ -385,11 +495,29 @@ class RegisteredRuns:
         peer_pid, peer_uid, _ = PEERCRED_STRUCT.unpack(raw_cred)
         if peer_uid != uid or peer_pid <= 0 or peer_pid == os.getpid():
             raise ValueError("invalid peer credentials for launch registration")
-        open_fn = getattr(os, "pidfd_open", None)
-        if open_fn is None:
-            raise RuntimeError("pidfd_open unavailable for launch registration")
-        pfd = open_fn(peer_pid, 0)
-        os.set_inheritable(pfd, False)
+        pfd = -1
+        if use_peerpidfd and proc_root == Path("/proc"):
+            try:
+                raw_pfd = client.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD, 4)
+                if len(raw_pfd) == 4:
+                    cand_fd = struct.unpack("=i", raw_pfd)[0]
+                    if cand_fd >= 0:
+                        pfd = cand_fd
+                        os.set_inheritable(pfd, False)
+            except OSError as err:
+                if err.errno not in (
+                    errno.ENOPROTOOPT,
+                    errno.EINVAL,
+                    errno.ENOSYS,
+                    errno.EOPNOTSUPP,
+                ):
+                    raise
+        if pfd < 0:
+            open_fn = getattr(os, "pidfd_open", None)
+            if open_fn is None:
+                raise RuntimeError("pidfd_open unavailable for launch registration")
+            pfd = open_fn(peer_pid, 0)
+            os.set_inheritable(pfd, False)
         try:
             st = os.stat(proc_root / str(peer_pid))
             if st.st_uid != uid:
@@ -401,6 +529,8 @@ class RegisteredRuns:
             state, ticks, sid = parsed
             if state in (b"Z", b"X", b"x") or sid <= 0:
                 raise RuntimeError("launch registration peer is not an active session process")
+            if self._probe_state(pfd, peer_pid, ticks, proc_root=proc_root) != "alive":
+                raise RuntimeError("launch registration peer exited before handshake")
             if scope_unit is not None:
                 peer_rel = read_unified_cgroup(peer_pid, proc_root=proc_root)
                 if Path(peer_rel).name != scope_unit:
@@ -411,6 +541,41 @@ class RegisteredRuns:
                     raise RuntimeError(f"scope cgroup directory missing for {scope_unit}")
             if latch.stopping():
                 raise AbortedBySignal()
+
+            # Live challenge-response over the original connection AFTER acquiring `pfd` and `ticks`
+            # so a dead/recycled numerical `SO_PEERCRED` PID on pre-6.5 kernels cannot substitute.
+            nonce = secrets.token_hex(16).encode("ascii")
+            _sendall_client_bounded(
+                client,
+                b"?" + nonce + b"\n",
+                deadline=time.monotonic() + 2.0,
+                latch=latch,
+            )
+            echo = read_client_body(client, limit=128, timeout=2.0, latch=latch)
+            if echo != nonce + b"\n":
+                raise ValueError("launch registration live handshake mismatch")
+            if latch.stopping():
+                raise AbortedBySignal()
+
+            # Final post-handshake liveness & identity recheck before committing registration!
+            if self._probe_state(pfd, peer_pid, ticks, proc_root=proc_root) != "alive":
+                raise RuntimeError("launch registration peer exited during handshake")
+            raw_stat_post = self._read_bounded_proc(proc_root / str(peer_pid) / "stat")
+            parsed_post = parse_stat_state_and_starttime(raw_stat_post or b"")
+            if (
+                parsed_post is None
+                or parsed_post[1] != ticks
+                or parsed_post[0] in (b"Z", b"X", b"x")
+                or parsed_post[2] <= 0
+            ):
+                raise RuntimeError("launch registration peer identity changed during handshake")
+            if scope_unit is not None:
+                peer_rel_post = read_unified_cgroup(peer_pid, proc_root=proc_root)
+                if Path(peer_rel_post).name != scope_unit:
+                    raise RuntimeError(
+                        f"launch registration peer left scope {scope_unit} during handshake"
+                    )
+
             self.prune(proc_root=proc_root)
             if any(
                 existing_pid == peer_pid and existing_ticks == ticks
@@ -432,69 +597,81 @@ class RegisteredRuns:
         grace_s: float = 0.8,
         deadline: float | None = None,
         proc_root: Path = Path("/proc"),
+        pidfd_send=None,
+        poll_fn=None,
     ) -> bool:
         if not self._entries:
             return True
-        send_fn = getattr(signal, "pidfd_send_signal", None)
+        send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is None else pidfd_send
+        if send_fn is None:
+            return False
         now = time.monotonic()
         hard_deadline = (now + 3.0) if deadline is None else deadline
-        term_deadline = min(now + grace_s, hard_deadline)
+        kill_reserve = min(0.25, max(0.05, max(0.0, hard_deadline - now) * 0.25))
+        term_deadline = min(now + grace_s, max(now, hard_deadline - kill_reserve))
         ok = True
-        try:
-            if send_fn is None:
-                return False
-            for pfd, pid, ticks in self._entries:
-                if not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root):
-                    continue
-                try:
-                    send_fn(pfd, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except OSError as err:
-                    if err.errno != errno.ESRCH:
-                        ok = False
+        exited_pfds: set[int] = set()
 
-            while time.monotonic() < term_deadline:
-                if all(
-                    not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root)
-                    for pfd, pid, ticks in self._entries
-                ):
-                    break
-                time.sleep(min(0.025, max(0.005, term_deadline - time.monotonic())))
-
-            for pfd, pid, ticks in self._entries:
-                if not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root):
-                    continue
-                try:
-                    send_fn(pfd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as err:
-                    if err.errno != errno.ESRCH:
-                        ok = False
-
-            wait_until = min(hard_deadline, time.monotonic() + 0.5)
-            while time.monotonic() < wait_until:
-                if all(
-                    not self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root)
-                    for pfd, pid, ticks in self._entries
-                ):
-                    break
-                time.sleep(min(0.02, max(0.005, wait_until - time.monotonic())))
-
-            if any(
-                self._entry_is_alive(pfd, pid, ticks, proc_root=proc_root)
-                for pfd, pid, ticks in self._entries
-            ):
+        def _check_entry(pfd: int, pid: int, ticks: bytes) -> str:
+            nonlocal ok
+            if pfd in exited_pfds:
+                return "exited"
+            st_kind = self._probe_state(pfd, pid, ticks, proc_root=proc_root, poll_fn=poll_fn)
+            if st_kind == "exited":
+                exited_pfds.add(pfd)
+            elif st_kind == "indeterminate":
                 ok = False
-            return ok
-        finally:
-            entries, self._entries = self._entries, []
-            for pfd, _, _ in entries:
+            return st_kind
+
+        for pfd, pid, ticks in self._entries:
+            if _check_entry(pfd, pid, ticks) == "exited":
+                continue
+            try:
+                send_fn(pfd, signal.SIGTERM)
+            except ProcessLookupError:
+                exited_pfds.add(pfd)
+            except OSError as err:
+                if err.errno == errno.ESRCH:
+                    exited_pfds.add(pfd)
+                else:
+                    ok = False
+
+        while time.monotonic() < term_deadline:
+            if all(_check_entry(pfd, pid, ticks) == "exited" for pfd, pid, ticks in self._entries):
+                break
+            time.sleep(min(0.025, max(0.005, term_deadline - time.monotonic())))
+
+        for pfd, pid, ticks in self._entries:
+            if _check_entry(pfd, pid, ticks) == "exited":
+                continue
+            try:
+                send_fn(pfd, signal.SIGKILL)
+            except ProcessLookupError:
+                exited_pfds.add(pfd)
+            except OSError as err:
+                if err.errno == errno.ESRCH:
+                    exited_pfds.add(pfd)
+                else:
+                    ok = False
+
+        wait_until = max(time.monotonic() + 0.05, min(hard_deadline, time.monotonic() + 0.5))
+        while time.monotonic() < wait_until:
+            if all(_check_entry(pfd, pid, ticks) == "exited" for pfd, pid, ticks in self._entries):
+                break
+            time.sleep(min(0.02, max(0.005, wait_until - time.monotonic())))
+
+        still_open: list[tuple[int, int, bytes]] = []
+        for pfd, pid, ticks in self._entries:
+            if _check_entry(pfd, pid, ticks) == "exited":
                 try:
                     os.close(pfd)
                 except OSError:
                     pass
+            else:
+                ok = False
+                still_open.append((pfd, pid, ticks))
+        self._entries = still_open
+        return ok
 
 
 def _maybe_test_barrier(stage: str, latch: SignalLatch) -> None:
@@ -701,6 +878,39 @@ class PreviewServer:
             return self._worker_clean and not self._has_unreaped
 
 
+def _sendall_client_bounded(
+    client: socket.socket,
+    payload: bytes,
+    *,
+    deadline: float,
+    latch: SignalLatch | None = None,
+) -> None:
+    client.setblocking(False)
+    view = memoryview(payload)
+    sent = 0
+    while sent < len(view):
+        if latch is not None and latch.stopping():
+            raise AbortedBySignal()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private control client write timed out")
+        rlist = [latch.wake_fd] if (latch is not None and latch.wake_fd >= 0) else []
+        readable, writable, _ = select.select(rlist, [client], [], min(0.05, left))
+        if latch is not None and latch.wake_fd in readable:
+            latch.drain_wake()
+        if latch is not None and latch.stopping():
+            raise AbortedBySignal()
+        if client not in writable:
+            continue
+        try:
+            n = client.send(view[sent:])
+        except BlockingIOError:
+            continue
+        if n <= 0:
+            raise RuntimeError("private control client closed during write")
+        sent += n
+
+
 def read_client_body(
     client: socket.socket,
     limit: int = 512 * 1024,
@@ -734,6 +944,14 @@ def read_client_body(
         if not part:
             return bytes(chunks)
         chunks.extend(part)
+        # Allow newline-framed `["register-run", ...]\n` requests to keep their write side open
+        # for the post-pidfd live challenge-response handshake before `SHUT_WR`.
+        if (
+            chunks.startswith(b'["register-run"')
+            and chunks.endswith(b"\n")
+            and chunks.count(b"\n") == 1
+        ):
+            return bytes(chunks)
     raise ValueError("private control request too large")
 
 
@@ -828,9 +1046,21 @@ def _run_interruptible(
                             err_open = False
                     else:
                         target.extend(chunk)
-        rc = group.reap(timeout=max(0.1, deadline - time.monotonic()))
-        if rc is None:
-            raise subprocess.TimeoutExpired(cmd, timeout)
+        while True:
+            if latch is not None and latch.stopping():
+                raise AbortedBySignal()
+            rc = group.reap(timeout=0.05)
+            if rc is not None:
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if latch is not None and latch.wake_fd >= 0:
+                readable, _, _ = select.select([latch.wake_fd], [], [], min(0.025, left))
+                if readable:
+                    latch.drain_wake()
+            else:
+                time.sleep(min(0.02, left))
         if rc != 0:
             raise subprocess.CalledProcessError(
                 rc, cmd, output=bytes(out_buf), stderr=bytes(err_buf)
@@ -919,38 +1149,96 @@ def chord(value, x11=False):
     return [*args, "-k", name]
 
 
-def _read_elf64_pt_interp(path: str) -> str | None:
+def _is_system_prefix_path(path: Path) -> bool:
+    parts = path.parts
+    return len(parts) >= 2 and parts[0] == "/" and parts[1] in {
+        "usr",
+        "lib",
+        "lib64",
+        "bin",
+        "sbin",
+        "opt",
+        "etc",
+    }
+
+
+def _validate_trusted_executable_file(raw_path: str | Path, *, uid: int, label: str) -> Path:
+    real = Path(os.path.realpath(raw_path))
+    if real.parent != Path("/"):
+        validate_ancestors(
+            real.parent, uid, allow_missing_leaf=False, check_leaf_perms=True
+        )
+        pst = os.lstat(real.parent)
+        if pst.st_mode & 0o022:
+            raise RuntimeError(f"writable parent directory refused for {label}: {real.parent}")
+    st = os.lstat(real)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"expected regular file for {label}: {real}")
+    req_root = _is_system_prefix_path(real)
+    if (req_root and st.st_uid != 0) or (not req_root and st.st_uid not in (0, uid)):
+        raise RuntimeError(f"untrusted owner on {label}: {real}")
+    if (st.st_mode & 0o022) != 0 or (st.st_mode & 0o111) == 0:
+        raise RuntimeError(f"unsafe or non-executable mode on {label}: {real}")
+    return real
+
+
+def _read_elf64_pt_interp(path: str | Path) -> str | None:
     try:
         with open(path, "rb") as f:
+            st_size = os.fstat(f.fileno()).st_size
+            if st_size < 64:
+                return None
             ehdr = f.read(64)
-            if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2 or ehdr[5] != 1:
+            if len(ehdr) != 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2 or ehdr[5] != 1:
                 return None
             (e_phoff,) = struct.unpack_from("<Q", ehdr, 32)
             e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
-            if e_phentsize < 56 or e_phnum > 128:
+            if (
+                e_phentsize < 56
+                or e_phnum == 0
+                or e_phnum > 128
+                or e_phoff + (e_phnum * e_phentsize) > st_size
+            ):
                 return None
-            f.seek(e_phoff)
-            for _ in range(e_phnum):
+            for idx in range(e_phnum):
+                f.seek(e_phoff + idx * e_phentsize)
                 ph = f.read(e_phentsize)
-                if len(ph) < 56:
+                if len(ph) != e_phentsize:
                     return None
                 p_type, _flags, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from(
                     "<IIQQQQ", ph
                 )
-                if p_type == 3 and 1 < p_filesz <= 4096:
+                if p_type == 3:
+                    if not (2 <= p_filesz <= 4096) or p_offset + p_filesz > st_size:
+                        return None
                     f.seek(p_offset)
-                    interp = os.fsdecode(f.read(p_filesz).rstrip(b"\0"))
-                    if interp.startswith("/") and os.path.isfile(interp):
+                    raw_interp = f.read(p_filesz)
+                    if (
+                        len(raw_interp) != p_filesz
+                        or not raw_interp.endswith(b"\0")
+                        or b"\0" in raw_interp[:-1]
+                    ):
+                        return None
+                    interp = os.fsdecode(raw_interp[:-1])
+                    if interp.startswith("/"):
                         return interp
+                    return None
     except OSError:
         return None
     return None
 
 
-def _tablet_sway_argv(sway_bin: str) -> list[str]:
+def _tablet_sway_argv(
+    sway_bin: str,
+    *,
+    env: dict[str, str] | None = None,
+    latch: SignalLatch | None = None,
+    uid: int | None = None,
+) -> list[str]:
     """Invoke headless Sway without file capabilities (such as distro `cap_sys_nice=ep`)
     in `--tablet` mode so glibc does not set `AT_SECURE=1` and strip `LD_PRELOAD=tablet.so`."""
-    real_sway = os.path.realpath(sway_bin)
+    my_uid = os.getuid() if uid is None else uid
+    real_sway = _validate_trusted_executable_file(sway_bin, uid=my_uid, label="sway")
     has_fscaps = False
     listxattr_fn = getattr(os, "listxattr", None)
     if listxattr_fn is not None:
@@ -959,10 +1247,31 @@ def _tablet_sway_argv(sway_bin: str) -> list[str]:
         except OSError:
             has_fscaps = False
     if has_fscaps:
-        interp = _read_elf64_pt_interp(real_sway)
-        if interp is not None:
-            return [interp, "--argv0", "sway", real_sway]
-    return [sway_bin]
+        interp_raw = _read_elf64_pt_interp(real_sway)
+        if interp_raw is None:
+            raise RuntimeError(
+                f"cannot determine valid ELF64 PT_INTERP for capability-enabled {real_sway}"
+            )
+        real_interp = _validate_trusted_executable_file(
+            interp_raw, uid=my_uid, label="ELF dynamic loader"
+        )
+        probe_env = {"PATH": "/usr/bin:/bin"} if env is None else {
+            k: env[k] for k in ("PATH", "LANG", "LC_ALL") if k in env
+        }
+        try:
+            _run_interruptible(
+                [str(real_interp), "--argv0", "sway", str(real_sway), "--version"],
+                env=probe_env,
+                timeout=2.0,
+                latch=latch,
+            )
+        except subprocess.CalledProcessError as err:
+            raise RuntimeError(
+                f"dynamic loader {real_interp} does not support --argv0 required to preload "
+                f"--tablet on capability-enabled {real_sway} (glibc >= 2.33 required)"
+            ) from err
+        return [str(real_interp), "--argv0", "sway", str(real_sway)]
+    return [str(real_sway)]
 
 
 def xwayland_display(env, runtime, *, latch: SignalLatch | None = None):
@@ -1193,10 +1502,16 @@ def serve(
                     return latch.stop_exit_code()
                 result = b"-" + str(error).encode()
             try:
-                client.setblocking(True)
-                client.settimeout(3)
-                client.sendall(result)
-            except OSError:
+                _sendall_client_bounded(
+                    client,
+                    result,
+                    deadline=time.monotonic() + 3.0,
+                    latch=latch,
+                )
+            except AbortedBySignal:
+                _close_admission()
+                return latch.stop_exit_code()
+            except (OSError, RuntimeError, TimeoutError):
                 pass
 
 
@@ -1436,8 +1751,7 @@ def supervise_scoped_launch(
         *(["-p", f"MemorySwapMax={swap_norm}"] if swap_norm is not None else []),
         "--",
         sys.executable,
-        "-E",
-        "-s",
+        "-I",
         "-B",
         str(Path(__file__).resolve()),
         *forwarded,
@@ -1643,9 +1957,17 @@ def supervise_scoped_launch_lazy(
     shutdown_budget_s = float(os.environ.get("_KMSCUA_TEST_SCOPE_SHUTDOWN_S", "6.5"))
 
     local = Path(__file__).resolve().parent / ".deps/usr"
-    validate_local_deps_usr(local, uid=uid)
+    val_deps = validate_local_deps_usr(local, uid=uid)
     if tablet:
         validate_tablet_preload(local.parent / "tablet.so", uid=uid)
+    if xwayland:
+        check_path = os.environ.get("PATH", "")
+        if val_deps is not None:
+            check_path = f"{val_deps}/bin:{check_path}" if check_path else f"{val_deps}/bin"
+        if not shutil.which("Xwayland", path=check_path):
+            raise RuntimeError("missing Xwayland in PATH")
+        if not shutil.which("xdotool", path=check_path):
+            raise RuntimeError("missing xdotool in PATH (required for --xwayland keyboard input)")
     require_working_pidfd(proc_root=proc_root)
 
     def _close_ready() -> None:
@@ -1657,14 +1979,7 @@ def supervise_scoped_launch_lazy(
             except OSError:
                 pass
 
-    fs_failures: list[str] = []
-
-    def _track_fs(label: str, fn) -> None:
-        try:
-            if fn() is False:
-                fs_failures.append(label)
-        except BaseException as err:
-            fs_failures.append(f"{label} ({err})")
+    fs_tracker = _FsCleanupTracker()
 
     try:
         startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
@@ -1691,18 +2006,18 @@ def supervise_scoped_launch_lazy(
         if latch.stopping():
             return latch.stop_exit_code()
 
-        with _CheckedExitStack(strict=True, failures=fs_failures) as resources:
+        with _CheckedExitStack(strict=True, tracker=fs_tracker) as resources:
             session_dir = allocate_lazy_session_dir()
-            resources.callback(_track_fs, "session_dir", session_dir.remove_empty_if_created)
+            resources.callback(fs_tracker.track, "session_dir", session_dir.remove_empty_if_created)
             control_sock, control_pin = bind_pinned_socket(session_dir, "control.sock")
-            resources.callback(_track_fs, "control.sock", control_pin.unlink_if_same)
+            resources.callback(fs_tracker.track, "control.sock", control_pin.unlink_if_same)
             resources.callback(control_sock.close)
             preview_sock, preview_pin = bind_pinned_socket(session_dir, "preview.sock")
-            resources.callback(_track_fs, "preview.sock", preview_pin.unlink_if_same)
+            resources.callback(fs_tracker.track, "preview.sock", preview_pin.unlink_if_same)
             resources.callback(preview_sock.close)
             runtime_dir, home_dir = allocate_runtime_and_home()
-            resources.callback(_track_fs, "runtime_dir", runtime_dir.remove_tree_if_same)
-            resources.callback(_track_fs, "home_dir", home_dir.remove_tree_if_same)
+            resources.callback(fs_tracker.track, "runtime_dir", runtime_dir.remove_tree_if_same)
+            resources.callback(fs_tracker.track, "home_dir", home_dir.remove_tree_if_same)
 
             _maybe_test_barrier("post_alloc", latch)
             if latch.stopping():
@@ -1756,8 +2071,7 @@ def supervise_scoped_launch_lazy(
                 *(["-p", f"MemorySwapMax={swap_norm}"] if swap_norm is not None else []),
                 "--",
                 sys.executable,
-                "-E",
-                "-s",
+                "-I",
                 "-B",
                 str(Path(__file__).resolve()),
                 *forwarded,
@@ -1912,9 +2226,26 @@ def supervise_scoped_launch_lazy(
                         separators=(",", ":"),
                     ).encode("utf-8")
                     fds_arr = array.array("i", [control_sock.fileno(), preview_sock.fileno()])
-                    _, writable, _ = select.select([], [outer_relay], [], 2.0)
-                    if not writable:
-                        raise TimeoutError("timed out sending scoped relay acknowledgement")
+                    ack_wait_end = time.monotonic() + 2.0
+                    while True:
+                        _sync_stop(min(1.5, shutdown_budget_s))
+                        if latch.stopping() or shutdown_deadline is not None:
+                            break
+                        left_ack = ack_wait_end - time.monotonic()
+                        if left_ack <= 0:
+                            raise TimeoutError("timed out sending scoped relay acknowledgement")
+                        readable_w, writable, _ = select.select(
+                            [latch.wake_fd], [outer_relay], [], min(0.05, left_ack)
+                        )
+                        if readable_w:
+                            latch.drain_wake()
+                        _sync_stop(min(1.5, shutdown_budget_s))
+                        if latch.stopping() or shutdown_deadline is not None:
+                            break
+                        if outer_relay in writable:
+                            break
+                    if latch.stopping() or shutdown_deadline is not None:
+                        continue
                     outer_relay.sendmsg(
                         [ack_body], [(socket.SOL_SOCKET, SCM_RIGHTS, fds_arr)]
                     )
@@ -2011,6 +2342,22 @@ def supervise_scoped_launch_lazy(
                             extra = b""
                         if extra == b"":
                             _close_outer_relay()
+                            if not latch.stopping():
+                                # Give a concurrently exiting inner child a brief window to be
+                                # observed by `child.poll()`; if it remains alive after closing
+                                # its lifetime relay, enter bounded failure cleanup immediately!
+                                settle_end = time.monotonic() + 0.25
+                                while child.poll() is None and time.monotonic() < settle_end:
+                                    _sync_stop(shutdown_budget_s)
+                                    if latch.stopping():
+                                        break
+                                    rd_s, _, _ = select.select([latch.wake_fd], [], [], 0.02)
+                                    if rd_s:
+                                        latch.drain_wake()
+                                if child.poll() is None and not latch.stopping():
+                                    raise RuntimeError(
+                                        "scoped inner closed lifetime relay while still running"
+                                    )
                         elif extra:
                             _close_outer_relay()
                             raise RuntimeError("unexpected post-ready message on scoped relay")
@@ -2450,16 +2797,9 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             os.dup2(2, 1)
             sys.stdout = sys.stderr
 
-        fs_failures: list[str] = []
+        fs_tracker = _FsCleanupTracker()
 
-        def _track_fs(label: str, fn) -> None:
-            try:
-                if fn() is False:
-                    fs_failures.append(label)
-            except BaseException as err:
-                fs_failures.append(f"{label} ({err})")
-
-        with _CheckedExitStack(strict=args.lazy_session, failures=fs_failures) as resources:
+        with _CheckedExitStack(strict=args.lazy_session, tracker=fs_tracker) as resources:
             if inner_relay_sock is not None:
                 resources.enter_context(inner_relay_sock)
             if mcp_stdio is not None:
@@ -2518,7 +2858,9 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         session_dir = open_session_dir(args.directory, create=True, lock=True)
                     except ValueError as error:
                         parser.error(str(error))
-                resources.callback(_track_fs, "session_dir", session_dir.remove_empty_if_created)
+                resources.callback(
+                    fs_tracker.track, "session_dir", session_dir.remove_empty_if_created
+                )
                 if scope_boot is not None:
                     publish_and_wait_scope_ack(
                         session_dir,
@@ -2527,13 +2869,15 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                     )
                 server, control_pin = bind_pinned_socket(session_dir, "control.sock")
                 resources.enter_context(server)
-                resources.callback(_track_fs, "control.sock", control_pin.unlink_if_same)
+                resources.callback(fs_tracker.track, "control.sock", control_pin.unlink_if_same)
                 preview, preview_pin = bind_pinned_socket(session_dir, "preview.sock")
                 resources.enter_context(preview)
-                resources.callback(_track_fs, "preview.sock", preview_pin.unlink_if_same)
+                resources.callback(fs_tracker.track, "preview.sock", preview_pin.unlink_if_same)
                 runtime_dir, home_dir = allocate_runtime_and_home()
-                resources.callback(_track_fs, "runtime_dir", runtime_dir.remove_tree_if_same)
-                resources.callback(_track_fs, "home_dir", home_dir.remove_tree_if_same)
+                resources.callback(
+                    fs_tracker.track, "runtime_dir", runtime_dir.remove_tree_if_same
+                )
+                resources.callback(fs_tracker.track, "home_dir", home_dir.remove_tree_if_same)
 
             _maybe_test_barrier("post_alloc", latch)
             if latch.stopping():
@@ -2563,8 +2907,11 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 )
                 return ManagedGroup(proc)
 
-            if args.xwayland and not shutil.which("Xwayland", path=env["PATH"]):
-                parser.error("missing Xwayland in PATH")
+            if args.xwayland:
+                if not shutil.which("Xwayland", path=env["PATH"]):
+                    parser.error("missing Xwayland in PATH")
+                if not shutil.which("xdotool", path=env["PATH"]):
+                    parser.error("missing xdotool in PATH (required for --xwayland keyboard input)")
             config = runtime / "sway.conf"
             config.write_text(
                 f"xwayland {'force' if args.xwayland else 'disable'}\nswaybg_command -\ndefault_border none\n"
@@ -2575,6 +2922,13 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             app: ManagedGroup | None = None
             preview_srv: PreviewServer | None = None
             registered_runs = RegisteredRuns() if args.lazy_session else None
+            if registered_runs is not None:
+                resources.callback(registered_runs.close_all)
+            self_stat_raw = RegisteredRuns._read_bounded_proc(proc_root / "self" / "stat")
+            self_ticks_raw = parse_stat_starttime(self_stat_raw or b"")
+            session_min_starttime: int | None = (
+                int(self_ticks_raw) if self_ticks_raw is not None else None
+            )
             exit_rc = 0
             _maybe_test_barrier("pre_sway", latch)
             try:
@@ -2585,11 +2939,16 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                 if args.tablet:
                     helper = validate_tablet_preload(local.parent / "tablet.so")
                     preload_path = helper
-                    if any(ch.isspace() or ch == ":" for ch in str(helper)):
+                    if not SAFE_PATH_RE.fullmatch(str(helper)):
                         os.symlink(str(helper), "tablet.so", dir_fd=runtime_dir.fd)
                         preload_path = runtime / "tablet.so"
                     sway_resolved = shutil.which("sway", path=env["PATH"]) or "sway"
-                    sway_prefix = _tablet_sway_argv(sway_resolved)
+                    try:
+                        sway_prefix = _tablet_sway_argv(
+                            sway_resolved, env=env, latch=latch
+                        )
+                    except AbortedBySignal:
+                        return latch.stop_exit_code()
                     channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                     resources.enter_context(channel)
                     with child:
@@ -2869,6 +3228,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         runtime,
                         exclude_pids=infra_pids,
                         exclude_pgids=infra_pids,
+                        min_starttime=session_min_starttime,
                         grace_s=0.8,
                         deadline=min(teardown_deadline, time.monotonic() + 1.8),
                         proc_root=proc_root,
@@ -2896,6 +3256,7 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
                         app_id,
                         runtime,
                         exclude_pids=set(),
+                        min_starttime=session_min_starttime,
                         grace_s=0.2,
                         deadline=min(teardown_deadline, time.monotonic() + 0.8),
                         proc_root=proc_root,

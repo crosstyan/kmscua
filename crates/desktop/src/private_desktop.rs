@@ -87,6 +87,27 @@ pub struct ExpectedPrivateSession {
     pub tablet: bool,
 }
 
+/// Configure an owned/borrowed file descriptor into `O_NONBLOCK` mode.
+pub fn set_fd_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    let fl = fcntl_getfl(fd).map_err(std::io::Error::from)?;
+    fcntl_setfl(fd, fl | OFlags::NONBLOCK).map_err(std::io::Error::from)
+}
+
+/// Poll `fd` for readability up to `timeout`; returns `Ok(true)` if readable/HUP/ERR,
+/// `Ok(false)` on timeout or `EINTR`.
+pub fn poll_fd_readable(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> std::io::Result<bool> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let ts = Timespec::try_from(timeout).map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    match poll(&mut fds, Some(&ts)) {
+        Ok(0) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(e) if e == rustix::io::Errno::INTR => Ok(false),
+        Err(e) => Err(std::io::Error::from(e)),
+    }
+}
+
 /// Read one bounded `\n`-terminated readiness record (up to `max_bytes` total) followed
 /// by clean EOF on `stream`, polling in `<= 50 ms` slices so `on_tick` can check
 /// cancellation and child liveness throughout.
@@ -247,6 +268,10 @@ impl PrivateDesktop {
 
     pub fn region(&self) -> Rect {
         self.region
+    }
+
+    pub fn socket_pin_id(&self) -> (u64, u64) {
+        self.sock_id
     }
 
     pub fn verify_live_pin(&self) -> Result<()> {

@@ -142,6 +142,21 @@ impl EndpointState {
             needs_frame_after_turnover: false,
         }
     }
+
+    fn from_pinned_private(endpoint: Endpoint, pin_id: (u64, u64)) -> anyhow::Result<Self> {
+        let pin = match &endpoint {
+            Endpoint::Private { original_pin, .. } => Some((original_pin.clone(), pin_id)),
+            _ => anyhow::bail!("expected private endpoint at lazy commit"),
+        };
+        Ok(Self {
+            endpoint,
+            pin,
+            reset_complete_for: Some(pin_id),
+            private_notified: false,
+            pending_notice: None,
+            needs_frame_after_turnover: false,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -202,6 +217,7 @@ const LAZY_DOCTOR_DESCRIPTION: &str =
 
 enum LazySignalState {
     Unarmed,
+    Arming { stop_tx: tokio::sync::watch::Sender<bool>, handle: Option<std::thread::JoinHandle<()>> },
     Armed { stop_tx: tokio::sync::watch::Sender<bool>, handle: Option<std::thread::JoinHandle<()>> },
 }
 
@@ -221,6 +237,8 @@ pub struct CuaServer {
     turn_cancel: Option<TurnCancel>,
     #[cfg(test)]
     spawned_button_barrier: Arc<Mutex<Option<SpawnedButtonBarrier>>>,
+    #[cfg(test)]
+    pub(crate) post_observation_barrier: Arc<Mutex<Option<SpawnedButtonBarrier>>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
@@ -561,14 +579,31 @@ impl CuaServer {
         }
     }
 
-    async fn finish_turn_observation(&self, entry_pin_id: Option<(u64, u64)>) {
+    async fn finish_turn_observation(&self, entry_pin_id: Option<(u64, u64)>) -> Option<&'static str> {
         let endpoint = self.endpoint_state.lock().unwrap().endpoint.clone();
         match endpoint {
-            Endpoint::Untracked => {}
+            Endpoint::Untracked => None,
             Endpoint::Private { dir, dir_pin, .. } => {
                 let orig_id = self.endpoint_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
                 match inspect_private_socket_pin(&dir, &dir_pin, orig_id) {
-                    PrivatePinStatus::Matching(_) => {}
+                    PrivatePinStatus::Matching(cur_id) => {
+                        if let Some(lazy) = &self.lazy {
+                            let lazy_ref = lazy.clone();
+                            let live =
+                                tokio::task::spawn_blocking(move || lazy_ref.is_committed_pin_live(cur_id))
+                                    .await
+                                    .unwrap_or(false);
+                            if !live {
+                                self.invalidate_screen();
+                                return Some("private desktop exited during request");
+                            }
+                        }
+                        if entry_pin_id.is_some() && entry_pin_id != Some(cur_id) {
+                            self.invalidate_screen();
+                            return Some("private session replaced");
+                        }
+                        None
+                    }
                     PrivatePinStatus::Replaced => {
                         self.invalidate_screen();
                         let mut ep = self.endpoint_state.lock().unwrap();
@@ -580,49 +615,54 @@ impl CuaServer {
                         if let Some(lazy) = &self.lazy {
                             lazy.retire_failed("private desktop session replaced");
                         }
+                        Some("private session replaced")
                     }
                     PrivatePinStatus::Missing => {
                         self.invalidate_screen();
                         if let Some(lazy) = &self.lazy {
                             lazy.retire_failed("private desktop control socket disappeared");
                         }
+                        Some("private desktop control socket disappeared")
                     }
                 }
             }
-            Endpoint::Cuad { path } => match open_cuad_socket_pin(&path) {
-                Ok((post_file, post_id)) => {
-                    if entry_pin_id != Some(post_id) {
-                        // Socket materialized or changed mid-call: never publish an unpinned/old frame!
-                        self.invalidate_screen();
-                        let needs_reset = {
-                            let mut ep = self.endpoint_state.lock().unwrap();
-                            match &ep.pin {
-                                None => {
-                                    ep.pin = Some((post_file.clone(), post_id));
-                                    ep.reset_complete_for = Some(post_id);
-                                    false
+            Endpoint::Cuad { path } => {
+                match open_cuad_socket_pin(&path) {
+                    Ok((post_file, post_id)) => {
+                        if entry_pin_id != Some(post_id) {
+                            // Socket materialized or changed mid-call: never publish an unpinned/old frame!
+                            self.invalidate_screen();
+                            let needs_reset = {
+                                let mut ep = self.endpoint_state.lock().unwrap();
+                                match &ep.pin {
+                                    None => {
+                                        ep.pin = Some((post_file.clone(), post_id));
+                                        ep.reset_complete_for = Some(post_id);
+                                        false
+                                    }
+                                    Some((_, old_id))
+                                        if *old_id == post_id && ep.reset_complete_for == Some(post_id) =>
+                                    {
+                                        false
+                                    }
+                                    Some(_) => {
+                                        ep.pending_notice = Some(PendingNotice::CuadReplaced);
+                                        ep.needs_frame_after_turnover = true;
+                                        true
+                                    }
                                 }
-                                Some((_, old_id))
-                                    if *old_id == post_id && ep.reset_complete_for == Some(post_id) =>
-                                {
-                                    false
-                                }
-                                Some(_) => {
-                                    ep.pending_notice = Some(PendingNotice::CuadReplaced);
-                                    ep.needs_frame_after_turnover = true;
-                                    true
-                                }
+                            };
+                            if needs_reset {
+                                self.reset_after_cuad_turnover(post_file, post_id).await;
                             }
-                        };
-                        if needs_reset {
-                            self.reset_after_cuad_turnover(post_file, post_id).await;
                         }
                     }
+                    Err(_) => {
+                        self.invalidate_screen();
+                    }
                 }
-                Err(_) => {
-                    self.invalidate_screen();
-                }
-            },
+                None
+            }
         }
     }
 
@@ -1471,6 +1511,8 @@ impl CuaServer {
             turn_cancel: None,
             #[cfg(test)]
             spawned_button_barrier: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            post_observation_barrier: Arc::new(Mutex::new(None)),
             dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1679,6 +1721,30 @@ impl CuaServer {
         let Some(sig_mutex) = &self.lazy_signals else {
             return Ok(());
         };
+        // Clean up any stale `Arming` thread left behind if an earlier arming future was dropped,
+        // always joining outside `sig_mutex`!
+        loop {
+            let stale_handle = {
+                let mut guard = sig_mutex.lock().await;
+                match &mut *guard {
+                    LazySignalState::Armed { .. } => return Ok(()),
+                    LazySignalState::Arming { stop_tx, handle } => {
+                        let _ = stop_tx.send(true);
+                        let h = handle.take();
+                        *guard = LazySignalState::Unarmed;
+                        h
+                    }
+                    LazySignalState::Unarmed => break,
+                }
+            };
+            if let Some(h) = stale_handle {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = h.join();
+                })
+                .await;
+            }
+        }
+
         let mut guard = sig_mutex.lock().await;
         if matches!(&*guard, LazySignalState::Armed { .. }) {
             return Ok(());
@@ -1740,25 +1806,52 @@ impl CuaServer {
             })
             .map_err(|e| ErrorData::internal_error(format!("spawn lazy signal thread: {e}"), None))?;
 
+        // Store the join handle in `Arming` BEFORE awaiting `ack_rx` so dropping this future can
+        // never detach `kmscua-lazy-sig`!
+        *guard = LazySignalState::Arming { stop_tx: stop_tx.clone(), handle: Some(handle) };
         match ack_rx.await {
             Ok(Ok(())) => {
-                *guard = LazySignalState::Armed { stop_tx, handle: Some(handle) };
+                if let LazySignalState::Arming { stop_tx: stx, handle: h } =
+                    std::mem::replace(&mut *guard, LazySignalState::Unarmed)
+                {
+                    *guard = LazySignalState::Armed { stop_tx: stx, handle: h };
+                }
                 Ok(())
             }
             Ok(Err(e)) => {
-                let _ = stop_tx.send(true);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = handle.join();
-                })
-                .await;
+                let to_join = match std::mem::replace(&mut *guard, LazySignalState::Unarmed) {
+                    LazySignalState::Arming { stop_tx: stx, handle: h }
+                    | LazySignalState::Armed { stop_tx: stx, handle: h } => {
+                        let _ = stx.send(true);
+                        h
+                    }
+                    LazySignalState::Unarmed => None,
+                };
+                drop(guard);
+                if let Some(h) = to_join {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = h.join();
+                    })
+                    .await;
+                }
                 Err(err(e))
             }
             Err(_) => {
-                let _ = stop_tx.send(true);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = handle.join();
-                })
-                .await;
+                let to_join = match std::mem::replace(&mut *guard, LazySignalState::Unarmed) {
+                    LazySignalState::Arming { stop_tx: stx, handle: h }
+                    | LazySignalState::Armed { stop_tx: stx, handle: h } => {
+                        let _ = stx.send(true);
+                        h
+                    }
+                    LazySignalState::Unarmed => None,
+                };
+                drop(guard);
+                if let Some(h) = to_join {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = h.join();
+                    })
+                    .await;
+                }
                 Err(ErrorData::internal_error("lazy signal thread exited before arming", None))
             }
         }
@@ -1770,11 +1863,11 @@ impl CuaServer {
         };
         let handle = {
             let mut guard = sig_mutex.lock().await;
-            match &mut *guard {
+            match std::mem::replace(&mut *guard, LazySignalState::Unarmed) {
                 LazySignalState::Unarmed => None,
-                LazySignalState::Armed { stop_tx, handle } => {
+                LazySignalState::Arming { stop_tx, handle } | LazySignalState::Armed { stop_tx, handle } => {
                     let _ = stop_tx.send(true);
-                    handle.take()
+                    handle
                 }
             }
         };
@@ -1790,10 +1883,8 @@ impl CuaServer {
         &self,
         desktop: &kmscua_desktop::private_desktop::PrivateDesktop,
     ) -> anyhow::Result<(u64, u64)> {
-        let next_ep = EndpointState::new(desktop.endpoint());
-        let Some(pin_id) = next_ep.pin.as_ref().map(|(_, id)| *id) else {
-            anyhow::bail!("private desktop control socket pin missing at commit");
-        };
+        let pin_id = desktop.socket_pin_id();
+        let next_ep = EndpointState::from_pinned_private(desktop.endpoint(), pin_id)?;
         let mut ep = self.endpoint_state.lock().unwrap();
         if matches!(ep.endpoint, Endpoint::Untracked) {
             *ep = next_ep;
@@ -1828,9 +1919,15 @@ impl ServerHandler for CuaServer {
 
         // Only recognized tools may materialize a lazy private desktop; unknown tool names
         // fall straight through to the router without arming signals or spawning Python.
+        let tool_name_str = request.name.as_ref().to_owned();
         if let Some(lazy) = &self.lazy {
-            if self.tool_router.map.contains_key(request.name.as_ref()) {
-                self.ensure_lazy_signals_armed().await?;
+            if self.tool_router.map.contains_key(tool_name_str.as_str()) {
+                if let Err(sig_err) = self.ensure_lazy_signals_armed().await {
+                    if ct.is_cancelled() {
+                        return Err(ErrorData::internal_error("request cancelled", None));
+                    }
+                    return self.drain_notice_into(Err(sig_err));
+                }
                 if ct.is_cancelled() {
                     return Err(ErrorData::internal_error("request cancelled", None));
                 }
@@ -1841,14 +1938,21 @@ impl ServerHandler for CuaServer {
                 }
                 let ct_check = ct.clone();
                 let ct_wait = ct.clone();
-                lazy.ensure_started(
-                    request.name.as_ref(),
-                    move || ct_check.is_cancelled(),
-                    async move { ct_wait.cancelled().await },
-                    &self.shutdown_rx,
-                    |desktop| self.commit_lazy_endpoint(desktop),
-                )
-                .await?;
+                let adm = lazy
+                    .ensure_started(
+                        tool_name_str.as_str(),
+                        move || ct_check.is_cancelled(),
+                        async move { ct_wait.cancelled().await },
+                        &self.shutdown_rx,
+                        |desktop| self.commit_lazy_endpoint(desktop),
+                    )
+                    .await;
+                if let Err(adm_err) = adm {
+                    if ct.is_cancelled() {
+                        return Err(ErrorData::internal_error("request cancelled", None));
+                    }
+                    return self.drain_notice_into(Err(adm_err));
+                }
             }
         }
 
@@ -1896,7 +2000,7 @@ impl ServerHandler for CuaServer {
             return Err(ErrorData::internal_error("request cancelled", None));
         }
         let call = rmcp::handler::server::tool::ToolCallContext::new(&turn_server, request, context);
-        let raw_result = {
+        let mut raw_result = {
             let ct_watch = ct.clone();
             let watch_fut = async {
                 ct_watch.cancelled().await;
@@ -1909,9 +2013,31 @@ impl ServerHandler for CuaServer {
                 _ = watch_fut => unreachable!(),
             }
         };
-        self.finish_turn_observation(entry_pin_id).await;
+        let pin_loss = self.finish_turn_observation(entry_pin_id).await;
+        #[cfg(test)]
+        {
+            let barrier = self.post_observation_barrier.lock().unwrap().clone();
+            if let Some(b) = barrier {
+                b.entered.notify_one();
+                b.resume.notified().await;
+            }
+        }
         if ct.is_cancelled() {
             return Err(ErrorData::internal_error("request cancelled", None));
+        }
+        if let Some(loss_msg) = pin_loss {
+            // Suppress stale images, focus, or launch prefixes when the committed session pin was
+            // lost or replaced before publication.
+            if tool_name_str == "doctor" {
+                let buttons = self.hand.lock().await.as_ref().map(|(_, h)| h.clone());
+                let diag = match &self.lazy {
+                    Some(lazy) => lazy.current_failed_doctor(buttons),
+                    None => self.backend.doctor(buttons),
+                };
+                raw_result = Ok(CallToolResult::success(vec![Content::text(diag)]));
+            } else if matches!(&raw_result, Ok(ok_res) if ok_res.is_error != Some(true)) {
+                raw_result = Err(ErrorData::internal_error(loss_msg, None));
+            }
         }
         if frame_flag.load(std::sync::atomic::Ordering::Acquire)
             && matches!(&*self.screen.lock().unwrap(), Screen::Ready { .. })
@@ -2001,40 +2127,39 @@ pub async fn serve_stdio_lazy(
     policy: SessionPolicy,
     max_side: Option<u32>,
 ) -> anyhow::Result<()> {
+    serve_stdio_lazy_with_io(tokio::io::stdin(), tokio::io::stdout(), lazy, policy, max_side, true).await
+}
+
+pub(crate) async fn serve_stdio_lazy_with_io<R, W>(
+    raw_in: R,
+    raw_out: W,
+    lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
+    policy: SessionPolicy,
+    max_side: Option<u32>,
+    arm_os_signals: bool,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let backend: Arc<dyn Backend> = lazy.clone();
-    let server = CuaServer::new_lazy(lazy.clone(), policy, max_side.unwrap_or(MAX_IMAGE_SIDE), true);
+    let server =
+        CuaServer::new_lazy(lazy.clone(), policy, max_side.unwrap_or(MAX_IMAGE_SIDE), arm_os_signals);
     let left_button = server.left_button.clone();
     let shutdown_signaled = server.shutdown_signaled.clone();
     let shutdown_tx = server.shutdown_tx.clone();
     let mut shutdown_rx = server.shutdown_rx.clone();
 
-    let eof_flag = shutdown_signaled.clone();
-    let eof_tx = shutdown_tx.clone();
-    let eof_lazy = lazy.clone();
-    let eof_dispatch = server.dispatch.clone();
-    let on_stdin_end = move |end: StdinEnd| match end {
-        StdinEnd::Error => {
-            // Mark closing and start lazy backend teardown immediately without firing shutdown_tx,
-            // so `serve_lazy` returns the underlying transport read `Err(e)` directly!
-            eof_flag.store(true, std::sync::atomic::Ordering::Release);
-            eof_lazy.begin_shutdown();
-        }
-        StdinEnd::Eof => {
-            // Allow any already-buffered pipelined request a brief bounded window to finish
-            // dispatch and flush stdout before cutting rmcp's 5s stdin drain.
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_millis(50), eof_dispatch.lock()).await;
-                eof_flag.store(true, std::sync::atomic::Ordering::Release);
-                eof_lazy.begin_shutdown();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                let _ = eof_tx.send(true);
-            });
-        }
-    };
+    let transport_guard = Arc::new(LazyTransportGuard::new(
+        shutdown_signaled.clone(),
+        shutdown_tx.clone(),
+        lazy.clone(),
+        backend.clone(),
+    ));
 
     let result = tokio::select! {
         biased;
-        r = serve_lazy(server.clone(), on_stdin_end) => r,
+        r = serve_lazy_io(server.clone(), raw_in, raw_out, transport_guard.clone()) => r,
         _ = async {
             while !*shutdown_rx.borrow_and_update() {
                 if shutdown_rx.changed().await.is_err() {
@@ -2052,7 +2177,15 @@ pub async fn serve_stdio_lazy(
     let lazy_cleanup = lazy.finish_shutdown().await;
     server.stop_lazy_signals().await;
 
-    match (result, button_cleanup, lazy_cleanup) {
+    // Locked rmcp 1.8.0 maps input read errors to `None` (normal close) and logs output write
+    // errors without returning them; always promote the first saved transport I/O error!
+    let effective_result = match (result, transport_guard.take_first_error()) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Some(io_msg)) => Err(anyhow::anyhow!("{io_msg}")),
+        (Ok(()), None) => Ok(()),
+    };
+
+    match (effective_result, button_cleanup, lazy_cleanup) {
         (Err(e), _, lazy_res) => {
             if let Err(le) = lazy_res {
                 log::error!("lazy shutdown error: {le:#}");
@@ -2066,6 +2199,67 @@ pub async fn serve_stdio_lazy(
         (Ok(()), Err(be), Ok(())) => Err(be),
         (Ok(()), Ok(()), Err(le)) => Err(le),
         (Ok(()), Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+struct LazyTransportGuard {
+    shutdown_signaled: Arc<std::sync::atomic::AtomicBool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    eof_tx: tokio::sync::watch::Sender<bool>,
+    eof_rx: tokio::sync::watch::Receiver<bool>,
+    lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
+    backend: Arc<dyn Backend>,
+    first_error: Mutex<Option<String>>,
+}
+
+impl LazyTransportGuard {
+    fn new(
+        shutdown_signaled: Arc<std::sync::atomic::AtomicBool>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
+        backend: Arc<dyn Backend>,
+    ) -> Self {
+        let (eof_tx, eof_rx) = tokio::sync::watch::channel(false);
+        Self { shutdown_signaled, shutdown_tx, eof_tx, eof_rx, lazy, backend, first_error: Mutex::new(None) }
+    }
+
+    fn close_admission_and_notify_sync(&self) {
+        self.shutdown_signaled.store(true, std::sync::atomic::Ordering::Release);
+        self.lazy.begin_shutdown();
+        self.backend.interrupt_active();
+    }
+
+    fn on_stdin_eof(&self) {
+        self.close_admission_and_notify_sync();
+        let _ = self.eof_tx.send(true);
+    }
+
+    fn on_stdin_error(&self, err_msg: String) {
+        {
+            let mut slot = self.first_error.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(format!("MCP stdin read failed: {err_msg}"));
+            }
+        }
+        self.close_admission_and_notify_sync();
+        let _ = self.eof_tx.send(true);
+    }
+
+    fn on_stdout_error(&self, err: &std::io::Error) {
+        {
+            let mut slot = self.first_error.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(format!("MCP stdout write failed: {err}"));
+            }
+        }
+        self.close_admission_and_notify_sync();
+        // Output failure (e.g. broken pipe with stdin still held open) cannot wait for stdin EOF:
+        // wake `serve_stdio_lazy_with_io` immediately!
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    fn take_first_error(&self) -> Option<String> {
+        self.first_error.lock().unwrap().take()
     }
 }
 
@@ -2090,7 +2284,7 @@ impl<R, F> EofWatchReader<R, F> {
 impl<R, F> tokio::io::AsyncRead for EofWatchReader<R, F>
 where
     R: tokio::io::AsyncRead + Unpin,
-    F: FnOnce(StdinEnd) + Unpin,
+    F: FnOnce(StdinEnd, Option<String>) + Unpin,
 {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -2108,15 +2302,15 @@ where
                 if !this.eof_fired {
                     this.eof_fired = true;
                     if let Some(cb) = this.on_eof.take() {
-                        cb(StdinEnd::Eof);
+                        cb(StdinEnd::Eof, None);
                     }
                 }
             }
-            std::task::Poll::Ready(Err(_)) => {
+            std::task::Poll::Ready(Err(e)) => {
                 if !this.eof_fired {
                     this.eof_fired = true;
                     if let Some(cb) = this.on_eof.take() {
-                        cb(StdinEnd::Error);
+                        cb(StdinEnd::Error, Some(e.to_string()));
                     }
                 }
             }
@@ -2126,19 +2320,106 @@ where
     }
 }
 
-async fn serve_lazy<F>(server: CuaServer, on_eof: F) -> anyhow::Result<()>
+struct GuardedWriter<W> {
+    inner: W,
+    guard: Arc<LazyTransportGuard>,
+    err_fired: bool,
+}
+
+impl<W> GuardedWriter<W> {
+    fn new(inner: W, guard: Arc<LazyTransportGuard>) -> Self {
+        Self { inner, guard, err_fired: false }
+    }
+
+    fn record_if_err<T>(&mut self, poll: &std::task::Poll<std::io::Result<T>>) {
+        if !self.err_fired {
+            if let std::task::Poll::Ready(Err(e)) = poll {
+                self.err_fired = true;
+                self.guard.on_stdout_error(e);
+            }
+        }
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for GuardedWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.record_if_err(&poll);
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        this.record_if_err(&poll);
+        poll
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.record_if_err(&poll);
+        poll
+    }
+}
+
+const POST_EOF_RESPONSE_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+
+async fn serve_lazy_io<R, W>(
+    server: CuaServer,
+    raw_in: R,
+    raw_out: W,
+    guard: Arc<LazyTransportGuard>,
+) -> anyhow::Result<()>
 where
-    F: FnOnce(StdinEnd) + Send + Unpin + 'static,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let watched = EofWatchReader::new(tokio::io::stdin(), on_eof);
-    let mut stdin = tokio::io::BufReader::new(watched);
-    let mut stdout = tokio::io::stdout();
+    let guard_in = guard.clone();
+    let watched_in = EofWatchReader::new(raw_in, move |end, err_opt| match end {
+        StdinEnd::Eof => guard_in.on_stdin_eof(),
+        StdinEnd::Error => {
+            if let Some(msg) = err_opt {
+                guard_in.on_stdin_error(msg);
+            }
+        }
+    });
+    let mut stdin = tokio::io::BufReader::new(watched_in);
+    let mut stdout = GuardedWriter::new(raw_out, guard.clone());
     let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {
         return Ok(());
     };
     let reader = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(first_line.into_bytes()), stdin);
     let running = server.serve((reader, stdout)).await?;
-    running.waiting().await?;
+    let mut eof_rx = guard.eof_rx.clone();
+    let ct = running.cancellation_token();
+    let drain_guard = async move {
+        while !*eof_rx.borrow_and_update() {
+            if eof_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        tokio::time::sleep(POST_EOF_RESPONSE_DRAIN_BUDGET).await;
+        ct.cancel();
+    };
+    tokio::select! {
+        biased;
+        res = running.waiting() => {
+            res?;
+        }
+        _ = drain_guard => {}
+    }
     Ok(())
 }
 
@@ -2228,7 +2509,7 @@ mod preflight_tests {
         let fires = Arc::new(AtomicUsize::new(0));
         let fires_cb = fires.clone();
         let events_cb = events.clone();
-        let mut reader = EofWatchReader::new(std::io::Cursor::new(b"hi".to_vec()), move |end| {
+        let mut reader = EofWatchReader::new(std::io::Cursor::new(b"hi".to_vec()), move |end, _err| {
             fires_cb.fetch_add(1, Ordering::AcqRel);
             events_cb.lock().unwrap().push(end);
         });
@@ -2264,11 +2545,139 @@ mod preflight_tests {
         }
         let err_events = Arc::new(Mutex::new(Vec::<StdinEnd>::new()));
         let err_cb = err_events.clone();
-        let mut err_reader = EofWatchReader::new(ErrReader, move |end| {
+        let mut err_reader = EofWatchReader::new(ErrReader, move |end, err_opt: Option<String>| {
+            assert!(err_opt.is_some());
             err_cb.lock().unwrap().push(end);
         });
         assert!(err_reader.read(&mut eof_probe).await.is_err());
         assert_eq!(*err_events.lock().unwrap(), vec![StdinEnd::Error]);
+    }
+
+    #[tokio::test]
+    async fn lazy_transport_handles_backpressure_half_close_queued_input_read_error_and_epipe() {
+        use super::serve_stdio_lazy_with_io;
+        use crate::lazy_private::{LazyPrivateBackend, LazyPrivateConfig};
+        use kmscua_desktop::session::SessionPolicy;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+        let make_lazy = || {
+            let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+            cfg.libdir_override = Some(std::ffi::OsString::from("/tmp/nonexistent-kmscua-b6-helpers"));
+            let lazy = Arc::new(LazyPrivateBackend::new(cfg));
+            let pol = SessionPolicy::resolve(&*lazy);
+            (lazy, pol)
+        };
+
+        // 1. Half-close (stdin EOF) under severe stdout backpressure (`duplex(64)`): client delays
+        // draining stdout for 120 ms after closing stdin -> all pipelined responses still flush intact!
+        {
+            let (lazy, pol) = make_lazy();
+            let (mut client_w, srv_r) = tokio::io::duplex(4096);
+            let (srv_w, mut client_r) = tokio::io::duplex(64);
+            let srv_task = tokio::spawn(async move {
+                serve_stdio_lazy_with_io(srv_r, srv_w, lazy, pol, Some(320), false).await
+            });
+            let reqs = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"b6\",\"version\":\"1\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n",
+            );
+            client_w.write_all(reqs.as_bytes()).await.unwrap();
+            drop(client_w); // Immediate half-close while `srv_w` is stalled on 64-byte backpressure!
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut out = String::new();
+            client_r.read_to_string(&mut out).await.unwrap();
+            srv_task.await.unwrap().expect("backpressured half-close should succeed");
+            let lines: Vec<serde_json::Value> =
+                out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(lines.len(), 3, "lost pipelined responses under backpressure: {out}");
+            assert_eq!(lines[0]["id"], 1);
+            assert_eq!(lines[1]["id"], 2);
+            assert_eq!(lines[2]["id"], 3);
+        }
+
+        // 2. Post-initialize stdin read error surfaces as `Err` instead of being masked by rmcp!
+        {
+            struct FailAfterInitReader {
+                init_bytes: Vec<u8>,
+                pos: usize,
+            }
+            impl AsyncRead for FailAfterInitReader {
+                fn poll_read(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    if self.pos < self.init_bytes.len() {
+                        let n = buf.remaining().min(self.init_bytes.len() - self.pos);
+                        buf.put_slice(&self.init_bytes[self.pos..self.pos + n]);
+                        self.pos += n;
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "injected post-init stdin error",
+                        )))
+                    }
+                }
+            }
+            let (lazy, pol) = make_lazy();
+            let init_payload = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"b6\",\"version\":\"1\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+            );
+            let rdr = FailAfterInitReader { init_bytes: init_payload.as_bytes().to_vec(), pos: 0 };
+            let (srv_w, _client_r) = tokio::io::duplex(4096);
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                serve_stdio_lazy_with_io(rdr, srv_w, lazy, pol, Some(320), false),
+            )
+            .await
+            .expect("read error hung")
+            .expect_err("post-initialize read error must return Err");
+            assert!(err.to_string().contains("injected post-init stdin error"), "{err:#}");
+        }
+
+        // 3. Stdout BrokenPipe (`EPIPE`) with stdin held open tears down immediately and returns `Err`!
+        {
+            let (lazy, pol) = make_lazy();
+            let (mut client_w, srv_r) = tokio::io::duplex(4096);
+            let (srv_w, mut client_r) = tokio::io::duplex(4096);
+            let srv_task = tokio::spawn(async move {
+                serve_stdio_lazy_with_io(srv_r, srv_w, lazy, pol, Some(320), false).await
+            });
+            client_w
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"b6\",\"version\":\"1\"}}}\n",
+                )
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1024];
+            let n = client_r.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            // Drop stdout reader while keeping `client_w` (stdin) OPEN!
+            drop(client_r);
+            client_w
+                .write_all(
+                    concat!(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let ep_err = tokio::time::timeout(Duration::from_secs(2), srv_task)
+                .await
+                .expect("EPIPE with open stdin hung server!")
+                .unwrap()
+                .expect_err("stdout EPIPE must return Err");
+            assert!(ep_err.to_string().contains("MCP stdout write failed"), "{ep_err:#}");
+            drop(client_w);
+        }
     }
 
     fn futures_task_noop_waker() -> std::task::Waker {

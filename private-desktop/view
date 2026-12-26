@@ -1,10 +1,60 @@
 #!/usr/bin/env python3
 
-import argparse
 import os
-import socket
 import stat
 import sys
+
+
+def _constrain_import_paths() -> None:
+    sys.dont_write_bytecode = True
+    uid = os.getuid()
+    helper_dir = os.path.dirname(os.path.realpath(__file__))
+    hst = os.lstat(helper_dir)
+    if not stat.S_ISDIR(hst.st_mode) or hst.st_uid not in (0, uid) or (hst.st_mode & 0o022):
+        raise RuntimeError(f"untrusted private-desktop helper directory: {helper_dir}")
+    mp = os.path.join(helper_dir, "session.py")
+    if os.path.lexists(mp):
+        mst = os.lstat(mp)
+        if (
+            stat.S_ISLNK(mst.st_mode)
+            or not stat.S_ISREG(mst.st_mode)
+            or mst.st_uid not in (0, uid)
+            or (mst.st_mode & 0o022)
+        ):
+            raise RuntimeError(f"untrusted private-desktop helper module: {mp}")
+
+    def _trusted_stdlib_entry(entry: str) -> bool:
+        if not entry or not entry.startswith("/"):
+            return False
+        real = os.path.realpath(entry)
+        cur = "/"
+        parts = [p for p in real.split("/") if p]
+        for idx, part in enumerate(parts):
+            cur = os.path.join(cur, part)
+            try:
+                cst = os.lstat(cur)
+            except OSError:
+                return False
+            if stat.S_ISLNK(cst.st_mode) or cst.st_uid not in (0, uid):
+                return False
+            if idx == len(parts) - 1:
+                if (cst.st_mode & 0o022) != 0:
+                    return False
+            elif (cst.st_mode & 0o022) and not (cst.st_mode & stat.S_ISVTX):
+                return False
+        return True
+
+    cleaned = [helper_dir]
+    for item in sys.path:
+        if item != helper_dir and _trusted_stdlib_entry(item) and item not in cleaned:
+            cleaned.append(item)
+    sys.path[:] = cleaned
+
+
+_constrain_import_paths()
+
+import argparse
+import socket
 import threading
 import time
 from pathlib import Path

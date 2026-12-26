@@ -1930,6 +1930,7 @@ def _serve_wayland():
 threading.Thread(target=_serve_wayland, daemon=True).start()
 
 st_d = os.lstat(sdir)
+sdir_id = (st_d.st_dev, st_d.st_ino)
 st_c = os.lstat(sdir / "control.sock")
 c_ino = st_c.st_ino + (999999 if mode == "mismatch_ino" else 0)
 ready_line = json.dumps({{
@@ -1976,8 +1977,18 @@ try:
                     d["tablet"] = True
                 cli.sendall(b"+" + json.dumps(d).encode() + b"\n")
             elif args == ["focus"]:
-                cli.sendall(b"+" + json.dumps({{"id": 11, "pid": os.getpid(), "app_id": "fake", "title": "LazyWin"}}).encode() + b"\n")
+                if (STATE / "focus_fail_once").exists():
+                    (STATE / "focus_fail_once").unlink(missing_ok=True)
+                    cli.sendall(b"-Sway IPC timed out")
+                else:
+                    cli.sendall(b"+" + json.dumps({{"id": 11, "pid": os.getpid(), "app_id": "fake", "title": "LazyWin"}}).encode() + b"\n")
             elif args == ["windows"]:
+                if (STATE / "rebind_on_windows").exists():
+                    (STATE / "rebind_on_windows").unlink(missing_ok=True)
+                    (sdir / "control.sock").unlink()
+                    rep_w = socket.socket(socket.AF_UNIX)
+                    rep_w.bind(str(sdir / "control.sock"))
+                    rep_w.listen(1)
                 wmode = (STATE / "win_mode").read_text().strip() if (STATE / "win_mode").is_file() else "0"
                 if wmode == "timeout":
                     time.sleep(0.25)
@@ -2008,7 +2019,12 @@ finally:
     stop_evt.set()
     ctrl_sock.close()
     wl_sock.close()
-    shutil.rmtree(sdir, ignore_errors=True)
+    try:
+        cur_d = os.lstat(sdir)
+        if (cur_d.st_dev, cur_d.st_ino) == sdir_id:
+            shutil.rmtree(sdir, ignore_errors=True)
+    except OSError:
+        pass
 "#,
         state_str = state_dir.display()
     );
@@ -2268,4 +2284,156 @@ finally:
     let ren_err2 = call_lazy(&sv_ren, "get_focused", json!({})).await.unwrap_err();
     assert!(!ren_err2.message.contains("Reconnect MCP to the intended session."));
     lz_ren.finish_shutdown().await.unwrap();
+    // Should-Fix 8: Replacement directory and socket MUST survive original owner teardown!
+    assert!(
+        ren_sdir.join("control.sock").exists(),
+        "teardown erased replacement control.sock at {}",
+        ren_sdir.display()
+    );
+    let _ = std::fs::remove_dir_all(&moved_sdir);
+
+    // 5. Blocker 7: Transient `doctor` (`focus`) failure returns diagnostic JSON WITHOUT
+    // `run_argv_prefix` and WITHOUT tearing down the healthy session; subsequent `screenshot`
+    // succeeds on the exact same live session (0 respawns)!
+    let lz_b7 = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+    let sv_b7 = CuaServer::new_lazy(lz_b7.clone(), SessionPolicy::resolve(&*lz_b7), 320, false);
+    let doc_ok = call_lazy(&sv_b7, "doctor", json!({})).await.unwrap();
+    let doc_ok_j: Value = serde_json::from_str(&doc_ok.content[0].as_text().unwrap().text).unwrap();
+    let orig_b7_dir = doc_ok_j["private_dir"].as_str().unwrap().to_owned();
+    let b7_spawns = count_spawns();
+
+    std::fs::write(state_dir.join("focus_fail_once"), "1").unwrap();
+    let doc_trans = call_lazy(&sv_b7, "doctor", json!({})).await.unwrap();
+    let doc_trans_j: Value = serde_json::from_str(&doc_trans.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(doc_trans_j["private_lazy"], true);
+    assert!(doc_trans_j["daemon"].is_null(), "transient focus error must report daemon: null");
+    assert!(
+        doc_trans_j.get("run_argv_prefix").is_none(),
+        "transient doctor failure must omit run_argv_prefix"
+    );
+
+    std::fs::write(state_dir.join("win_mode"), "1").unwrap();
+    let shot_after_trans = call_lazy(&sv_b7, "screenshot", json!({}))
+        .await
+        .expect("transient doctor failure tore down healthy lazy desktop!");
+    assert!(shot_after_trans.content[0].as_image().is_some());
+    let doc_recov = call_lazy(&sv_b7, "doctor", json!({})).await.unwrap();
+    let doc_recov_j: Value = serde_json::from_str(&doc_recov.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(doc_recov_j["private_dir"], orig_b7_dir);
+    assert_eq!(count_spawns(), b7_spawns, "session respawned after transient doctor failure");
+    lz_b7.finish_shutdown().await.unwrap();
+
+    // 6. Blocker 8:
+    // (a) Rebinding `control.sock` during `windows` query AFTER `screencopy` capture suppresses
+    // the stale image; AND
+    // (b) Cancelling *after* `finish_turn_observation` records `PrivateReplaced` + retires lazy
+    // still delivers `PrivateReplaced` once on the next ordinary admission-error call!
+    let lz_b8 = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+    let sv_b8 = CuaServer::new_lazy(lz_b8.clone(), SessionPolicy::resolve(&*lz_b8), 320, false);
+    call_lazy(&sv_b8, "get_focused", json!({})).await.unwrap();
+
+    let entered_obs = Arc::new(tokio::sync::Notify::new());
+    let resume_obs = Arc::new(tokio::sync::Notify::new());
+    *sv_b8.post_observation_barrier.lock().unwrap() =
+        Some(crate::mcp::SpawnedButtonBarrier { entered: entered_obs.clone(), resume: resume_obs.clone() });
+    std::fs::write(state_dir.join("rebind_on_windows"), "1").unwrap();
+
+    let (s_b8, _o_b8) = tokio::io::duplex(64);
+    let svc_b8 = serve_directly(sv_b8.clone(), s_b8, None);
+    let ctx_b8 = RequestContext::new(NumberOrString::Number(88), svc_b8.peer().clone());
+    let ct_b8 = ctx_b8.ct.clone();
+    let sv_b8_call = sv_b8.clone();
+    let shot_b8_task = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("screenshot".to_owned()).with_arguments(Default::default());
+        sv_b8_call.call_tool(req, ctx_b8).await
+    });
+
+    // Wait until `finish_turn_observation` has observed `Replaced`, queued `PrivateReplaced`,
+    // AND retired `lz_b8`, then cancel before publication!
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered_obs.notified())
+        .await
+        .expect("never reached post_observation_barrier");
+    ct_b8.cancel();
+    resume_obs.notify_one();
+    let cancel_err = shot_b8_task.await.unwrap().unwrap_err();
+    assert_eq!(cancel_err.message, "request cancelled");
+    *sv_b8.post_observation_barrier.lock().unwrap() = None;
+
+    // Next non-cancelled ordinary call hits `ensure_started` admission failure AND MUST drain
+    // `PrivateReplaced` once (not stranded)!
+    let adm_err = call_lazy(&sv_b8, "get_focused", json!({})).await.unwrap_err();
+    assert!(
+        adm_err.message.contains("Private desktop replaced. Reconnect MCP to the intended session."),
+        "PrivateReplaced stranded on admission error: {}",
+        adm_err.message
+    );
+    let adm_err2 = call_lazy(&sv_b8, "get_focused", json!({})).await.unwrap_err();
+    assert!(!adm_err2.message.contains("Reconnect MCP to the intended session."));
+    lz_b8.finish_shutdown().await.unwrap();
+
+    // Also verify uncancelled `screenshot` during `rebind_on_windows` suppresses the stale image!
+    let lz_b8b = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+    let sv_b8b = CuaServer::new_lazy(lz_b8b.clone(), SessionPolicy::resolve(&*lz_b8b), 320, false);
+    call_lazy(&sv_b8b, "get_focused", json!({})).await.unwrap();
+    std::fs::write(state_dir.join("rebind_on_windows"), "1").unwrap();
+    let stale_shot_err = call_lazy(&sv_b8b, "screenshot", json!({}))
+        .await
+        .expect_err("stale screenshot image published despite post-capture socket replacement!");
+    assert!(
+        stale_shot_err.message.contains("Private desktop replaced. Reconnect MCP to the intended session."),
+        "{}",
+        stale_shot_err.message
+    );
+    lz_b8b.finish_shutdown().await.unwrap();
+
+    // 7. Blocker 6 (queued input after stdin EOF): pipeline an in-flight `wait` holding `dispatch`
+    // + a queued `key` input call + immediate `stdin` EOF -> synchronous admission close refuses
+    // the queued `key` call so ZERO `key` requests reach the fake desktop!
+    {
+        std::fs::write(state_dir.join("mode"), "normal").unwrap();
+        let lz_q = Arc::new(LazyPrivateBackend::new(make_cfg(false, 5000)));
+        let pol_q = SessionPolicy::resolve(&*lz_q);
+        let (mut cw, sr) = tokio::io::duplex(8192);
+        let (sw, mut cr) = tokio::io::duplex(8192);
+        let lz_q_run = lz_q.clone();
+        let srv_q = tokio::spawn(async move {
+            crate::mcp::serve_stdio_lazy_with_io(sr, sw, lz_q_run, pol_q, Some(320), false).await
+        });
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut cr_lines = tokio::io::BufReader::new(&mut cr);
+        cw.write_all(
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"q\",\"version\":\"1\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{}}}\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut l1 = String::new();
+        cr_lines.read_line(&mut l1).await.unwrap(); // init reply
+        let mut l2 = String::new();
+        cr_lines.read_line(&mut l2).await.unwrap(); // screenshot reply (desktop now Running + Ready!)
+        let _ = std::fs::remove_file(state_dir.join("requests.log"));
+
+        // Pipeline a 2s `wait` (acquires `dispatch`) + queued `key` input + immediate stdin EOF!
+        cw.write_all(
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\",\"arguments\":{\"duration\":2.0}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"text\":\"Return\"}}}\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(cw); // Immediate stdin EOF!
+
+        srv_q.await.unwrap().expect("clean EOF with queued calls should exit Ok");
+        let logged = std::fs::read_to_string(state_dir.join("requests.log")).unwrap_or_default();
+        assert!(
+            !logged.contains("\"key\""),
+            "queued `key` input executed after stdin EOF! logged requests: {logged}"
+        );
+    }
 }

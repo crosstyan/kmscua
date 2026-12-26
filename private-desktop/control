@@ -1,10 +1,62 @@
 #!/usr/bin/env python3
 
-import json
 import os
+import stat
+import sys
+
+
+def _constrain_import_paths() -> None:
+    sys.dont_write_bytecode = True
+    uid = os.getuid()
+    helper_dir = os.path.dirname(os.path.realpath(__file__))
+    hst = os.lstat(helper_dir)
+    if not stat.S_ISDIR(hst.st_mode) or hst.st_uid not in (0, uid) or (hst.st_mode & 0o022):
+        raise RuntimeError(f"untrusted private-desktop helper directory: {helper_dir}")
+    for mod_file in ("session.py", "pointer.py", "tablet.py"):
+        mp = os.path.join(helper_dir, mod_file)
+        if os.path.lexists(mp):
+            mst = os.lstat(mp)
+            if (
+                stat.S_ISLNK(mst.st_mode)
+                or not stat.S_ISREG(mst.st_mode)
+                or mst.st_uid not in (0, uid)
+                or (mst.st_mode & 0o022)
+            ):
+                raise RuntimeError(f"untrusted private-desktop helper module: {mp}")
+
+    def _trusted_stdlib_entry(entry: str) -> bool:
+        if not entry or not entry.startswith("/"):
+            return False
+        real = os.path.realpath(entry)
+        cur = "/"
+        parts = [p for p in real.split("/") if p]
+        for idx, part in enumerate(parts):
+            cur = os.path.join(cur, part)
+            try:
+                cst = os.lstat(cur)
+            except OSError:
+                return False
+            if stat.S_ISLNK(cst.st_mode) or cst.st_uid not in (0, uid):
+                return False
+            if idx == len(parts) - 1:
+                if (cst.st_mode & 0o022) != 0:
+                    return False
+            elif (cst.st_mode & 0o022) and not (cst.st_mode & stat.S_ISVTX):
+                return False
+        return True
+
+    cleaned = [helper_dir]
+    for item in sys.path:
+        if item != helper_dir and _trusted_stdlib_entry(item) and item not in cleaned:
+            cleaned.append(item)
+    sys.path[:] = cleaned
+
+
+_constrain_import_paths()
+
+import json
 import select
 import socket
-import sys
 import time
 from pathlib import Path
 
@@ -42,6 +94,71 @@ def _read_bounded_reply(client: socket.socket, limit: int | None, deadline: floa
     if not buf:
         return b"", b""
     return bytes(buf[:1]), bytes(buf[1:])
+
+
+def _sendall_nonblocking(client: socket.socket, payload: bytes, deadline: float) -> None:
+    view = memoryview(payload)
+    sent = 0
+    while sent < len(view):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private desktop write timed out")
+        _, writable, _ = select.select([], [client], [], left)
+        if not writable:
+            raise TimeoutError("private desktop write timed out")
+        try:
+            n = client.send(view[sent:])
+        except BlockingIOError:
+            continue
+        if n <= 0:
+            raise RuntimeError("private desktop socket closed during write")
+        sent += n
+
+
+def _readline_bounded(client: socket.socket, limit: int, deadline: float) -> bytes:
+    buf = bytearray()
+    while len(buf) < limit:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private desktop handshake timed out")
+        readable, _, _ = select.select([client], [], [], left)
+        if not readable:
+            raise TimeoutError("private desktop handshake timed out")
+        try:
+            ch = client.recv(1)
+        except BlockingIOError:
+            continue
+        if not ch:
+            break
+        buf.extend(ch)
+        if ch == b"\n":
+            break
+    return bytes(buf)
+
+
+def register_launch(pin, app_id: str, expected_peer_pid: int, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    client, peer_pid = pin.connect(timeout=max(0.2, deadline - time.monotonic()))
+    with client:
+        if peer_pid != expected_peer_pid:
+            raise RuntimeError("private desktop peer changed during launch preparation")
+        client.setblocking(False)
+        req = json.dumps(["register-run", app_id], separators=(",", ":")).encode("utf-8") + b"\n"
+        _sendall_nonblocking(client, req, deadline)
+        line = _readline_bounded(client, 128, deadline)
+        if line.startswith(b"-"):
+            msg = line[1:].decode("utf-8", errors="replace").strip()
+            raise RuntimeError(msg or "private desktop refused launch registration")
+        if not (line.startswith(b"?") and line.endswith(b"\n") and len(line) >= 18):
+            raise RuntimeError("invalid launch registration challenge from private desktop")
+        nonce = line[1:-1]
+        _sendall_nonblocking(client, nonce + b"\n", deadline)
+        client.shutdown(socket.SHUT_WR)
+        status, body = _read_bounded_reply(client, 64, deadline)
+        pin.require_match()
+        if status != b"+" or body != b"OK\n":
+            msg = body.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(msg or "private desktop refused launch registration")
 
 
 def send_request(pin, args, *, timeout=20.0, max_bytes=None):
@@ -95,11 +212,7 @@ def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
             app_id=info["id"],
         )
         if srv_info.get("register_run") is True:
-            reg_reply, reg_peer = send_request(
-                pin, ["register-run", info["id"]], timeout=5.0, max_bytes=64
-            )
-            if reg_peer != peer_pid or reg_reply != b"OK\n":
-                raise RuntimeError("private desktop refused launch registration")
+            register_launch(pin, info["id"], peer_pid, timeout=5.0)
         pin.require_match()
     finally:
         if pin is not None:
