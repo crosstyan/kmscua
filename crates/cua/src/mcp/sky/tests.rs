@@ -2290,7 +2290,18 @@ finally:
     let mut db = std::fs::DirBuilder::new();
     db.mode(0o700);
     db.create(&ren_sdir).unwrap();
-    let fake_rep_listener = UnixListener::bind(ren_sdir.join("control.sock")).unwrap();
+    let ren_sock_p = ren_sdir.join("control.sock");
+    let fake_rep_listener = UnixListener::bind(&ren_sock_p).unwrap();
+    let init_ren_dir_id = {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(&ren_sdir).unwrap();
+        (m.dev(), m.ino())
+    };
+    let init_ren_sock_id = {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(&ren_sock_p).unwrap();
+        (m.dev(), m.ino())
+    };
 
     struct PinnedReplacementDir {
         parent_fd: std::fs::File,
@@ -2302,7 +2313,9 @@ finally:
         sock_id: (u64, u64),
     }
     impl PinnedReplacementDir {
-        const VERIFIED_OPEN_FLAGS: Option<(i32, i32)> = {
+        // `(O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC, O_PATH)` verified together per architecture;
+        // exotic/unlisted architectures take the safe `None` fallback below.
+        const VERIFIED_OPEN_FLAGS: Option<(i32, i32, i32, i32)> = {
             #[cfg(any(
                 target_arch = "aarch64",
                 target_arch = "arm",
@@ -2310,7 +2323,7 @@ finally:
                 target_arch = "powerpc64"
             ))]
             {
-                Some((0o40000, 0o100000))
+                Some((0o40000, 0o100000, 0o2000000, 0o10000000))
             }
             #[cfg(any(
                 target_arch = "x86_64",
@@ -2320,11 +2333,7 @@ finally:
                 target_arch = "loongarch64"
             ))]
             {
-                Some((0o200000, 0o400000))
-            }
-            #[cfg(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc64"))]
-            {
-                Some((0x10000, 0x20000))
+                Some((0o200000, 0o400000, 0o2000000, 0o10000000))
             }
             #[cfg(not(any(
                 target_arch = "aarch64",
@@ -2335,18 +2344,13 @@ finally:
                 target_arch = "x86",
                 target_arch = "riscv64",
                 target_arch = "s390x",
-                target_arch = "loongarch64",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc64"
+                target_arch = "loongarch64"
             )))]
             {
                 None
             }
         };
         const O_RDONLY: i32 = 0;
-        const O_CLOEXEC: i32 = 0o2000000;
-        const O_PATH: i32 = 0o10000000;
         const AT_FDCWD: i32 = -100;
         const AT_REMOVEDIR: i32 = 0x200;
 
@@ -2377,15 +2381,16 @@ finally:
 
         fn stat_entry_no_follow(dir: &std::fs::File, leaf: &str) -> std::io::Result<std::fs::Metadata> {
             use std::os::fd::AsRawFd;
-            let (_, o_nofollow) = Self::VERIFIED_OPEN_FLAGS.expect("verified openat flags required");
-            let pin = Self::sys_openat(dir.as_raw_fd(), leaf, Self::O_PATH | o_nofollow | Self::O_CLOEXEC)?;
+            let (_, o_nofollow, o_cloexec, o_path) =
+                Self::VERIFIED_OPEN_FLAGS.expect("verified openat flags required");
+            let pin = Self::sys_openat(dir.as_raw_fd(), leaf, o_path | o_nofollow | o_cloexec)?;
             pin.metadata()
         }
 
         fn open(dir: &std::path::Path, sock_name: &str) -> anyhow::Result<Option<Self>> {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let Some((o_directory, o_nofollow)) = Self::VERIFIED_OPEN_FLAGS else {
+            let Some((o_directory, o_nofollow, o_cloexec, o_path)) = Self::VERIFIED_OPEN_FLAGS else {
                 return Ok(None);
             };
             let parent = dir.parent().expect("replacement directory missing parent");
@@ -2393,20 +2398,19 @@ finally:
             let parent_fd = Self::sys_openat(
                 Self::AT_FDCWD,
                 parent.to_str().unwrap(),
-                Self::O_RDONLY | o_directory | o_nofollow | Self::O_CLOEXEC,
+                Self::O_RDONLY | o_directory | o_nofollow | o_cloexec,
             )?;
             let dir_fd = Self::sys_openat(
                 parent_fd.as_raw_fd(),
                 &dir_leaf,
-                Self::O_RDONLY | o_directory | o_nofollow | Self::O_CLOEXEC,
+                Self::O_RDONLY | o_directory | o_nofollow | o_cloexec,
             )?;
             let dm = dir_fd.metadata()?;
             let dir_id = (dm.dev(), dm.ino());
             let p_entry = Self::stat_entry_no_follow(&parent_fd, &dir_leaf)?;
             anyhow::ensure!((p_entry.dev(), p_entry.ino()) == dir_id, "replacement dir replaced during open");
 
-            let sock_pin =
-                Self::sys_openat(dir_fd.as_raw_fd(), sock_name, Self::O_PATH | o_nofollow | Self::O_CLOEXEC)?;
+            let sock_pin = Self::sys_openat(dir_fd.as_raw_fd(), sock_name, o_path | o_nofollow | o_cloexec)?;
             let sm = sock_pin.metadata()?;
             anyhow::ensure!(sm.file_type().is_socket(), "replacement leaf is not a Unix socket");
             let sock_id = (sm.dev(), sm.ino());
@@ -2493,8 +2497,16 @@ finally:
             .unlink_and_rmdir_verified()
             .expect("verified FD-pinned cleanup of replacement dir/socket failed!");
     } else {
+        use std::os::unix::fs::MetadataExt;
+        let post_dir_m =
+            std::fs::symlink_metadata(&ren_sdir).expect("replacement dir missing after teardown!");
+        let post_sock_m =
+            std::fs::symlink_metadata(&ren_sock_p).expect("replacement socket missing after teardown!");
+        assert_eq!((post_dir_m.dev(), post_dir_m.ino()), init_ren_dir_id);
+        assert_eq!((post_sock_m.dev(), post_sock_m.ino()), init_ren_sock_id);
         drop(fake_rep_listener);
-        let _ = std::fs::remove_dir_all(&ren_sdir);
+        std::fs::remove_file(&ren_sock_p).unwrap();
+        std::fs::remove_dir(&ren_sdir).unwrap();
     }
     let _ = std::fs::remove_dir_all(&moved_sdir);
 

@@ -505,11 +505,11 @@ def _backup_regular_preserve_metadata(src: str, dst: str, expected_st) -> None:
             raise _InstallAbort(f"install.sh: failed to verify hard-linked backup at {dst}", 1)
 
 
+_VALID_LOGIN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")
+
+
 def _is_valid_login_token(name: str) -> bool:
-    return bool(name) and not any(
-        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in ('"', "'", "\\", "=", ":")
-        for ch in name
-    )
+    return bool(name) and _VALID_LOGIN_RE.fullmatch(name) is not None
 
 
 def _resolve_canonical_login(raw_name: str):
@@ -529,9 +529,14 @@ def _resolve_canonical_login(raw_name: str):
     return pw
 
 
-def _cuad_is_running_or_pending() -> tuple[bool, str]:
+def _inspect_cuad_service_state() -> tuple[str, str, str]:
     res = subprocess.run(
-        ["systemctl", "show", "--property=ActiveState,SubState", "cuad.service"],
+        [
+            "systemctl",
+            "show",
+            "--property=ActiveState,SubState,InvocationID",
+            "cuad.service",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -539,25 +544,21 @@ def _cuad_is_running_or_pending() -> tuple[bool, str]:
     out = res.stdout.decode("utf-8", errors="replace")
     err = res.stderr.decode("utf-8", errors="replace").strip()
     if res.returncode != 0:
-        ia = subprocess.run(
-            ["systemctl", "is-active", "--quiet", "cuad.service"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
+        raise RuntimeError(
+            f"systemctl show cuad.service failed (exit {res.returncode})"
+            + (f": {err}" if err else "")
         )
-        return ia.returncode == 0, err or f"systemctl show exited {res.returncode}"
     props: dict[str, str] = {}
     for ln in out.splitlines():
         if "=" in ln:
             k, v = ln.split("=", 1)
             props[k.strip()] = v.strip()
     active_st = props.get("ActiveState", "")
+    if not active_st:
+        raise RuntimeError("systemctl show cuad.service returned missing ActiveState")
     sub_st = props.get("SubState", "")
-    running = (
-        active_st in ("active", "activating", "reloading", "deactivating")
-        or sub_st == "auto-restart"
-    )
-    return running, f"ActiveState={active_st},SubState={sub_st}"
+    inv_id = props.get("InvocationID", "")
+    return active_st, sub_st, inv_id
 
 
 def _ensure_dir_preserve_existing(target: str) -> None:
@@ -638,6 +639,7 @@ owner_new_staged = False
 created_kmscua_group = False
 had_prior_wants_link = False
 was_previously_active = False
+prior_invocation_id = ""
 attempted_service_start = False
 canonical_user = target_user
 target_pw = None
@@ -709,11 +711,42 @@ try:
             target_pw = _resolve_canonical_login(target_user)
             canonical_user = target_pw.pw_name
             _validate_systemd_destinations()
+            try:
+                init_active, init_sub, init_inv = _inspect_cuad_service_state()
+            except (RuntimeError, OSError) as serr:
+                raise _InstallAbort(
+                    f"install.sh: cannot inspect cuad.service state before install: {serr}", 1
+                )
+            if (
+                init_active in ("activating", "deactivating", "reloading")
+                or init_sub == "auto-restart"
+            ):
+                raise _InstallAbort(
+                    "install.sh: cuad.service is mid-transition "
+                    f"(ActiveState={init_active}, SubState={init_sub}); "
+                    "wait for it to settle before installing",
+                    1,
+                )
+            if init_active == "active":
+                if not init_inv:
+                    raise _InstallAbort(
+                        "install.sh: active cuad.service reported empty InvocationID", 1
+                    )
+                was_previously_active = True
+                prior_invocation_id = init_inv
+            elif init_active in ("inactive", "failed"):
+                was_previously_active = False
+                prior_invocation_id = ""
+            else:
+                raise _InstallAbort(
+                    "install.sh: unexpected cuad.service state "
+                    f"(ActiveState={init_active!r}, SubState={init_sub!r})",
+                    1,
+                )
             _ensure_dir_preserve_existing(systemd_dir)
             _ensure_dir_preserve_existing(systemd_dropin_dir)
             _validate_systemd_destinations()
             had_prior_wants_link = _lstat_or_none(systemd_wants_link) is not None
-            was_previously_active, _ = _cuad_is_running_or_pending()
             try:
                 kmscua_gid = grp.getgrnam("kmscua").gr_gid
             except KeyError:
@@ -941,101 +974,152 @@ try:
                 os.path.join(lib_backup_dir, "private-desktop") if lib_backup_dir else ""
             )
 
+            allow_destructive_rollback = True
             if private_only:
                 can_delete_unit_backup = True
                 can_delete_owner_backup = True
             else:
                 need_daemon_reload = False
-                # Stop and verify shutdown of any newly activated `cuad.service` FIRST (before
-                # undoing unit files, binaries, helpers, or group!) while preserving a daemon
-                # that was already active before this install began.
-                if attempted_service_start and not was_previously_active:
-                    need_daemon_reload = True
-                    try:
-                        stop_res = subprocess.run(
-                            ["systemctl", "stop", "cuad.service"],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            check=False,
-                        )
-                        stop_err = stop_res.stderr.decode("utf-8", errors="replace").strip()
-                        if stop_res.returncode != 0:
-                            _err_log(
-                                f"install.sh: recovery systemctl stop cuad.service failed (exit {stop_res.returncode}): {stop_err}"
-                            )
-                        subprocess.run(
-                            ["systemctl", "reset-failed", "cuad.service"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                        )
-                        still_up, state_desc = _cuad_is_running_or_pending()
-                        if still_up:
-                            _err_log(
-                                f"install.sh: recovery failed to confirm cuad.service shutdown ({state_desc})"
-                            )
-                    except OSError as serr:
-                        _err_log(f"install.sh: recovery systemctl stop cuad.service failed: {serr}")
-                try:
-                    st_owner_new = _lstat_or_none(owner_new) if owner_new else None
-                    st_owner_bak = _lstat_or_none(owner_bak) if owner_bak else None
-                    eff_moved_owner = moved_owner or (owner_new_staged and st_owner_new is None)
-                    eff_had_owner = had_old_owner or (st_owner_bak is not None)
-                    if not eff_moved_owner:
-                        can_delete_owner_backup = True
-                    elif eff_had_owner:
-                        if st_owner_bak is None or not stat.S_ISREG(st_owner_bak.st_mode):
-                            raise OSError(errno.ENOENT, "missing owner.conf backup")
-                        _atomic_replace_regular(owner_bak, systemd_owner_dst, allowed_owners=(0,))
-                        can_delete_owner_backup = True
+                # Stop and verify shutdown of any newly activated (or replaced) `cuad.service`
+                # invocation FIRST (before undoing unit files, binaries, helpers, or group!),
+                # while preserving an already-active daemon whose `InvocationID` is unchanged.
+                if attempted_service_start:
+                    must_stop_new = not was_previously_active
+                    stop_diag = ""
+                    if was_previously_active:
+                        try:
+                            cur_act, cur_sub, cur_inv = _inspect_cuad_service_state()
+                        except (RuntimeError, OSError) as perr:
+                            allow_destructive_rollback = False
+                            stop_diag = f"cannot verify post-activation state: {perr}"
+                        else:
+                            if (
+                                cur_act == "active"
+                                and cur_sub != "auto-restart"
+                                and cur_inv == prior_invocation_id
+                            ):
+                                must_stop_new = False
+                            elif cur_act in ("inactive", "failed") and cur_sub != "auto-restart":
+                                must_stop_new = False
+                            else:
+                                must_stop_new = True
+                                stop_diag = (
+                                    f"ActiveState={cur_act},SubState={cur_sub},"
+                                    f"InvocationID={cur_inv} (prior {prior_invocation_id})"
+                                )
+                    if must_stop_new:
                         need_daemon_reload = True
-                    elif confirmed_absent_owner:
-                        st_cur_o = _lstat_or_none(systemd_owner_dst)
-                        if st_cur_o is not None:
-                            if stat.S_ISLNK(st_cur_o.st_mode) or not stat.S_ISREG(st_cur_o.st_mode):
-                                raise RuntimeError("refusing to unlink non-regular owner.conf")
-                            os.unlink(systemd_owner_dst)
-                            need_daemon_reload = True
-                        can_delete_owner_backup = True
-                    else:
-                        raise RuntimeError("unconfirmed prior owner.conf state")
-                except BaseException as rerr:
-                    _err_log(
-                        f"install.sh: failed to restore {systemd_owner_dst} ({rerr}); retaining backup at {systemd_dropin_work_dir}"
-                    )
+                        confirmed_stopped = False
+                        for stop_attempt in range(3):
+                            if stop_attempt > 0:
+                                time.sleep(0.05)
+                            try:
+                                stop_res = subprocess.run(
+                                    ["systemctl", "stop", "cuad.service"],
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    check=False,
+                                )
+                                stop_err = stop_res.stderr.decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                                if stop_res.returncode != 0:
+                                    stop_diag = (
+                                        f"systemctl stop exited {stop_res.returncode}"
+                                        + (f": {stop_err}" if stop_err else "")
+                                    )
+                                subprocess.run(
+                                    ["systemctl", "reset-failed", "cuad.service"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    check=False,
+                                )
+                                st_act, st_sub, _ = _inspect_cuad_service_state()
+                                if st_act in ("inactive", "failed") and st_sub != "auto-restart":
+                                    confirmed_stopped = True
+                                    break
+                                stop_diag = f"ActiveState={st_act},SubState={st_sub}"
+                            except (RuntimeError, OSError) as serr:
+                                stop_diag = str(serr)
+                        if not confirmed_stopped:
+                            allow_destructive_rollback = False
 
-                try:
-                    st_unit_new = _lstat_or_none(unit_new) if unit_new else None
-                    st_unit_bak = _lstat_or_none(unit_bak) if unit_bak else None
-                    eff_moved_unit = moved_unit or (unit_new_staged and st_unit_new is None)
-                    eff_had_unit = had_old_unit or (st_unit_bak is not None)
-                    if not eff_moved_unit:
-                        can_delete_unit_backup = True
-                    elif eff_had_unit:
-                        if st_unit_bak is None or not stat.S_ISREG(st_unit_bak.st_mode):
-                            raise OSError(errno.ENOENT, "missing cuad.service backup")
-                        _atomic_replace_regular(unit_bak, systemd_unit_dst, allowed_owners=(0,))
-                        can_delete_unit_backup = True
-                        need_daemon_reload = True
-                    elif confirmed_absent_unit:
-                        st_cur_u = _lstat_or_none(systemd_unit_dst)
-                        if st_cur_u is not None:
-                            if stat.S_ISLNK(st_cur_u.st_mode) or not stat.S_ISREG(st_cur_u.st_mode):
-                                raise RuntimeError("refusing to unlink non-regular cuad.service")
-                            os.unlink(systemd_unit_dst)
+                    if not allow_destructive_rollback:
+                        _err_log(
+                            "install.sh: CRITICAL: could not confirm shutdown of newly activated "
+                            f"cuad.service ({stop_diag or 'unknown state'}); retaining live unit, "
+                            "binaries, kmscua group, and recovery backups "
+                            "(manual recovery: sudo systemctl stop cuad.service)"
+                        )
+
+                if allow_destructive_rollback:
+                    try:
+                        st_owner_new = _lstat_or_none(owner_new) if owner_new else None
+                        st_owner_bak = _lstat_or_none(owner_bak) if owner_bak else None
+                        eff_moved_owner = moved_owner or (owner_new_staged and st_owner_new is None)
+                        eff_had_owner = had_old_owner or (st_owner_bak is not None)
+                        if not eff_moved_owner:
+                            can_delete_owner_backup = True
+                        elif eff_had_owner:
+                            if st_owner_bak is None or not stat.S_ISREG(st_owner_bak.st_mode):
+                                raise OSError(errno.ENOENT, "missing owner.conf backup")
+                            _atomic_replace_regular(
+                                owner_bak, systemd_owner_dst, allowed_owners=(0,)
+                            )
+                            can_delete_owner_backup = True
                             need_daemon_reload = True
-                        can_delete_unit_backup = True
-                    else:
-                        raise RuntimeError("unconfirmed prior cuad.service state")
-                except BaseException as rerr:
-                    _err_log(
-                        f"install.sh: failed to restore {systemd_unit_dst} ({rerr}); retaining backup at {systemd_unit_work_dir}"
-                    )
+                        elif confirmed_absent_owner:
+                            st_cur_o = _lstat_or_none(systemd_owner_dst)
+                            if st_cur_o is not None:
+                                if stat.S_ISLNK(st_cur_o.st_mode) or not stat.S_ISREG(
+                                    st_cur_o.st_mode
+                                ):
+                                    raise RuntimeError("refusing to unlink non-regular owner.conf")
+                                os.unlink(systemd_owner_dst)
+                                need_daemon_reload = True
+                            can_delete_owner_backup = True
+                        else:
+                            raise RuntimeError("unconfirmed prior owner.conf state")
+                    except BaseException as rerr:
+                        _err_log(
+                            f"install.sh: failed to restore {systemd_owner_dst} ({rerr}); retaining backup at {systemd_dropin_work_dir}"
+                        )
+
+                    try:
+                        st_unit_new = _lstat_or_none(unit_new) if unit_new else None
+                        st_unit_bak = _lstat_or_none(unit_bak) if unit_bak else None
+                        eff_moved_unit = moved_unit or (unit_new_staged and st_unit_new is None)
+                        eff_had_unit = had_old_unit or (st_unit_bak is not None)
+                        if not eff_moved_unit:
+                            can_delete_unit_backup = True
+                        elif eff_had_unit:
+                            if st_unit_bak is None or not stat.S_ISREG(st_unit_bak.st_mode):
+                                raise OSError(errno.ENOENT, "missing cuad.service backup")
+                            _atomic_replace_regular(unit_bak, systemd_unit_dst, allowed_owners=(0,))
+                            can_delete_unit_backup = True
+                            need_daemon_reload = True
+                        elif confirmed_absent_unit:
+                            st_cur_u = _lstat_or_none(systemd_unit_dst)
+                            if st_cur_u is not None:
+                                if stat.S_ISLNK(st_cur_u.st_mode) or not stat.S_ISREG(
+                                    st_cur_u.st_mode
+                                ):
+                                    raise RuntimeError(
+                                        "refusing to unlink non-regular cuad.service"
+                                    )
+                                os.unlink(systemd_unit_dst)
+                                need_daemon_reload = True
+                            can_delete_unit_backup = True
+                        else:
+                            raise RuntimeError("unconfirmed prior cuad.service state")
+                    except BaseException as rerr:
+                        _err_log(
+                            f"install.sh: failed to restore {systemd_unit_dst} ({rerr}); retaining backup at {systemd_unit_work_dir}"
+                        )
 
                 # Reconcile `multi-user.target.wants/cuad.service` purely from its own prior
-                # link state (`had_prior_wants_link`), never trusting `is-enabled` (which returns
-                # 0 for `enabled-runtime`/`static`/`indirect`/alternate-target units) and avoiding
-                # broad `systemctl disable` (which could touch unrelated manual/`Also=` links).
+                # link state (`had_prior_wants_link`), even when a live daemon could not be
+                # stopped so a failed install never persists boot enablement across reboot.
                 if attempted_service_start and not had_prior_wants_link:
                     need_daemon_reload = True
                     try:
@@ -1081,116 +1165,123 @@ try:
                     except OSError as rel_err:
                         _err_log(f"install.sh: recovery systemctl daemon-reload failed: {rel_err}")
 
-            cuad_ok = private_only
-            if not private_only:
+            if allow_destructive_rollback:
+                cuad_ok = private_only
+                if not private_only:
+                    try:
+                        st_cuad_new = _lstat_or_none(cuad_new) if cuad_new else None
+                        st_cuad_bak = _lstat_or_none(cuad_bak) if cuad_bak else None
+                        eff_moved_cuad = moved_cuad or (cuad_new_staged and st_cuad_new is None)
+                        eff_had_cuad = had_old_cuad or (st_cuad_bak is not None)
+                        if not eff_moved_cuad:
+                            cuad_ok = True
+                        elif eff_had_cuad:
+                            if st_cuad_bak is None or not stat.S_ISREG(st_cuad_bak.st_mode):
+                                raise OSError(errno.ENOENT, "missing cuad backup")
+                            _atomic_replace_regular(cuad_bak, cuad_dst)
+                            cuad_ok = True
+                        elif confirmed_absent_cuad:
+                            if _lstat_or_none(cuad_dst) is not None:
+                                os.unlink(cuad_dst)
+                            cuad_ok = True
+                        else:
+                            raise RuntimeError(
+                                "unconfirmed prior cuad state; refusing to unlink target"
+                            )
+                    except BaseException as rerr:
+                        _err_log(
+                            f"install.sh: failed to restore {cuad_dst} ({rerr}); retaining backup at {bin_work_dir}"
+                        )
+
+                cua_ok = False
                 try:
-                    st_cuad_new = _lstat_or_none(cuad_new) if cuad_new else None
-                    st_cuad_bak = _lstat_or_none(cuad_bak) if cuad_bak else None
-                    eff_moved_cuad = moved_cuad or (cuad_new_staged and st_cuad_new is None)
-                    eff_had_cuad = had_old_cuad or (st_cuad_bak is not None)
-                    if not eff_moved_cuad:
-                        cuad_ok = True
-                    elif eff_had_cuad:
-                        if st_cuad_bak is None or not stat.S_ISREG(st_cuad_bak.st_mode):
-                            raise OSError(errno.ENOENT, "missing cuad backup")
-                        _atomic_replace_regular(cuad_bak, cuad_dst)
-                        cuad_ok = True
-                    elif confirmed_absent_cuad:
-                        if _lstat_or_none(cuad_dst) is not None:
-                            os.unlink(cuad_dst)
-                        cuad_ok = True
+                    st_cua_new = _lstat_or_none(cua_new) if cua_new else None
+                    st_cua_bak = _lstat_or_none(cua_bak) if cua_bak else None
+                    eff_moved_cua = moved_cua or (cua_new_staged and st_cua_new is None)
+                    eff_had_cua = had_old_cua or (st_cua_bak is not None)
+                    if not eff_moved_cua:
+                        cua_ok = True
+                    elif eff_had_cua:
+                        if st_cua_bak is None or not stat.S_ISREG(st_cua_bak.st_mode):
+                            raise OSError(errno.ENOENT, "missing cua backup")
+                        _atomic_replace_regular(cua_bak, cua_dst)
+                        cua_ok = True
+                    elif confirmed_absent_cua:
+                        if _lstat_or_none(cua_dst) is not None:
+                            os.unlink(cua_dst)
+                        cua_ok = True
                     else:
-                        raise RuntimeError("unconfirmed prior cuad state; refusing to unlink target")
+                        raise RuntimeError("unconfirmed prior cua state; refusing to unlink target")
                 except BaseException as rerr:
                     _err_log(
-                        f"install.sh: failed to restore {cuad_dst} ({rerr}); retaining backup at {bin_work_dir}"
+                        f"install.sh: failed to restore {cua_dst} ({rerr}); retaining backup at {bin_work_dir}"
                     )
 
-            cua_ok = False
-            try:
-                st_cua_new = _lstat_or_none(cua_new) if cua_new else None
-                st_cua_bak = _lstat_or_none(cua_bak) if cua_bak else None
-                eff_moved_cua = moved_cua or (cua_new_staged and st_cua_new is None)
-                eff_had_cua = had_old_cua or (st_cua_bak is not None)
-                if not eff_moved_cua:
-                    cua_ok = True
-                elif eff_had_cua:
-                    if st_cua_bak is None or not stat.S_ISREG(st_cua_bak.st_mode):
-                        raise OSError(errno.ENOENT, "missing cua backup")
-                    _atomic_replace_regular(cua_bak, cua_dst)
-                    cua_ok = True
-                elif confirmed_absent_cua:
-                    if _lstat_or_none(cua_dst) is not None:
-                        os.unlink(cua_dst)
-                    cua_ok = True
-                else:
-                    raise RuntimeError("unconfirmed prior cua state; refusing to unlink target")
-            except BaseException as rerr:
-                _err_log(
-                    f"install.sh: failed to restore {cua_dst} ({rerr}); retaining backup at {bin_work_dir}"
-                )
+                can_delete_bin_backup = cua_ok and cuad_ok
 
-            can_delete_bin_backup = cua_ok and cuad_ok
-
-            try:
-                if test_hook == "eio_lib_backup_reconcile":
-                    raise OSError(errno.EIO, "injected EIO on helper backup lookup")
-                st_lib_bak = _lstat_or_none(lib_bak_path) if lib_bak_path else None
-                lib_bak_is_dir = (
-                    st_lib_bak is not None
-                    and not stat.S_ISLNK(st_lib_bak.st_mode)
-                    and stat.S_ISDIR(st_lib_bak.st_mode)
-                )
-                st_stage_cur = _lstat_or_none(stage_lib_path) if stage_lib_path else None
-                st_libdir_cur = _lstat_or_none(libdir)
-                eff_moved_lib = moved_lib or (
-                    stage_lib_ready and st_stage_cur is None and st_libdir_cur is not None
-                )
-                eff_had_lib = had_old_lib or (st_lib_bak is not None)
-                if eff_had_lib:
-                    if not lib_bak_is_dir:
-                        if not eff_moved_lib and st_libdir_cur is not None and stat.S_ISDIR(st_libdir_cur.st_mode):
-                            can_delete_lib_backup = True
-                        else:
-                            raise OSError(errno.ENOENT, "missing private-desktop helper backup")
-                    else:
-                        if test_hook == "fail_restore_lib":
-                            raise OSError(errno.EIO, "injected helper restore failure")
-                        if eff_moved_lib and _lstat_or_none(libdir) is not None:
-                            shutil.rmtree(libdir)
-                        if _lstat_or_none(libdir) is not None:
-                            raise OSError(errno.EEXIST, f"destination still exists at {libdir}")
-                        os.rename(lib_bak_path, libdir)
-                        can_delete_lib_backup = True
-                elif confirmed_absent_lib:
-                    if eff_moved_lib and st_libdir_cur is not None:
-                        shutil.rmtree(libdir)
-                    can_delete_lib_backup = True
-                elif not eff_moved_lib and st_lib_bak is None:
-                    can_delete_lib_backup = True
-                else:
-                    raise RuntimeError("unconfirmed prior helper state; retaining backup dir")
-            except BaseException as rerr:
-                can_delete_lib_backup = False
-                _err_log(
-                    f"install.sh: failed to restore {libdir} ({rerr}); retaining backup at {lib_backup_dir}"
-                )
-
-            if not private_only and created_kmscua_group:
                 try:
-                    gd_res = subprocess.run(
-                        ["groupdel", "kmscua"],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        check=False,
+                    if test_hook == "eio_lib_backup_reconcile":
+                        raise OSError(errno.EIO, "injected EIO on helper backup lookup")
+                    st_lib_bak = _lstat_or_none(lib_bak_path) if lib_bak_path else None
+                    lib_bak_is_dir = (
+                        st_lib_bak is not None
+                        and not stat.S_ISLNK(st_lib_bak.st_mode)
+                        and stat.S_ISDIR(st_lib_bak.st_mode)
                     )
-                    gd_err = gd_res.stderr.decode("utf-8", errors="replace").strip()
-                    if gd_res.returncode != 0:
-                        _err_log(
-                            f"install.sh: recovery groupdel kmscua failed (exit {gd_res.returncode}): {gd_err}"
+                    st_stage_cur = _lstat_or_none(stage_lib_path) if stage_lib_path else None
+                    st_libdir_cur = _lstat_or_none(libdir)
+                    eff_moved_lib = moved_lib or (
+                        stage_lib_ready and st_stage_cur is None and st_libdir_cur is not None
+                    )
+                    eff_had_lib = had_old_lib or (st_lib_bak is not None)
+                    if eff_had_lib:
+                        if not lib_bak_is_dir:
+                            if (
+                                not eff_moved_lib
+                                and st_libdir_cur is not None
+                                and stat.S_ISDIR(st_libdir_cur.st_mode)
+                            ):
+                                can_delete_lib_backup = True
+                            else:
+                                raise OSError(errno.ENOENT, "missing private-desktop helper backup")
+                        else:
+                            if test_hook == "fail_restore_lib":
+                                raise OSError(errno.EIO, "injected helper restore failure")
+                            if eff_moved_lib and _lstat_or_none(libdir) is not None:
+                                shutil.rmtree(libdir)
+                            if _lstat_or_none(libdir) is not None:
+                                raise OSError(errno.EEXIST, f"destination still exists at {libdir}")
+                            os.rename(lib_bak_path, libdir)
+                            can_delete_lib_backup = True
+                    elif confirmed_absent_lib:
+                        if eff_moved_lib and st_libdir_cur is not None:
+                            shutil.rmtree(libdir)
+                        can_delete_lib_backup = True
+                    elif not eff_moved_lib and st_lib_bak is None:
+                        can_delete_lib_backup = True
+                    else:
+                        raise RuntimeError("unconfirmed prior helper state; retaining backup dir")
+                except BaseException as rerr:
+                    can_delete_lib_backup = False
+                    _err_log(
+                        f"install.sh: failed to restore {libdir} ({rerr}); retaining backup at {lib_backup_dir}"
+                    )
+
+                if not private_only and created_kmscua_group:
+                    try:
+                        gd_res = subprocess.run(
+                            ["groupdel", "kmscua"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            check=False,
                         )
-                except OSError as gd_err:
-                    _err_log(f"install.sh: recovery groupdel kmscua failed: {gd_err}")
+                        gd_err = gd_res.stderr.decode("utf-8", errors="replace").strip()
+                        if gd_res.returncode != 0:
+                            _err_log(
+                                f"install.sh: recovery groupdel kmscua failed (exit {gd_res.returncode}): {gd_err}"
+                            )
+                    except OSError as gd_err:
+                        _err_log(f"install.sh: recovery groupdel kmscua failed: {gd_err}")
 
         if stage_parent is not None:
             shutil.rmtree(stage_parent, ignore_errors=True)

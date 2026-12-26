@@ -5826,6 +5826,9 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
             acct_group_flag = acct_state / "group_kmscua"
             acct_members_file = acct_state / "members.txt"
             acct_active_file = acct_state / "service_active"
+            acct_sub_file = acct_state / "service_sub"
+            acct_inv_file = acct_state / "service_inv"
+            acct_stop_seen = acct_state / "stop_seen"
             acct_isenabled_override = acct_state / "is_enabled_override"
 
             fake_etc = priv_root / "etc-mount"
@@ -5843,6 +5846,7 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 (etc_dir / "passwd").write_text(
                     "root:x:0:0:root:/root:/bin/sh\n"
                     "alice:x:1001:1001:Alice:/tmp:/bin/sh\n"
+                    "ops%u:x:1002:1002:OpsPercent:/tmp:/bin/sh\n"
                 )
                 # Include a multiword NSS group `"kmscua guests"` containing `root,alice` so any
                 # whitespace-splitting `id -Gn` check would falsely treat `alice`/`root` as already
@@ -5861,17 +5865,30 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 group_present: bool,
                 member_present: bool,
                 active: bool = False,
+                active_state: str = "",
+                sub_state: str = "",
+                invocation_id: str = "",
                 is_enabled_override: str = "",
                 etc_dir: Path = fake_etc,
                 member_name: str = "root",
             ) -> None:
                 acct_calls_log.write_text("")
+                acct_stop_seen.unlink(missing_ok=True)
                 if group_present:
                     acct_group_flag.write_text("1\n")
                 else:
                     acct_group_flag.unlink(missing_ok=True)
                 acct_members_file.write_text("kmscua\n" if member_present else "users\n")
-                acct_active_file.write_text("active\n" if active else "inactive\n")
+                eff_act = active_state or ("active" if active else "inactive")
+                eff_sub = sub_state or ("running" if eff_act == "active" else "dead")
+                eff_inv = (
+                    invocation_id
+                    if invocation_id
+                    else ("11111111111111111111111111111111" if eff_act == "active" else "")
+                )
+                acct_active_file.write_text(f"{eff_act}\n")
+                acct_sub_file.write_text(f"{eff_sub}\n")
+                acct_inv_file.write_text(f"{eff_inv}\n")
                 acct_isenabled_override.write_text(is_enabled_override)
                 _populate_nss_files(
                     etc_dir,
@@ -5937,11 +5954,27 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 f'echo "systemctl $*" >> {str(acct_calls_log)!r}\n'
                 'wants_l="/etc/systemd/system/multi-user.target.wants/cuad.service"\n'
                 f'act_f={str(acct_active_file)!r}\n'
+                f'sub_f={str(acct_sub_file)!r}\n'
+                f'inv_f={str(acct_inv_file)!r}\n'
+                f'stop_seen_f={str(acct_stop_seen)!r}\n'
                 f'ov_f={str(acct_isenabled_override)!r}\n'
                 'if [ "${1:-}" = "show" ]; then\n'
+                '  if [ "${_TEST_FAIL_SYSTEMCTL_SHOW:-0}" = "1" ]; then\n'
+                "    echo 'injected systemctl show failure' >&2\n"
+                "    exit 1\n"
+                "  fi\n"
+                '  if [ "${_TEST_FAIL_POST_STOP_SHOW:-0}" = "1" ] && [ -f "$stop_seen_f" ]; then\n'
+                "    echo 'injected post-stop systemctl show failure' >&2\n"
+                "    exit 1\n"
+                "  fi\n"
+                '  if [ "${_TEST_EMPTY_SYSTEMCTL_SHOW:-0}" = "1" ]; then\n'
+                '    printf "SubState=running\\n"\n'
+                "    exit 0\n"
+                "  fi\n"
                 '  st="$(cat "$act_f" 2>/dev/null || echo inactive)"\n'
-                '  if [ "$st" = "active" ]; then sub="running"; else sub="dead"; fi\n'
-                '  printf "ActiveState=%s\\nSubState=%s\\n" "$st" "$sub"\n'
+                '  sub="$(cat "$sub_f" 2>/dev/null || echo dead)"\n'
+                '  inv="$(cat "$inv_f" 2>/dev/null || true)"\n'
+                '  printf "ActiveState=%s\\nSubState=%s\\nInvocationID=%s\\n" "$st" "$sub" "$inv"\n'
                 "  exit 0\n"
                 "fi\n"
                 'if [ "${1:-}" = "is-active" ]; then\n'
@@ -5953,7 +5986,17 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 '  [ -L "$wants_l" ] && exit 0 || exit 1\n'
                 "fi\n"
                 'if [ "${1:-}" = "stop" ]; then\n'
+                '  : > "$stop_seen_f"\n'
+                '  if [ "${_TEST_REFUSE_SYSTEMCTL_STOP:-0}" = "1" ]; then\n'
+                "    echo 'RefuseManualStop' >&2\n"
+                "    exit 1\n"
+                "  fi\n"
+                '  if [ "${_TEST_IGNORE_SYSTEMCTL_STOP:-0}" = "1" ]; then\n'
+                "    exit 0\n"
+                "  fi\n"
                 '  echo "inactive" > "$act_f"\n'
+                '  echo "dead" > "$sub_f"\n'
+                '  : > "$inv_f"\n'
                 "  exit 0\n"
                 "fi\n"
                 'if [ "${1:-}" = "reset-failed" ]; then\n'
@@ -5970,7 +6013,12 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 "    echo 'injected systemctl enable --now start failure' >&2\n"
                 "    exit 1\n"
                 "  fi\n"
+                '  cur_st="$(cat "$act_f" 2>/dev/null || echo inactive)"\n'
+                '  if [ "$cur_st" != "active" ] || [ "${_TEST_REPLACE_INVOCATION_ON_ENABLE:-0}" = "1" ]; then\n'
+                '    echo "22222222222222222222222222222222" > "$inv_f"\n'
+                "  fi\n"
                 '  echo "active" > "$act_f"\n'
+                '  echo "running" > "$sub_f"\n'
                 "  exit 0\n"
                 "fi\n"
                 "exit 0\n"
@@ -6125,10 +6173,10 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 held_lock.rmdir()
             _assert_priv_restored("lock_contention")
 
-            # R7 SF1: Numeric UID (`1001` where UID 1001 belongs to `alice` and no login is named
-            # `1001`) and invalid/nonexistent login names MUST fail closed under lock BEFORE
-            # mutating `owner.conf`, binaries, helpers, or group!
-            for bad_user in ("1001", "bad user", "nonexistent_login_xyz"):
+            # R7 SF1 + R8 SF1: Numeric UID (`1001`), `%`-bearing NSS login (`ops%u`), and
+            # invalid/nonexistent login names MUST fail closed under lock BEFORE mutating
+            # `owner.conf`, binaries, helpers, or group!
+            for bad_user in ("1001", "ops%u", "bad user", "nonexistent_login_xyz"):
                 _reset_acct_state(group_present=False, member_present=False)
                 r_bad_u = _run_priv_install({}, extra_args=(bad_user,))
                 assert r_bad_u.returncode != 0 and (
@@ -6139,6 +6187,42 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                     f"invalid login {bad_user!r} mutated accounts/systemd: {acct_calls_log.read_text()!r}"
                 )
                 _assert_priv_restored(f"bad_user_{bad_user}")
+
+            # R8 B1a: Mid-transition service states (`deactivating`, `activating`/`auto-restart`)
+            # and failed/incomplete `systemctl show` probes MUST abort upfront under lock BEFORE
+            # `groupadd`, staging, or file replacement!
+            for pre_label, pre_kw, pre_env, expect_err in (
+                (
+                    "deactivating",
+                    {"active_state": "deactivating", "sub_state": "stop-sigterm"},
+                    {},
+                    "mid-transition",
+                ),
+                (
+                    "auto_restart",
+                    {"active_state": "activating", "sub_state": "auto-restart"},
+                    {},
+                    "mid-transition",
+                ),
+                ("show_fail", {"active": True}, {"_TEST_FAIL_SYSTEMCTL_SHOW": "1"}, "cannot inspect"),
+                (
+                    "show_empty",
+                    {"active": True},
+                    {"_TEST_EMPTY_SYSTEMCTL_SHOW": "1"},
+                    "missing ActiveState",
+                ),
+            ):
+                _reset_acct_state(group_present=False, member_present=False, **pre_kw)
+                r_pre = _run_priv_install(pre_env, extra_args=("alice",))
+                assert r_pre.returncode != 0 and expect_err in r_pre.stderr, (
+                    pre_label,
+                    r_pre.returncode,
+                    r_pre.stderr,
+                )
+                assert not acct_group_flag.exists(), (
+                    f"upfront probe failure {pre_label} created kmscua group!"
+                )
+                _assert_priv_restored(f"preflight_{pre_label}")
 
             orig_cua_bin_st = (fake_local / "bin" / "cua").lstat()
             orig_cuad_bin_st = (fake_local / "bin" / "cuad").lstat()
@@ -6160,13 +6244,25 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                     f"failed install ({priv_stage}) granted kmscua group membership!"
                 )
                 _assert_priv_restored(priv_stage)
-            assert (fake_local / "bin" / "cua").lstat().st_ino == orig_cua_bin_st.st_ino
-            assert (fake_local / "bin" / "cuad").lstat().st_ino == orig_cuad_bin_st.st_ino
+                cur_cua_st = (fake_local / "bin" / "cua").lstat()
+                cur_cuad_st = (fake_local / "bin" / "cuad").lstat()
+                assert (
+                    cur_cua_st.st_ino == orig_cua_bin_st.st_ino
+                    and cur_cua_st.st_uid == orig_cua_bin_st.st_uid
+                    and cur_cua_st.st_gid == orig_cua_bin_st.st_gid
+                    and (cur_cua_st.st_mode & 0o7777) == 0o750
+                )
+                assert (
+                    cur_cuad_st.st_ino == orig_cuad_bin_st.st_ino
+                    and cur_cuad_st.st_uid == orig_cuad_bin_st.st_uid
+                    and cur_cuad_st.st_gid == orig_cuad_bin_st.st_gid
+                    and (cur_cuad_st.st_mode & 0o7777) == 0o750
+                )
 
-            # R7 Blocker #1: Late failure AFTER `systemctl enable --now cuad.service` has ALREADY
-            # started a previously inactive `cuad.service` (`usermod` failure AND
-            # `sigterm_before_usermod`) MUST `systemctl stop cuad.service` before undoing files/group,
-            # while an ALREADY-ACTIVE `cuad.service` MUST be preserved running!
+            # R7 Blocker #1 + R8 Blockers #1 & #2: Late failure AFTER `systemctl enable --now`
+            # MUST `systemctl stop cuad.service` FIRST (before restoring files or `groupdel kmscua`),
+            # preserve an already-active daemon ONLY when its `InvocationID` is unchanged, and stop
+            # any replacement invocation whose `InvocationID` changed!
             wants_host_p = fake_etc / "systemd" / "system" / "multi-user.target.wants" / "cuad.service"
             unit_host_p = fake_etc / "systemd" / "system" / "cuad.service"
             owner_host_p = fake_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf"
@@ -6190,25 +6286,90 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 assert acct_active_file.read_text().strip() == "inactive", (
                     f"newly started cuad.service remained active after {late_mode}!"
                 )
-                assert "systemctl stop cuad.service" in acct_calls_log.read_text(), (
-                    acct_calls_log.read_text()
-                )
+                calls_txt = acct_calls_log.read_text()
+                assert "systemctl stop cuad.service" in calls_txt, calls_txt
+                assert calls_txt.index("systemctl stop cuad.service") < calls_txt.index(
+                    "groupdel kmscua"
+                ), f"stop must precede groupdel: {calls_txt!r}"
                 assert not os.path.lexists(wants_host_p), (
                     f"wants link survived {late_mode}!"
                 )
                 assert not acct_group_flag.exists(), f"new group survived {late_mode}!"
                 _assert_priv_restored(late_mode)
 
-            # Already-active control: when `cuad.service` was already running before the upgrade,
-            # a late `usermod` failure MUST NOT stop the pre-existing active daemon!
+            # Already-active control (same `InvocationID`): reaches injected `usermod` failure and
+            # preserves the pre-existing active daemon WITHOUT calling `systemctl stop`!
             _reset_acct_state(group_present=True, member_present=False, active=True)
             r_keep_act = _run_priv_install({"_TEST_FAIL_USERMOD": "1"}, extra_args=("alice",))
-            assert r_keep_act.returncode != 0
+            assert r_keep_act.returncode != 0 and "injected usermod lock failure" in r_keep_act.stderr, (
+                r_keep_act.returncode,
+                r_keep_act.stderr,
+            )
             assert acct_active_file.read_text().strip() == "active", (
                 "rollback stopped an already-active cuad.service!"
             )
+            assert acct_inv_file.read_text().strip() == "11111111111111111111111111111111"
             assert "systemctl stop cuad.service" not in acct_calls_log.read_text()
             _assert_priv_restored("already_active_control")
+
+            # Replaced invocation during upgrade (`InvocationID` changed from `1111...` to `2222...`
+            # when `enable --now` ran): rollback MUST stop the replacement instance that loaded the
+            # new `owner.conf`!
+            _reset_acct_state(group_present=True, member_present=False, active=True)
+            r_rep_inv = _run_priv_install(
+                {"_TEST_FAIL_USERMOD": "1", "_TEST_REPLACE_INVOCATION_ON_ENABLE": "1"},
+                extra_args=("alice",),
+            )
+            assert r_rep_inv.returncode != 0 and "injected usermod lock failure" in r_rep_inv.stderr
+            assert acct_active_file.read_text().strip() == "inactive", (
+                "replacement cuad.service invocation survived failed upgrade!"
+            )
+            assert "systemctl stop cuad.service" in acct_calls_log.read_text()
+            assert not os.path.lexists(wants_host_p)
+            _assert_priv_restored("replaced_invocation_rollback")
+
+            # R8 Blocker #2: Unconfirmed shutdown (refused `stop`, ignored `stop` remaining active,
+            # or failed post-stop `show` probe) MUST still unlink any new boot `wants` symlink while
+            # retaining the newly created `kmscua` group, live unit/binaries, and recovery backups!
+            for unconf_label, unconf_env in (
+                ("refused_stop", {"_TEST_FAIL_USERMOD": "1", "_TEST_REFUSE_SYSTEMCTL_STOP": "1"}),
+                ("still_active", {"_TEST_FAIL_USERMOD": "1", "_TEST_IGNORE_SYSTEMCTL_STOP": "1"}),
+                ("probe_fail", {"_TEST_FAIL_USERMOD": "1", "_TEST_FAIL_POST_STOP_SHOW": "1"}),
+            ):
+                uc_local = priv_root / f"uc-local-{unconf_label}"
+                uc_local.mkdir(mode=0o755)
+                (uc_local / ".kmscua-test-fixture").write_text("1\n")
+                uc_etc = priv_root / f"uc-etc-{unconf_label}"
+                (uc_etc / "systemd" / "system").mkdir(parents=True, mode=0o755)
+                for etc_f in ("ld.so.cache",):
+                    src_ef = Path("/etc") / etc_f
+                    if src_ef.is_file():
+                        shutil.copy2(src_ef, uc_etc / etc_f)
+                _reset_acct_state(
+                    group_present=False, member_present=False, active=False, etc_dir=uc_etc
+                )
+                r_uc = _run_priv_install(
+                    unconf_env, local_dir=uc_local, etc_dir=uc_etc, extra_args=("alice",)
+                )
+                assert r_uc.returncode != 0 and "CRITICAL" in r_uc.stderr, (
+                    unconf_label,
+                    r_uc.returncode,
+                    r_uc.stderr,
+                )
+                assert "sudo systemctl stop cuad.service" in r_uc.stderr, r_uc.stderr
+                assert not os.path.lexists(
+                    uc_etc / "systemd" / "system" / "multi-user.target.wants" / "cuad.service"
+                ), f"new boot wants link survived unconfirmed stop ({unconf_label})!"
+                assert acct_group_flag.exists(), (
+                    f"kmscua group deleted while daemon unconfirmed stopped ({unconf_label})!"
+                )
+                assert "groupdel" not in acct_calls_log.read_text(), acct_calls_log.read_text()
+                assert (uc_local / "bin" / "cuad").is_file(), unconf_label
+                assert (uc_etc / "systemd" / "system" / "cuad.service").is_file(), unconf_label
+                assert any(
+                    ".kmscua-bin-stage." in p.name for p in (uc_local / "bin").iterdir()
+                ), f"bin recovery dir removed on unconfirmed stop ({unconf_label})!"
+                assert not (uc_local / "lib" / "kmscua" / ".install.lock").exists()
 
             # R7 Blocker #2 + R6 Blockers #1 & #2 + R6 SF2:
             # Failing `systemctl enable --now cuad.service` AFTER `enable` created
@@ -6248,10 +6409,14 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                     rest_owner_st = owner_host_p.lstat()
                     assert (
                         rest_unit_st.st_ino == orig_unit_st.st_ino
+                        and rest_unit_st.st_uid == orig_unit_st.st_uid
+                        and rest_unit_st.st_gid == orig_unit_st.st_gid
                         and (rest_unit_st.st_mode & 0o7777) == 0o644
                     )
                     assert (
                         rest_owner_st.st_ino == orig_owner_st.st_ino
+                        and rest_owner_st.st_uid == orig_owner_st.st_uid
+                        and rest_owner_st.st_gid == orig_owner_st.st_gid
                         and (rest_owner_st.st_mode & 0o7777) == 0o640
                     )
                 finally:
