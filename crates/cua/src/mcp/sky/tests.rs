@@ -963,15 +963,17 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     struct MockCuad {
         stop: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Request>>>,
-        swap_after_first_click: Option<(std::path::PathBuf, Arc<Mutex<Option<MockCuad>>>)>,
-        seat: &'static str,
-        rev: u64,
+        next_screenshot_delay_ms: Arc<std::sync::atomic::AtomicU64>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
     impl MockCuad {
         fn bind(path: &std::path::Path, seat: &'static str, rev: u64) -> Self {
             Self::bind_with_hook(path, seat, rev, None)
+        }
+
+        fn delay_next_screenshot_ms(&self, ms: u64) {
+            self.next_screenshot_delay_ms.store(ms, Ordering::Release);
         }
 
         fn bind_with_hook(
@@ -982,13 +984,24 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         ) -> Self {
             let _ = std::fs::remove_file(path);
             let listener = UnixListener::bind(path).unwrap();
+            listener.set_nonblocking(true).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(Mutex::new(Vec::new()));
+            let next_screenshot_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let stop_bg = stop.clone();
             let calls_bg = calls.clone();
+            let delay_bg = next_screenshot_delay_ms.clone();
             let handle = std::thread::spawn(move || {
-                for conn in listener.incoming() {
-                    let Ok(mut stream) = conn else { break };
+                while !stop_bg.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).unwrap();
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -1021,6 +1034,10 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                             }]
                         }),
                         Request::Screenshot { region, max_side, .. } => {
+                            let d = delay_bg.swap(0, Ordering::AcqRel);
+                            if d > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(d));
+                            }
                             let r = region.unwrap_or(Rect { x: 0, y: 0, width: 416, height: 160 });
                             let scale = r.width.div_ceil(max_side.unwrap_or(r.width));
                             let (w, h) = (r.width / scale, r.height / scale);
@@ -1035,8 +1052,7 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                         }
                         _ => json!({}),
                     };
-                    let header = Header { ok: true, error: None, data, bytes: payload.len() as u64 };
-                    let _ = write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &payload);
+                    // Complete socket rebind BEFORE replying to actions[0] so actions[1] never races!
                     if matches!(inner, Request::Click { .. }) {
                         if let Some((ref sock_p, ref slot)) = swap_after_first_click {
                             let mut g = slot.lock().unwrap();
@@ -1045,9 +1061,11 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                             }
                         }
                     }
+                    let header = Header { ok: true, error: None, data, bytes: payload.len() as u64 };
+                    let _ = write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &payload);
                 }
             });
-            Self { stop, calls, swap_after_first_click: None, seat, rev, handle: Some(handle) }
+            Self { stop, calls, next_screenshot_delay_ms, handle: Some(handle) }
         }
 
         fn take(&self) -> Vec<Request> {
@@ -1058,18 +1076,15 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     impl Drop for MockCuad {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            let _ = self.seat;
-            let _ = self.rev;
-            let _ = &self.swap_after_first_click;
             if let Some(h) = self.handle.take() {
-                // Best-effort nonblocking wake if still bound; otherwise detached accept exits when closed.
-                let _ = h;
+                h.join().unwrap();
             }
         }
     }
 
-    // 1. Start CuaServer BEFORE cuad socket exists: doctor works while down, raw button fails closed,
-    // and first live screenshot after daemon starts is completely silent (no false restart notice!).
+    // 1. Start CuaServer BEFORE cuad socket exists: doctor works while down, ALL other tools
+    // (including wait_for_stable, get_focused, cursor_position, left_mouse_down) fail closed via
+    // blocking(), and first live screenshot after daemon starts is silent!
     let dir = TempDir0700::new();
     let sock = dir.path().join("cuad.sock");
     let client = Arc::new(Client::new(&sock));
@@ -1080,7 +1095,14 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     assert_eq!(down_doc.content.len(), 1);
     let doc_json: Value = serde_json::from_str(&down_doc.content[0].as_text().unwrap().text).unwrap();
     assert!(doc_json["daemon"].is_null());
-    assert!(call(&server, "left_mouse_down", json!({})).await.is_err());
+    for (tool, args) in [
+        ("left_mouse_down", json!({})),
+        ("wait_for_stable", json!({"quiet_ms": 10, "timeout_ms": 20})),
+        ("get_focused", json!({})),
+        ("cursor_position", json!({})),
+    ] {
+        assert!(call(&server, tool, args).await.is_err(), "{tool} must fail closed while cuad is missing");
+    }
 
     let gen1 = MockCuad::bind(&sock, "seat-kmscua", 42);
     let first_shot =
@@ -1145,6 +1167,115 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     let ok_click = call(&server, "click", json!({"x":5, "y":6})).await.unwrap();
     assert_eq!(ok_click.content.len(), 1);
     assert_eq!(ok_click.content[0].as_text().unwrap().text, "OK");
+
+    // 4b. Blocker #1: press + complete release on gen3 (`held == None`) -> rebind gen3b ->
+    // fresh screenshot on gen3b -> duplicate `left_mouse_up` MUST fail without sending a raw
+    // release to gen3b! Only a fresh `left_mouse_down` on gen3b re-enables `left_mouse_up`.
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    call(&server, "left_mouse_up", json!({})).await.unwrap();
+    gen3.take();
+    let gen3b = MockCuad::bind(&sock, "seat-kmscua", 42);
+    let shot_3b = call(&server, "screenshot", json!({"max_side":80})).await.unwrap();
+    assert_eq!(shot_3b.content.len(), 2);
+    gen3b.take();
+    let dup_up = call(&server, "left_mouse_up", json!({})).await.unwrap_err();
+    assert!(dup_up.message.contains("no left mouse button is held"), "{}", dup_up.message);
+    assert!(gen3b.take().is_empty(), "duplicate up after turnover must send zero calls to gen3b");
+    call(&server, "left_mouse_down", json!({})).await.unwrap();
+    call(&server, "left_mouse_up", json!({})).await.unwrap();
+    assert_eq!(gen3b.take().len(), 3); // Status + down + up
+
+    // 4c. SF#13: Direct `shutdown_cleanup()` immediately after rebind with an outstanding hold
+    // (before any follow-up tool call) reports failure and sends ZERO releases to replacement!
+    let shut_dir = TempDir0700::new();
+    let shut_sock = shut_dir.path().join("cuad.sock");
+    let shut_a = MockCuad::bind(&shut_sock, "seat-kmscua", 11);
+    let shut_server = CuaServer::new_with_policy(
+        Arc::new(Client::new(&shut_sock)),
+        SessionPolicy::from_status_with_sway(None, false),
+        80,
+    );
+    call(&shut_server, "screenshot", json!({"max_side":80})).await.unwrap();
+    call(&shut_server, "left_mouse_down", json!({})).await.unwrap();
+    shut_a.take();
+    let shut_b = MockCuad::bind(&shut_sock, "seat-kmscua", 11);
+    assert!(shut_server.shutdown_cleanup().await.is_err());
+    assert!(shut_b.take().is_empty(), "shutdown_cleanup after rebind must send zero releases to shut_b");
+
+    // 4d. Blocker #2: CancellationToken (`context.ct`) cancellation while queued, before dispatch,
+    // and mid-flight during replacement screenshot retains the one-shot notice and never publishes
+    // an unseen View!
+    async fn call_with_ct(
+        server: &CuaServer,
+        name: &str,
+        args: Value,
+        pre_cancelled: bool,
+    ) -> Result<CallToolResult, ErrorData> {
+        let (stream, _other) = tokio::io::duplex(64);
+        let service = serve_directly(server.clone(), stream, None);
+        let ctx = RequestContext::new(NumberOrString::Number(1), service.peer().clone());
+        if pre_cancelled {
+            ctx.ct.cancel();
+        }
+        let request =
+            CallToolRequestParams::new(name.to_owned()).with_arguments(args.as_object().unwrap().clone());
+        server.call_tool(request, ctx).await
+    }
+    let gen3c = MockCuad::bind(&sock, "seat-kmscua", 42);
+    // Pre-cancelled replacement screenshot must NOT execute or touch gen3c!
+    assert!(call_with_ct(&server, "screenshot", json!({"max_side":80}), true).await.is_err());
+    assert!(gen3c.take().is_empty(), "pre-cancelled screenshot must emit zero calls to gen3c");
+
+    // Mid-flight `ct.cancel()` AFTER `prepare_turn` observes gen3c and while `Screenshot` is in flight:
+    // rmcp awaits `call_tool` to completion, which MUST return Err, invalidate the undelivered View,
+    // and retain the one-shot replacement notice for the next completed turn!
+    gen3c.delay_next_screenshot_ms(80);
+    let (stream_m, _other_m) = tokio::io::duplex(64);
+    let service_m = serve_directly(server.clone(), stream_m, None);
+    let ctx_m = RequestContext::new(NumberOrString::Number(2), service_m.peer().clone());
+    let ct_m = ctx_m.ct.clone();
+    let srv_m = server.clone();
+    let mid_shot = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("screenshot".to_owned())
+            .with_arguments(json!({"max_side":80}).as_object().unwrap().clone());
+        srv_m.call_tool(req, ctx_m).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    ct_m.cancel();
+    assert!(mid_shot.await.unwrap().is_err());
+    assert!(server.view().is_err(), "cancelled replacement screenshot must not leave View authorized");
+    assert!(
+        server.endpoint_state.lock().unwrap().pending_notice.is_some(),
+        "cancelled replacement screenshot must retain pending_notice"
+    );
+    gen3c.take();
+
+    // Notice was retained across both cancelled turns and arrives on the next completed screenshot!
+    let delivered = call(&server, "screenshot", json!({"max_side":80})).await.unwrap();
+    assert_eq!(delivered.content.len(), 2);
+    assert_eq!(
+        delivered.content[1].as_text().unwrap().text,
+        "cuad socket replaced. Use the new screenshot for input."
+    );
+    gen3c.take();
+
+    // Cancelled turn while queued behind `dispatch` lock executes nothing!
+    let held_dispatch = server.dispatch.clone().lock_owned().await;
+    let (stream_q, _other_q) = tokio::io::duplex(64);
+    let service_q = serve_directly(server.clone(), stream_q, None);
+    let ctx_q = RequestContext::new(NumberOrString::Number(9), service_q.peer().clone());
+    let ct_q = ctx_q.ct.clone();
+    let srv_q = server.clone();
+    let queued = tokio::spawn(async move {
+        let req = CallToolRequestParams::new("click".to_owned())
+            .with_arguments(json!({"x":5,"y":6}).as_object().unwrap().clone());
+        srv_q.call_tool(req, ctx_q).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    ct_q.cancel();
+    assert!(queued.await.unwrap().is_err());
+    drop(held_dispatch);
+    assert!(gen3c.take().is_empty(), "queued cancelled click must never execute");
 
     // 5. Mid-batch socket swap after actions[0]: actions[1] is blocked by Client::with_expected_socket
     //    with ZERO requests reaching the replacement daemon, and outer batch appends one-shot notice!
@@ -1211,4 +1342,107 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         "private notice must fire only once: {}",
         perr2.message
     );
+    // SF#6: PrivateDesktop::doctor reports unavailable capabilities after socket replacement,
+    // AND recreating the entire private DIR with a new directory inode ALSO emits the one-shot notice!
+    let pdoc = call(&pserver, "doctor", json!({})).await.unwrap();
+    let pdoc_json: Value = serde_json::from_str(&pdoc.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(pdoc_json["can_input"], false);
+    assert_eq!(pdoc_json["can_screenshot"], false);
+    assert!(pdoc_json["daemon"].is_null());
+
+    let pdir2 = TempDir0700::new();
+    let sub_dir = pdir2.path().join("sess");
+    let mut db = std::fs::DirBuilder::new();
+    db.mode(0o700);
+    db.create(&sub_dir).unwrap();
+    let psock2 = sub_dir.join("control.sock");
+    let plistener2 = UnixListener::bind(&psock2).unwrap();
+    let phandle2 = std::thread::spawn(move || {
+        for stream in plistener2.incoming() {
+            let Ok(mut s) = stream else { break };
+            let mut body = Vec::new();
+            if s.read_to_end(&mut body).unwrap_or(0) == 0 {
+                break;
+            }
+            write!(s, "+{}", json!({"backend":"sway","width":320,"height":200})).unwrap();
+        }
+    });
+    let pdesk2 = Arc::new(PrivateDesktop::open(&sub_dir).unwrap());
+    let pserver2 = CuaServer::new(pdesk2, 80);
+    drop(UnixStream::connect(&psock2).unwrap());
+    phandle2.join().unwrap();
+    std::fs::remove_dir_all(&sub_dir).unwrap();
+    db.create(&sub_dir).unwrap();
+    let _precreated_sock = UnixListener::bind(&psock2).unwrap();
+    let dir_rep_err = call(&pserver2, "get_focused", json!({})).await.unwrap_err();
+    assert!(
+        dir_rep_err.message.contains("Private desktop replaced. Reconnect MCP to the intended session."),
+        "recreated private DIR must emit one-shot replacement notice: {}",
+        dir_rep_err.message
+    );
+
+    // 7. SF#5: Dropping a B turn while `prepare_turn` awaits `left_button.lock().await` behind
+    // an in-flight delayed A `left_mouse_down` does NOT prematurely commit `ep.pin`, so the next
+    // B turn completes reset and clears A's stale hold!
+    let delay_dir = TempDir0700::new();
+    let delay_sock = delay_dir.path().join("cuad.sock");
+    let delay_listener = UnixListener::bind(&delay_sock).unwrap();
+    let (down_entered_tx, down_entered_rx) = tokio::sync::oneshot::channel();
+    let (release_down_tx, release_down_rx) = std::sync::mpsc::channel::<()>();
+    let delay_handle = std::thread::spawn(move || {
+        let mut entered = Some(down_entered_tx);
+        for _ in 0..2 {
+            let (mut stream, _) = delay_listener.accept().unwrap();
+            let raw = read_json_frame(&mut stream).unwrap();
+            let req: Request = serde_json::from_slice(&raw).unwrap();
+            let data = match req {
+                Request::Status => json!({
+                    "layout_rev": 1, "seat": "seat-kmscua", "version": "test",
+                    "build_id": "same", "build": "test (same)", "uptime_s": 0, "requests_served": 0,
+                    "pointer_device": "kmscua@seat-kmscua absolute pointer",
+                    "keyboard_device": "k", "pen_device": "", "cursor_supported": true,
+                    "desktop": {"x":0,"y":0,"width":80,"height":60}, "displays": []
+                }),
+                Request::PointerButton { down: true, .. } => {
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_down_rx.recv_timeout(std::time::Duration::from_secs(2));
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            let header = Header { ok: true, error: None, data, bytes: 0 };
+            let _ = write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &[]);
+        }
+    });
+    let delay_srv = CuaServer::new_with_policy(
+        Arc::new(Client::new(&delay_sock)),
+        SessionPolicy::from_status_with_sway(None, false),
+        80,
+    );
+    // Drop A's `left_mouse_down` caller right after the detached spawn enters `PointerButton(down: true)`.
+    tokio::select! {
+        _ = call(&delay_srv, "left_mouse_down", json!({})) => panic!("expected A down to stay blocked"),
+        _ = down_entered_rx => {}
+    }
+    // Rebind delay_sock to B while A's detached press task STILL holds `left_button.lock().await`!
+    let delay_b = MockCuad::bind(&delay_sock, "seat-kmscua", 7);
+    // Start B's `screenshot` and drop it after 15ms while `prepare_turn` is blocked on `left_button`!
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(15),
+        call(&delay_srv, "screenshot", json!({"max_side":80})),
+    )
+    .await;
+    // Unblock A's delayed reply and wait for A's detached press task to finish.
+    let _ = release_down_tx.send(());
+    delay_handle.join().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Now B's next screenshot MUST complete reset, deliver the one-shot notice, and allow a fresh B press!
+    let b_shot = call(&delay_srv, "screenshot", json!({"max_side":80})).await.unwrap();
+    assert_eq!(b_shot.content.len(), 2, "reset + notice must still fire after interrupted B observation");
+    call(&delay_srv, "left_mouse_down", json!({})).await.unwrap();
+    call(&delay_srv, "left_mouse_up", json!({})).await.unwrap();
+    drop(delay_b);
 }

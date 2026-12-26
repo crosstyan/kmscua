@@ -29,13 +29,18 @@ export PATH="$PWD/target/release:$PATH"
 
 Requires Python 3.10+, Sway, grim, wtype and dbus-daemon. The demo and viewer use GTK 4 and PyGObject.
 
-For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, supervise `cua mcp` directly and launch shell apps into the same directory with `private-desktop/control DIR run --`:
+For an ephemeral MCP-owned desktop that tears down automatically on stdin EOF or signal, create a fresh `0700` session directory per client launch, start the MCP client with `private-desktop/start "$CUA_SESSION_DIR" ... --mcp`, launch shell apps against that directory from a second shell, and remove the empty directory after the client exits:
 
 ```sh
-session=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX")
-codex mcp add studio -- "$PWD/private-desktop/start" "$session" --size 1280x720 --mcp "$PWD/target/release/cua"
-private-desktop/control "$session" wait
-private-desktop/control "$session" run -- private-desktop/demo &
+export CUA_SESSION_DIR=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX")
+test -n "$CUA_SESSION_DIR" && test -d "$CUA_SESSION_DIR"
+# Start your MCP client with:
+#   "$PWD/private-desktop/start" "$CUA_SESSION_DIR" --size 1280x720 --mcp "$PWD/target/release/cua"
+# Once the client launches that stdio server, in your shell:
+private-desktop/control "$CUA_SESSION_DIR" wait
+private-desktop/control "$CUA_SESSION_DIR" run -- private-desktop/demo &
+# After the MCP client exits (closing stdin tears down Sway and guests):
+rmdir "$CUA_SESSION_DIR"
 ```
 
 For a manual desktop whose lifetime is independent of MCP reconnects:
@@ -74,14 +79,22 @@ codex mcp add x11 -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u SWAYSOCK -u K
     sh -c 'xterm </dev/null >&2 & exec "$1" --x11 env mcp' sh "$PWD/target/release/cua"
 ```
 
-When running Chrome or Chromium under Xvfb while sharing an account with a personal session, allocate a fresh `0700` `--user-data-dir`, clear `CHROME_USER_DATA_DIR`, wrap the browser in `dbus-run-session --`, and force `--ozone-platform=x11`:
+When running Chrome or Chromium under Xvfb while sharing an account with a personal session, allocate a fresh `0700` `--user-data-dir` inside the same `xvfb-run` shell as `cua --x11 env mcp`, fail closed if directory creation fails, clear `CHROME_USER_DATA_DIR` and Wayland variables, wrap the browser in `dbus-run-session --`, and force `--ozone-platform=x11`:
 
 ```sh
-profile=$(umask 077 && mktemp -d)
-env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u CHROME_USER_DATA_DIR \
-    dbus-run-session -- google-chrome-stable --ozone-platform=x11 \
-    --user-data-dir="$profile" --no-first-run --no-default-browser-check \
-    --window-position=0,0 --window-size=1280,720 about:blank </dev/null >&2 &
+codex mcp add x11-browser -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u WAYLAND_SOCKET \
+    -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET -u CHROME_USER_DATA_DIR \
+    xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
+    sh -ceu '
+      profile=$(umask 077 && mktemp -d)
+      test -n "$profile" && test -d "$profile"
+      dbus-run-session -- /usr/bin/google-chrome-stable --ozone-platform=x11 \
+        --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+        --window-position=0,0 --window-size=1280,720 about:blank </dev/null >&2 &
+      browser=$!
+      trap '\''kill -TERM "$browser" 2>/dev/null || true; wait "$browser" 2>/dev/null || true; rm -rf "$profile"'\'' EXIT
+      "$1" --x11 env mcp
+    ' sh "$PWD/target/release/cua"
 ```
 
 | Target | Lifetime |

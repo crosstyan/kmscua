@@ -30,22 +30,41 @@ pub fn open_cuad_socket_pin(path: &Path) -> Result<(Arc<File>, (u64, u64))> {
     Ok((Arc::new(file), id))
 }
 
-pub fn check_private_socket_pin(dir: &Path, dir_pin: &File) -> Result<(u64, u64)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivatePinStatus {
+    Matching((u64, u64)),
+    Replaced,
+    Missing,
+}
+
+pub fn inspect_private_socket_pin(
+    dir: &Path,
+    dir_pin: &File,
+    orig_sock_id: Option<(u64, u64)>,
+) -> PrivatePinStatus {
     use std::os::unix::fs::MetadataExt;
 
-    let dir_meta = dir.symlink_metadata().context("private session directory missing")?;
-    let pinned_dir = dir_pin.metadata()?;
-    ensure!(
-        dir_meta.is_dir() && (dir_meta.dev(), dir_meta.ino()) == (pinned_dir.dev(), pinned_dir.ino()),
-        "private session directory replaced"
-    );
-    let st = statat(dir_pin, "control.sock", AtFlags::SYMLINK_NOFOLLOW)
-        .context("private control socket missing")?;
-    ensure!(
-        FileType::from_raw_mode(st.st_mode) == FileType::Socket,
-        "private control.sock is not a Unix socket"
-    );
-    Ok((st.st_dev as u64, st.st_ino as u64))
+    let Ok(pinned_dir) = dir_pin.metadata() else {
+        return PrivatePinStatus::Missing;
+    };
+    let Ok(dir_meta) = dir.symlink_metadata() else {
+        return PrivatePinStatus::Missing;
+    };
+    if !dir_meta.is_dir() || (dir_meta.dev(), dir_meta.ino()) != (pinned_dir.dev(), pinned_dir.ino()) {
+        return PrivatePinStatus::Replaced;
+    }
+    let Ok(st) = statat(dir_pin, "control.sock", AtFlags::SYMLINK_NOFOLLOW) else {
+        return PrivatePinStatus::Missing;
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
+        return PrivatePinStatus::Replaced;
+    }
+    let cur_id = (st.st_dev as u64, st.st_ino as u64);
+    if orig_sock_id == Some(cur_id) {
+        PrivatePinStatus::Matching(cur_id)
+    } else {
+        PrivatePinStatus::Replaced
+    }
 }
 
 pub trait Backend: Send + Sync {

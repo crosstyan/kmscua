@@ -34,7 +34,7 @@ cargo run --locked -p kmscua --example frames
 
 | Step | Contract |
 |---|---|
-| Grant | Socket access plus either least-privilege `cuad --stream-only-user USER` (`KMSCUA_STREAM_ONLY_USER=USER`, restricted to `Ping`, `Status`, `Displays`, `Cursor` and `Stream` via `SO_PEERCRED`) or full `cuad --stream-user USER` (`KMSCUA_STREAM_USER=USER`). Disabled by default. Trust this UID with the full primary buffer, including other windows |
+| Grant | Socket access plus either least-privilege `cuad --stream-only-user VIEWER_USER` (`KMSCUA_STREAM_ONLY_USER=VIEWER_USER`, using a **dedicated viewer UID distinct from `--owner` / `KMSCUA_OWNER`** so `SO_PEERCRED` restricts that UID to `Ping`, `Status`, `Displays`, `Cursor` and `Stream`; if `stream_only_uid == control_uid`, the control owner retains input access — verify with `cargo test --locked -p cuad stream_only_peer_acl` and confirm non-stream calls such as `sudo -u VIEWER_USER cua wake` are rejected) or full `cuad --stream-user USER` (`KMSCUA_STREAM_USER=USER`). Disabled by default. Trust this UID with the full primary buffer, including other windows |
 | Start | Up to four independent clients, 1–60 fps each. First successful export completes the handshake |
 | Receive | `let frame = stream.next_frame()?;` One fresh `SCM_RIGHTS` descriptor per frame, even for a reused framebuffer ID |
 | Inspect | `frame.header` carries sequence, capture time in µs since daemon start, layout revision, region, render node, fourcc, modifier, planes, offsets and pitches |

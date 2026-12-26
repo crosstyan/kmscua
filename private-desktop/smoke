@@ -2,23 +2,29 @@
 
 import argparse
 import base64
+import errno
+import fcntl
 import io
-import sys
-from contextlib import contextmanager
-from importlib.util import find_spec
-from itertools import count
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
+from importlib.util import find_spec
+from itertools import count
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
+
 
 def preview(directory):
     with socket.socket(socket.AF_UNIX) as viewer:
@@ -30,6 +36,31 @@ def preview(directory):
         assert struct.unpack(">II", image[16:24]) == (960, 720)
         return image
 
+
+def _run_bounded_launcher(cmd, *, env, timeout=40.0):
+    proc = subprocess.Popen(
+        [str(x) for x in cmd],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            out, err = proc.communicate(timeout=7.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate(timeout=2.0)
+        raise AssertionError(
+            f"launcher timed out after {timeout}s:\nstdout={out}\nstderr={err}"
+        )
+
+
 def check_tablet(directory, control, title, guard):
     start = [0, 110, 120, 0.3, -30, 20]
     end = [150_000, 220, 160, 0.9, 15, -10]
@@ -38,10 +69,14 @@ def check_tablet(directory, control, title, guard):
         return json.dumps({"eraser": eraser, "samples": samples})
 
     for invalid in [
-        stroke(), stroke(end), stroke(start, start, end, start),
-        stroke(start, [10_000_001, *end[1:]]), stroke(start, [100, 960, 120, 1, 0, 0]),
+        stroke(),
+        stroke(end),
+        stroke(start, start, end, start),
+        stroke(start, [10_000_001, *end[1:]]),
+        stroke(start, [100, 960, 120, 1, 0, 0]),
         stroke(start, [100, 120, 120, float("nan"), 0, 0]),
-        stroke(start, [100, 120, 120, 1, -65, 0]), stroke(*([start] * 2301)),
+        stroke(start, [100, 120, 120, 1, -65, 0]),
+        stroke(*([start] * 2301)),
     ]:
         control(*guard, "pen", invalid, fail=True)
     title("Clicked 1 at 100,100")
@@ -64,6 +99,7 @@ def check_tablet(directory, control, title, guard):
     assert time.monotonic() - before < 3
     print("Passed: tablet validation, pacing, disconnect cleanup and eraser tap")
 
+
 def check_mcp(cua, directory, tablet, control):
     def cli(*args, fail=False):
         r = subprocess.run([cua, "--private", directory, *args], capture_output=True, timeout=6)
@@ -80,8 +116,10 @@ def check_mcp(cua, directory, tablet, control):
         cli("screenshot", "-o", path, "--max-side", "160")
         assert struct.unpack(">II", path.read_bytes()[16:24]) == (160, 120)
         import cairo
+
         def read(data):
             return cairo.ImageSurface.create_from_png(io.BytesIO(data))
+
         control("move", "45", "45")
         cli("screenshot", "-o", path, "--no-cursor")
         scene = read(path.read_bytes())
@@ -93,7 +131,7 @@ def check_mcp(cua, directory, tablet, control):
         assert (crop.get_width(), crop.get_height()) == (287, 139)
         raw = scene.get_data()
         assert crop.get_data()[:] == b"".join(
-            raw[(y*960+305)*4:(y*960+592)*4] for y in range(281,420)
+            raw[(y * 960 + 305) * 4 : (y * 960 + 592) * 4] for y in range(281, 420)
         )
         cli("screenshot", "-o", path, "--region", "305,281,287,139", "--jpeg")
         assert path.read_bytes().startswith(b"\xff\xd8")
@@ -101,18 +139,24 @@ def check_mcp(cua, directory, tablet, control):
     with mcp(cua, directory, tablet) as call:
         result = call("wait_for_stable", region=[60, 60, 24, 12], quiet_ms=30)
         assert result["content"][0]["text"].startswith("settled"), result
-        call("computer_batch", actions=[
-            dict(action="click", x=240, y=177),
-            dict(action="press_key", key="ctrl+a"),
-            dict(action="type_text", text="MCP"),
-            dict(action="press_key", key="Return"),
-        ])
+        call(
+            "computer_batch",
+            actions=[
+                dict(action="click", x=240, y=177),
+                dict(action="press_key", key="ctrl+a"),
+                dict(action="type_text", text="MCP"),
+                dict(action="press_key", key="Return"),
+            ],
+        )
+
 
 @contextmanager
 def mcp(cua, directory, tablet):
     with subprocess.Popen(
         [cua, "--private", directory, "mcp"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
     ) as server:
         ids = count(1)
 
@@ -134,13 +178,22 @@ def mcp(cua, directory, tablet):
             return result
 
         try:
-            rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
-                                   clientInfo=dict(name="smoke", version="1")), next(ids))
+            rpc(
+                "initialize",
+                dict(
+                    protocolVersion="2025-06-18",
+                    capabilities={},
+                    clientInfo=dict(name="smoke", version="1"),
+                ),
+                next(ids),
+            )
             rpc("notifications/initialized", {})
             names = {t["name"] for t in rpc("tools/list", {}, next(ids))["tools"]}
             assert {"click", "press_key", "type_text", "computer_batch"} <= names
             assert names.isdisjoint({"left_mouse_down", "left_mouse_up", "hold_key"})
-            assert {n for n in names if n.startswith("pen_")} == ({"pen_click", "pen_stroke"} if tablet else set())
+            assert {n for n in names if n.startswith("pen_")} == (
+                {"pen_click", "pen_stroke"} if tablet else set()
+            )
             result = call("screenshot", max_side=480)
             frame = base64.b64decode(result["content"][0]["data"])
             assert struct.unpack(">II", frame[16:24]) == (480, 360)
@@ -150,6 +203,7 @@ def mcp(cua, directory, tablet):
         finally:
             if server.poll() is None:
                 server.kill()
+
 
 def test(directory, tablet, xwayland):
     def control(*args, data=None, fail=False):
@@ -287,20 +341,31 @@ def test(directory, tablet, xwayland):
             control("wait")
             title("Tablet probe")
             with mcp(cua, directory, True) as call:
-                call("pen_stroke", points=[
-                    dict(x=55, y=60, pressure=0.3, tilt_x=-30, tilt_y=20),
-                    [85, 64, 0.65],
-                    dict(x=110, y=80, pressure=0.9, tilt_x=15, tilt_y=-10),
-                ], smooth=True, duration=0.25)
+                call(
+                    "pen_stroke",
+                    points=[
+                        dict(x=55, y=60, pressure=0.3, tilt_x=-30, tilt_y=20),
+                        [85, 64, 0.65],
+                        dict(x=110, y=80, pressure=0.9, tilt_x=15, tilt_y=-10),
+                    ],
+                    smooth=True,
+                    duration=0.25,
+                )
                 title("Pen (110, 120, 0.3, -30, 20) 0.9 (220, 160, 0.0, 15, -10)")
-                call("computer_batch", actions=[dict(action="pen_click", x=90, y=100, pressure=0.8, eraser=True)])
+                call(
+                    "computer_batch",
+                    actions=[dict(action="pen_click", x=90, y=100, pressure=0.8, eraser=True)],
+                )
                 title("Eraser (180, 200, 0.8, 0, 0) 0.8 (180, 200, 0.0, 0, 0)")
         finally:
             probe.terminate()
             probe.wait(timeout=6)
         print("Passed: scaled MCP pen pressure, tilt, release and eraser in Qt")
 
+
 def check_path_and_pin_safety(base_cmd, base_env):
+    from session import SWAY_IPC_HEADER, check_geometry, open_session_dir, query_sway
+
     # 1. Overlong >107B socket path is rejected upfront without publishing anything.
     with tempfile.TemporaryDirectory(prefix="cua-long-") as parent:
         deep = Path(parent) / ("d" * 105)
@@ -313,9 +378,11 @@ def check_path_and_pin_safety(base_cmd, base_env):
         assert r.returncode != 0 and b"107" in r.stderr, r.stderr
         assert not deep.exists()
 
-    # 2. Foreign regular file at control.sock is never overwritten or deleted.
+    # 2. Foreign regular file AND pre-listen bound AF_UNIX socket (ECONNREFUSED) at control.sock
+    # are NEVER overwritten or unlinked (Blocker #5).
     with tempfile.TemporaryDirectory() as foreign_dir:
         fdir = Path(foreign_dir)
+        os.chmod(fdir, 0o700)
         keep = fdir / "control.sock"
         keep.write_bytes(b"do-not-delete")
         r = subprocess.run(
@@ -324,10 +391,70 @@ def check_path_and_pin_safety(base_cmd, base_env):
             capture_output=True,
             timeout=5,
         )
-        assert r.returncode != 0, r
+        assert r.returncode != 0 and b"fresh session directory" in r.stderr, r.stderr
         assert keep.read_bytes() == b"do-not-delete"
+        keep.unlink()
 
-    # 3. Symlink session directory is rejected.
+        # Bound-but-not-listening AF_UNIX socket returns ECONNREFUSED on connect: start must refuse it!
+        unlistening = socket.socket(socket.AF_UNIX)
+        try:
+            unlistening.bind(str(keep))
+            orig_ino = keep.lstat().st_ino
+            r2 = subprocess.run(
+                [HERE / "start", fdir, "--", "true"],
+                env=base_env,
+                capture_output=True,
+                timeout=5,
+            )
+            assert r2.returncode != 0 and b"fresh session directory" in r2.stderr, r2.stderr
+            assert keep.exists() and keep.lstat().st_ino == orig_ino
+        finally:
+            unlistening.close()
+            keep.unlink(missing_ok=True)
+
+    # 3. Creator losing flock race NEVER calls rmdir on the winner's empty directory (Blocker #5).
+    with tempfile.TemporaryDirectory() as race_parent:
+        os.chmod(race_parent, 0o700)
+        target = Path(race_parent) / "contended-session"
+        winner_holder: list[object] = []
+
+        def winner_steals_lock():
+            winner_holder.append(open_session_dir(target, create=False, lock=True))
+
+        try:
+            try:
+                open_session_dir(target, create=True, lock=True, _before_lock=winner_steals_lock)
+            except RuntimeError as err:
+                assert "already in use" in str(err), err
+            else:
+                raise AssertionError("expected loser of flock race to fail")
+            assert len(winner_holder) == 1
+            winner = winner_holder[0]
+            assert target.is_dir() and winner.matches_path(), "loser removed winner's locked directory"
+        finally:
+            for w in winner_holder:
+                w.close()
+
+    # 4. FD-relative recursive removal never traverses into a replacement directory swapped in
+    # between matches_path() and the tree walk (SF#3).
+    with tempfile.TemporaryDirectory() as swap_parent:
+        os.chmod(swap_parent, 0o700)
+        orig_path = Path(swap_parent) / "rt-dir"
+        moved_path = Path(swap_parent) / "rt-moved"
+        owned = open_session_dir(orig_path, create=True, lock=True, check_sockets=False)
+        (orig_path / "nested").mkdir()
+        (orig_path / "nested" / "old.txt").write_text("remove-me")
+
+        def swap_in_replacement_with_sentinel():
+            os.rename(orig_path, moved_path)
+            orig_path.mkdir(mode=0o700)
+            (orig_path / "sentinel.txt").write_text("keep-me")
+
+        owned.remove_tree_if_same(_before_walk=swap_in_replacement_with_sentinel)
+        assert (orig_path / "sentinel.txt").read_text() == "keep-me", "replacement sentinel deleted!"
+        assert moved_path.is_dir() and list(moved_path.iterdir()) == [], "held FD contents not cleaned"
+
+    # 5. Symlink session directory is rejected.
     with tempfile.TemporaryDirectory() as real_dir, tempfile.TemporaryDirectory() as link_parent:
         link = Path(link_parent) / "sym"
         link.symlink_to(real_dir)
@@ -339,14 +466,76 @@ def check_path_and_pin_safety(base_cmd, base_env):
         )
         assert r.returncode != 0 and b"symlink" in r.stderr, r.stderr
 
-    # 4. Unusable XDG_RUNTIME_DIR (bad mode, missing, overlong) falls back cleanly to /tmp/cua-rt-*.
+    # 6. Sway IPC single monotonic deadline bounds stalled headers and trickled bodies (SF#8).
+    with tempfile.TemporaryDirectory() as ipc_dir:
+        stalled_sock = Path(ipc_dir) / "stalled.sock"
+        srv1 = socket.socket(socket.AF_UNIX)
+        srv1.bind(str(stalled_sock))
+        srv1.listen(2)
+
+        def stall_header():
+            conn, _ = srv1.accept()
+            with conn:
+                conn.recv(32)
+                conn.sendall(b"i3-ipc")
+                time.sleep(0.4)
+
+        t_stall = threading.Thread(target=stall_header, daemon=True)
+        t_stall.start()
+        t0 = time.monotonic()
+        try:
+            query_sway(str(stalled_sock), "get_tree", deadline=t0 + 0.12)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("expected stalled Sway header to time out")
+        assert time.monotonic() - t0 < 0.35
+        srv1.close()
+        t_stall.join(timeout=1.0)
+
+        trickle_sock = Path(ipc_dir) / "trickle.sock"
+        srv2 = socket.socket(socket.AF_UNIX)
+        srv2.bind(str(trickle_sock))
+        srv2.listen(2)
+
+        def trickle_body():
+            conn, _ = srv2.accept()
+            with conn:
+                conn.recv(32)
+                body = (b"[" + b" " * 256 + b"]")
+                conn.sendall(SWAY_IPC_HEADER.pack(b"i3-ipc", len(body), 3))
+                for i in range(0, len(body), 16):
+                    time.sleep(0.035)
+                    try:
+                        conn.sendall(body[i : i + 16])
+                    except OSError:
+                        break
+
+        t_trickle = threading.Thread(target=trickle_body, daemon=True)
+        t_trickle.start()
+        t0 = time.monotonic()
+        try:
+            check_geometry(str(trickle_sock), 640, 480, deadline=t0 + 0.12)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("expected trickled Sway body to time out")
+        assert time.monotonic() - t0 < 0.35
+        srv2.close()
+        t_trickle.join(timeout=1.0)
+
+    # 7. Unusable XDG_RUNTIME_DIR (bad mode) falls back cleanly to /tmp/cua-rt-*.
     with tempfile.TemporaryDirectory() as bad_xdg, tempfile.TemporaryDirectory() as sdir:
         os.chmod(bad_xdg, 0o755)
-        env = dict(base_env, XDG_RUNTIME_DIR=bad_xdg, TMUX="/tmp/tmux-1000/default,1,0", XDG_CURRENT_DESKTOP="GNOME")
+        env = dict(
+            base_env,
+            XDG_RUNTIME_DIR=bad_xdg,
+            TMUX="/tmp/tmux-1000/default,1,0",
+            XDG_CURRENT_DESKTOP="GNOME",
+        )
         p = subprocess.Popen([HERE / "start", sdir, "--size", "640x480", "--", HERE / "demo"], env=env)
         try:
             subprocess.run([HERE / "control", sdir, "wait"], check=True, capture_output=True, timeout=10)
-            # Duplicate start on the locked directory fails without unlinking live sockets.
             dup = subprocess.run(
                 [HERE / "start", sdir, "--", "true"],
                 env=env,
@@ -383,33 +572,104 @@ def check_path_and_pin_safety(base_cmd, base_env):
         finally:
             replacement.close()
             sock_path.unlink(missing_ok=True)
-    print("Passed: directory flock, SUN_LEN check, XDG fallback and pinned socket preservation")
+    print("Passed: directory flock race, pre-existing socket refusal, FD-walk removal, Sway deadline and pins")
+
 
 def check_orphan_sweep_and_pidfd_safety(base_env):
-    import errno
-    import signal
     from session import (
+        ManagedGroup,
         count_sway_windows,
         parse_stat_starttime,
         signal_verified_orphan,
+        stop_managed_groups,
         sweep_session_orphans,
     )
 
-    # 0. Sway get_tree window count fixtures: empty, split+unfocused, floating, scratchpad/hidden, Xwayland, malformed.
-    assert count_sway_windows({"type": "root", "nodes": [{"type": "output", "name": "HEADLESS-1", "nodes": [{"type": "workspace", "nodes": [], "floating_nodes": []}]}]}) == 0
-    assert count_sway_windows({
-        "type": "root",
-        "nodes": [
-            {"type": "output", "name": "__i3", "nodes": [{"type": "workspace", "floating_nodes": [{"id": 7, "type": "floating_con", "pid": 400, "focused": False}]}]},
-            {"type": "output", "name": "HEADLESS-1", "nodes": [{"type": "workspace", "nodes": [
-                {"id": 2, "type": "con", "nodes": [
-                    {"id": 3, "type": "con", "pid": 100, "app_id": "foot", "focused": False},
-                    {"id": 4, "type": "con", "window": 4194308, "shell": "xwayland", "focused": True},
-                ]},
-            ], "floating_nodes": [{"id": 5, "type": "floating_con", "app_id": "dialog"}]}]},
-        ],
-    }) == 4
-    for malformed in (None, [], {"type": "root", "nodes": "bad"}):
+    # 0. Sway get_tree window count fixtures including strict root/node/indicator validation (SF#15).
+    assert (
+        count_sway_windows(
+            {
+                "type": "root",
+                "nodes": [
+                    {
+                        "type": "output",
+                        "name": "HEADLESS-1",
+                        "nodes": [{"type": "workspace", "nodes": [], "floating_nodes": []}],
+                    }
+                ],
+            }
+        )
+        == 0
+    )
+    assert (
+        count_sway_windows(
+            {
+                "type": "root",
+                "nodes": [
+                    {
+                        "type": "output",
+                        "name": "__i3",
+                        "nodes": [
+                            {
+                                "type": "workspace",
+                                "floating_nodes": [
+                                    {"id": 7, "type": "floating_con", "pid": 400, "focused": False}
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "type": "output",
+                        "name": "HEADLESS-1",
+                        "nodes": [
+                            {
+                                "type": "workspace",
+                                "nodes": [
+                                    {
+                                        "id": 2,
+                                        "type": "con",
+                                        "nodes": [
+                                            {
+                                                "id": 3,
+                                                "type": "con",
+                                                "pid": 100,
+                                                "app_id": "foot",
+                                                "focused": False,
+                                            },
+                                            {
+                                                "id": 4,
+                                                "type": "con",
+                                                "window": 4194308,
+                                                "shell": "xwayland",
+                                                "focused": True,
+                                            },
+                                        ],
+                                    }
+                                ],
+                                "floating_nodes": [
+                                    {"id": 5, "type": "floating_con", "app_id": "dialog"}
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            }
+        )
+        == 4
+    )
+    for malformed in (
+        None,
+        [],
+        {},
+        {"type": "root"},
+        {"type": "root", "nodes": "bad"},
+        {"type": "root", "nodes": [{"pid": 123}]},
+        {"type": "root", "nodes": [{"type": "output", "pid": 123, "nodes": []}]},
+        {"type": "root", "nodes": [{"type": "con", "pid": "bad"}]},
+        {"type": "root", "nodes": [{"type": "con", "pid": True}]},
+        {"type": "root", "nodes": [{"type": "con", "window": "bad"}]},
+        {"type": "root", "nodes": [{"type": "con", "app_id": 99}]},
+    ):
         try:
             count_sway_windows(malformed)
         except RuntimeError:
@@ -417,11 +677,49 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         else:
             raise AssertionError(f"accepted malformed tree {malformed}")
 
-    # 1. Process names containing spaces and closing parens parse field 22 (starttime) cleanly.
+    # 1. Blocker #3: Lost child ownership (`ChildProcessError` / ECHILD) with and without grace
+    # NEVER signals an unowned PGID and returns False!
+    class _DummyPopen:
+        def __init__(self, pid):
+            self.pid = pid
+            self.returncode = None
+
+    for grace in (0.0, 0.08):
+        grp = ManagedGroup(_DummyPopen(999991))
+        killpg_calls = []
+        with (
+            mock.patch("os.waitid", side_effect=ChildProcessError(errno.ECHILD, "No child processes")),
+            mock.patch("os.killpg", side_effect=lambda pg, sig: killpg_calls.append((pg, sig))),
+        ):
+            ok = stop_managed_groups([grp], grace_s=grace, deadline=time.monotonic() + 0.3)
+        assert not ok, f"ECHILD must report failure (grace={grace})"
+        assert grp.lost_ownership
+        assert killpg_calls == [], f"ECHILD must emit zero killpg calls, got {killpg_calls}"
+
+    # Also verify ownership lost mid-grace (live on first check -> SIGTERM -> ECHILD before SIGKILL):
+    grp_mid = ManagedGroup(_DummyPopen(999992))
+    mid_calls = []
+    waitid_seq = iter([None, ChildProcessError(errno.ECHILD, "lost after TERM")])
+
+    def _seq_waitid(*_args):
+        item = next(waitid_seq, ChildProcessError(errno.ECHILD, "lost"))
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    with (
+        mock.patch("os.waitid", side_effect=_seq_waitid),
+        mock.patch("os.killpg", side_effect=lambda pg, sig: mid_calls.append((pg, sig))),
+    ):
+        ok_mid = stop_managed_groups([grp_mid], grace_s=0.05, deadline=time.monotonic() + 0.3)
+    assert not ok_mid
+    assert mid_calls == [(999992, signal.SIGTERM)], f"SIGKILL must be skipped on ECHILD: {mid_calls}"
+
+    # 2. Process names containing spaces and closing parens parse field 22 (starttime) cleanly.
     fake_stat = b"4242 (tricky ) name)) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654321 1000 10"
     assert parse_stat_starttime(fake_stat) == b"987654321"
 
-    # 2. Mock procfs tests: PID reuse between scan & pin, missing pidfd support, mismatched markers, permission errors.
+    # 3. Mock procfs tests + SF#4 empty-first-scan rescan test.
     with tempfile.TemporaryDirectory() as fake_proc_str:
         fake_proc = Path(fake_proc_str)
         rt = Path("/tmp/cua-rt-unit")
@@ -436,9 +734,7 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
             )
 
         write_proc(101, 55555, [f"KMSCUA_APP_ID={aid}".encode(), f"XDG_RUNTIME_DIR={rt}".encode()])
-        # Same runtime but wrong app_id -> must NOT match.
         write_proc(102, 55556, [b"KMSCUA_APP_ID=" + b"b" * 32, f"XDG_RUNTIME_DIR={rt}".encode()])
-        # Same DISPLAY=:4 without marker -> must NOT match.
         write_proc(103, 55557, [b"DISPLAY=:4"])
 
         signaled = []
@@ -446,7 +742,6 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         def fake_open_reuse(pid, _flags):
             r_fd, w_fd = os.pipe()
             os.close(w_fd)
-            # Simulate PID 101 being recycled to a new starttime right as pidfd_open runs!
             write_proc(pid, 99999, [f"KMSCUA_APP_ID={aid}".encode(), f"XDG_RUNTIME_DIR={rt}".encode()])
             return r_fd
 
@@ -462,34 +757,91 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         )
         assert signaled == [], "recycled PID must never receive signal"
 
-        # Missing pidfd support warns once and returns True without crashing.
         assert sweep_session_orphans(
             aid, rt, proc_root=fake_proc, pidfd_open=None, pidfd_send=None
         )
+
         def raise_enosys(_pid, _flags):
             raise OSError(errno.ENOSYS, "enosys")
+
         assert sweep_session_orphans(
             aid, rt, proc_root=fake_proc, pidfd_open=raise_enosys, pidfd_send=lambda *_: None
         )
+
         def raise_eperm(_pid, _flags):
             raise OSError(errno.EPERM, "eperm")
+
         assert not sweep_session_orphans(
-            aid, rt, grace_s=0.05, deadline=time.monotonic() + 0.15,
-            proc_root=fake_proc, pidfd_open=raise_eperm, pidfd_send=lambda *_: None
+            aid,
+            rt,
+            grace_s=0.05,
+            deadline=time.monotonic() + 0.2,
+            proc_root=fake_proc,
+            pidfd_open=raise_eperm,
+            pidfd_send=lambda *_: None,
         )
 
-    # 3. Live detached double-fork + TERM-resistant grandchild dies at teardown, while unrelated
-    # sibling process (even sharing DISPLAY=:77) and another session survive untouched!
+        # SF#4: Empty first scan followed by an appearing matching child on scan #2 MUST catch and
+        # signal the child rather than returning True prematurely on scan #1!
+        write_proc(205, 77777, [f"KMSCUA_APP_ID={aid}".encode(), f"XDG_RUNTIME_DIR={rt}".encode()])
+        late_sent = []
+        scan_calls = 0
+
+        def delayed_child_scan():
+            nonlocal scan_calls
+            scan_calls += 1
+            if scan_calls == 1:
+                return {}
+            if not late_sent:
+                return {205: b"77777"}
+            return {}
+
+        def fake_open_ok(_pid, _flags):
+            r_fd, w_fd = os.pipe()
+            os.close(w_fd)
+            return r_fd
+
+        assert sweep_session_orphans(
+            aid,
+            rt,
+            grace_s=0.15,
+            deadline=time.monotonic() + 0.5,
+            proc_root=fake_proc,
+            pidfd_open=fake_open_ok,
+            pidfd_send=lambda _fd, sig: late_sent.append(sig),
+            scan_fn=delayed_child_scan,
+        )
+        assert late_sent == [signal.SIGTERM], f"late child after empty scan #1 missed: {late_sent}"
+
+    # 4. Live detached double-fork + TERM-resistant owner & grandchild with repeated signals
+    # (SIGHUP followed by SIGTERM during teardown + startup repeated signals, Blocker #4)!
     bystander = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         env=dict(os.environ, DISPLAY=":77"),
         start_new_session=True,
     )
     try:
+        # 4a. Repeated signals during startup must cleanly tear down without stranding Sway/D-Bus.
+        with tempfile.TemporaryDirectory() as s_early:
+            p_early = subprocess.Popen(
+                [HERE / "start", s_early, "--size", "640x480"],
+                env=base_env,
+            )
+            time.sleep(0.05)
+            p_early.send_signal(signal.SIGTERM)
+            time.sleep(0.01)
+            p_early.send_signal(signal.SIGHUP)
+            rc_early = p_early.wait(timeout=6)
+            assert rc_early == 128 + signal.SIGTERM, rc_early
+            assert not (Path(s_early) / "control.sock").exists()
+
+        # 4b. TERM-resistant owner + detached TERM-resistant grandchild + repeat signals during teardown:
+        # first signal is latched (128 + SIGHUP = 129), second signal does NOT bypass orphan sweep or infra stop!
         with tempfile.TemporaryDirectory() as sdir, tempfile.TemporaryDirectory() as pid_dir:
             orphan_pid_file = Path(pid_dir) / "orphan.pid"
             stubborn_script = (
                 "import os, signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 "if os.fork() > 0:\n"
                 "    time.sleep(30)\n"
                 "os.setsid()\n"
@@ -504,8 +856,11 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
                 [HERE / "start", sdir, "--size", "640x480", "--", sys.executable, "-c", stubborn_script],
                 env=base_env,
             )
+            sway_pid = None
             try:
                 subprocess.run([HERE / "control", sdir, "wait"], check=True, capture_output=True, timeout=10)
+                app_env = json.loads(subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5))
+                sway_pid = int(app_env["sway"].split(".")[2])
                 until = time.monotonic() + 4
                 while not orphan_pid_file.is_file() or not orphan_pid_file.read_text().strip():
                     assert time.monotonic() < until, "detached grandchild never wrote pid"
@@ -514,17 +869,23 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
                 assert Path(f"/proc/{orphan_pid}").exists()
             finally:
                 p.send_signal(signal.SIGHUP)
-                rc = p.wait(timeout=6)
+                time.sleep(0.15)  # arrives while stop_managed_groups([app]) is waiting out grace!
+                p.send_signal(signal.SIGTERM)
+                rc = p.wait(timeout=8)
             assert rc == 128 + signal.SIGHUP, rc
-            assert time.monotonic() - t0 < 6.0
+            assert time.monotonic() - t0 < 8.0
             assert not Path(f"/proc/{orphan_pid}").exists(), "detached TERM-resistant orphan survived"
+            assert sway_pid is not None and not Path(f"/proc/{sway_pid}").exists(), "sway survived teardown"
             assert bystander.poll() is None, "unrelated bystander process was killed"
     finally:
         bystander.kill()
         bystander.wait()
-    print("Passed: waitid(WNOWAIT), detached TERM-resistant pidfd sweep, SIGHUP and bystander survival")
+    print("Passed: ECHILD safety, rescan sweep, non-interruptible latched teardown and bystander survival")
+
 
 def check_idle_and_local_run(base_env, xwayland):
+    from session import validate_app_env
+
     # Bare trailing `--` without a program must still fail.
     with tempfile.TemporaryDirectory() as bad_dir:
         bad = subprocess.run([HERE / "start", bad_dir, "--"], env=base_env, capture_output=True, timeout=5)
@@ -540,7 +901,6 @@ def check_idle_and_local_run(base_env, xwayland):
             info = json.loads(subprocess.check_output([HERE / "control", sdir, "wait"], timeout=15))
             assert info == {"width": 640, "height": 480, "backend": "sway"}
 
-            # Missing `--` on `control run` is rejected; server rejects raw `["run", "id"]` over socket!
             no_sep = subprocess.run([HERE / "control", sdir, "run", "id"], capture_output=True, timeout=5)
             assert no_sep.returncode != 0 and b"usage:" in no_sep.stderr
             with socket.socket(socket.AF_UNIX) as raw_sock:
@@ -550,12 +910,69 @@ def check_idle_and_local_run(base_env, xwayland):
                 reply = raw_sock.recv(1024)
             assert reply.startswith(b"-"), reply
 
-            app_env = json.loads(subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5))
+            raw_app_env = subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5)
+            app_env = json.loads(raw_app_env)
             assert app_env["v"] == 1 and len(app_env["id"]) == 32 and app_env["scope"] is None
+            validated = validate_app_env(raw_app_env)
+            assert validated["scope"] is None
             if xwayland:
                 assert app_env["display"].startswith(":")
             else:
                 assert app_env["display"] is None
+
+            # SF#16: Strict v1 app-env schema rejects boolean/float `v` and missing `scope` or `display` keys!
+            for bad_mut in (
+                lambda d: d.update(v=True),
+                lambda d: d.update(v=1.0),
+                lambda d: d.pop("scope"),
+                lambda d: d.pop("display"),
+                lambda d: d.pop("home"),
+            ):
+                mutated = dict(app_env)
+                bad_mut(mutated)
+                try:
+                    validate_app_env(json.dumps(mutated).encode())
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"accepted invalid app-env {mutated}")
+
+            # Verify `control run` rejects an incomplete `app-env` reply (missing `scope`) BEFORE exec!
+            with tempfile.TemporaryDirectory() as fake_sdir:
+                os.chmod(fake_sdir, 0o700)
+                fake_sock_path = Path(fake_sdir) / "control.sock"
+                fake_srv = socket.socket(socket.AF_UNIX)
+                fake_srv.bind(str(fake_sock_path))
+                os.chmod(fake_sock_path, 0o600)
+                fake_srv.listen(1)
+                incomplete = dict(app_env)
+                incomplete.pop("scope")
+
+                def serve_incomplete():
+                    conn, _ = fake_srv.accept()
+                    with conn:
+                        conn.recv(1024)
+                        conn.sendall(b"+" + json.dumps(incomplete).encode() + b"\n")
+
+                t_inc = threading.Thread(target=serve_incomplete, daemon=True)
+                t_inc.start()
+                never_ran = Path(work_cwd) / "must-not-exec"
+                bad_run = subprocess.run(
+                    [
+                        HERE / "control",
+                        fake_sdir,
+                        "run",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        f"open({str(never_ran)!r}, 'w').write('bad')",
+                    ],
+                    capture_output=True,
+                    timeout=5,
+                )
+                fake_srv.close()
+                t_inc.join(timeout=1.0)
+                assert bad_run.returncode != 0 and not never_ran.exists(), bad_run.stderr
 
             # Poisoned caller environment + spaces, literal `$VAR`, and shell metacharacters in argv.
             poisoned = dict(
@@ -641,13 +1058,20 @@ def check_idle_and_local_run(base_env, xwayland):
             p.terminate()
             p.wait(timeout=6)
         assert detached_pid is not None and not Path(f"/proc/{detached_pid}").exists()
-        # Stale directory after shutdown fails `control run` cleanly.
         stale = subprocess.run([HERE / "control", sdir, "run", "--", "true"], capture_output=True, timeout=5)
         assert stale.returncode != 0
-    print("Passed: idle session mode, app-env v1, sanitized local `control run` and detached cleanup")
+    print("Passed: idle session mode, strict app-env v1 schema, sanitized local `control run` and cleanup")
+
 
 def check_memory_scope(base_env):
-    from session import join_verified_scope, parse_memory_limit
+    from session import (
+        cleanup_verified_scope,
+        join_verified_scope,
+        open_session_dir,
+        parse_memory_limit,
+        publish_and_wait_scope_ack,
+        try_consume_scope_ack,
+    )
 
     assert parse_memory_limit("512M") == ("512M", 512 << 20)
     assert parse_memory_limit("4G") == ("4G", 4 << 30)
@@ -660,13 +1084,14 @@ def check_memory_scope(base_env):
         else:
             raise AssertionError(f"accepted bogus limit {bogus}")
 
-    # 1. Stubbed failures: swap without max, missing/denied user manager, missing cgroup v2, zero double-launch.
+    # 1. Stubbed unit tests: SF#1 atomic handshake, SF#2 stopped inner & failed cleanup, SF#12 interpreter & old systemd-run.
     with tempfile.TemporaryDirectory() as parent:
+        os.chmod(parent, 0o700)
         marker = Path(parent) / "launched-count"
         count_prog = [sys.executable, "-c", f"p={str(marker)!r}; open(p,'a').write('x')"]
 
         r = subprocess.run(
-            [HERE / "start", Path(parent) / "s0", "--memory-swap-max", "0", "--", *count_prog],
+            [sys.executable, str(HERE / "start"), Path(parent) / "s0", "--memory-swap-max", "0", "--", *count_prog],
             env=base_env,
             capture_output=True,
             timeout=5,
@@ -676,13 +1101,18 @@ def check_memory_scope(base_env):
         fake_cg = Path(parent) / "fake-cg-v1"
         fake_cg.mkdir()
         r = subprocess.run(
-            [HERE / "start", Path(parent) / "s1", "--memory-max", "512M", "--", *count_prog],
+            [sys.executable, str(HERE / "start"), Path(parent) / "s1", "--memory-max", "512M", "--", *count_prog],
             env=dict(base_env, _KMSCUA_TEST_CGROUP_ROOT=str(fake_cg)),
             capture_output=True,
             timeout=5,
         )
         assert r.returncode != 0 and b"cgroup v2" in r.stderr and not marker.exists(), r.stderr
 
+        fake_cg_v2 = Path(parent) / "fake-cg-v2"
+        fake_cg_v2.mkdir()
+        (fake_cg_v2 / "cgroup.controllers").write_text("memory pids\n")
+
+        # SF#12: Invoke via sys.executable so restricted PATH reaches systemctl stub and emits manager diagnostic!
         denied_bin = Path(parent) / "denied-bin"
         denied_bin.mkdir()
         for tool_name in ("systemctl", "systemd-run"):
@@ -690,13 +1120,269 @@ def check_memory_scope(base_env):
             script.write_text("#!/bin/sh\nexit 1\n")
             script.chmod(0o755)
         r = subprocess.run(
-            [HERE / "start", Path(parent) / "s2", "--memory-max", "512M", "--", *count_prog],
-            env=dict(base_env, PATH=f"{denied_bin}:/nonexistent"),
+            [sys.executable, str(HERE / "start"), Path(parent) / "s2", "--memory-max", "512M", "--", *count_prog],
+            env=dict(
+                base_env,
+                PATH=f"{denied_bin}:/nonexistent",
+                _KMSCUA_TEST_CGROUP_ROOT=str(fake_cg_v2),
+            ),
             capture_output=True,
             timeout=5,
         )
-        assert r.returncode != 0 and not marker.exists(), r.stderr
+        assert r.returncode != 0 and b"user systemd manager unavailable" in r.stderr and not marker.exists(), r.stderr
 
+        # SF#12: Older `systemd-run --help` lacking `--expand-environment` rejects `$` argv cleanly!
+        old_bin = Path(parent) / "old-systemd-bin"
+        old_bin.mkdir()
+        (old_bin / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+        (old_bin / "systemctl").chmod(0o755)
+        (old_bin / "systemd-run").write_text("#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'systemd-run [OPTIONS...]'; exit 0; fi\nexit 1\n")
+        (old_bin / "systemd-run").chmod(0o755)
+        r_old = subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "start"),
+                Path(parent) / "s-old",
+                "--memory-max",
+                "512M",
+                "--",
+                *count_prog,
+                "$LITERAL_DOLLAR_ARG",
+            ],
+            env=dict(
+                base_env,
+                PATH=f"{old_bin}:{os.environ.get('PATH', '')}",
+                _KMSCUA_TEST_CGROUP_ROOT=str(fake_cg_v2),
+            ),
+            capture_output=True,
+            timeout=5,
+        )
+        assert r_old.returncode != 0 and b"--expand-environment=no" in r_old.stderr and not marker.exists(), r_old.stderr
+
+        # SF#1: Atomic scope handshake — pause before write never exposes a 0-byte marker,
+        # and replacement before acknowledgement is never unlinked by outer or inner!
+        hs_dir_path = Path(parent) / "hs-dir"
+        hs_owned = open_session_dir(hs_dir_path, create=True, lock=True)
+        hs_unit = "cua-" + "c" * 32 + ".scope"
+        hs_token = "0123456789abcdef"
+        hs_proc = Path(parent) / "hs-proc"
+        (hs_proc / "777").mkdir(parents=True)
+        (hs_proc / "777" / "cgroup").write_text(f"0::/user.slice/{hs_unit}\n")
+        hs_cg = fake_cg_v2 / "user.slice" / hs_unit
+        hs_cg.mkdir(parents=True)
+
+        paused_event = threading.Event()
+        resume_event = threading.Event()
+        pub_errors: list[BaseException] = []
+
+        def _pause_hook():
+            paused_event.set()
+            assert resume_event.wait(timeout=3.0)
+
+        def _run_publisher():
+            try:
+                publish_and_wait_scope_ack(
+                    hs_owned,
+                    token=hs_token,
+                    unit=hs_unit,
+                    pid=777,
+                    ack_timeout=3.0,
+                    _before_write=_pause_hook,
+                )
+            except BaseException as exc:
+                pub_errors.append(exc)
+
+        t_pub = threading.Thread(target=_run_publisher, daemon=True)
+        t_pub.start()
+        assert paused_event.wait(timeout=2.0)
+        # While paused with 0-byte .tmp created, outer consumer sees None (no premature marker!).
+        assert (
+            try_consume_scope_ack(
+                hs_dir_path,
+                token=hs_token,
+                unit=hs_unit,
+                proc_root=hs_proc,
+                cgroup_root=fake_cg_v2,
+            )
+            is None
+        )
+        resume_event.set()
+        until = time.monotonic() + 2.0
+        consumed = None
+        while time.monotonic() < until:
+            consumed = try_consume_scope_ack(
+                hs_dir_path,
+                token=hs_token,
+                unit=hs_unit,
+                proc_root=hs_proc,
+                cgroup_root=fake_cg_v2,
+            )
+            if consumed is not None:
+                break
+            time.sleep(0.01)
+        assert consumed == (777, hs_cg), consumed
+        t_pub.join(timeout=2.0)
+        assert pub_errors == [], pub_errors
+
+        # Replacement before acknowledgement: neither outer nor inner unlinks the replacement file!
+        rep_token = "fedcba9876543210"
+        rep_marker = hs_dir_path / f".scope-{rep_token}"
+
+        def _replace_marker():
+            rep_marker.unlink()
+            rep_marker.write_text('{"replacement":true}')
+            os.chmod(rep_marker, 0o600)
+
+        t_rep = threading.Thread(
+            target=lambda: pub_errors.append(
+                "unexpected-ok"
+            )
+            if publish_and_wait_scope_ack(
+                hs_owned, token=rep_token, unit=hs_unit, pid=777, ack_timeout=0.4
+            )
+            is None
+            else None,
+            daemon=True,
+        )
+
+        def _run_replaced_pub():
+            try:
+                publish_and_wait_scope_ack(
+                    hs_owned, token=rep_token, unit=hs_unit, pid=777, ack_timeout=0.4
+                )
+            except RuntimeError as exc:
+                pub_errors.append(exc)
+
+        t_rep = threading.Thread(target=_run_replaced_pub, daemon=True)
+        t_rep.start()
+        until = time.monotonic() + 1.0
+        while not rep_marker.exists():
+            assert time.monotonic() < until
+            time.sleep(0.01)
+        try:
+            try_consume_scope_ack(
+                hs_dir_path,
+                token=rep_token,
+                unit=hs_unit,
+                proc_root=hs_proc,
+                cgroup_root=fake_cg_v2,
+                _before_unlink=_replace_marker,
+            )
+        except RuntimeError as err:
+            assert "replaced before acknowledgement" in str(err), err
+        else:
+            raise AssertionError("expected replacement before unlink to fail closed")
+        t_rep.join(timeout=2.0)
+        assert len(pub_errors) == 1 and "replaced before acknowledgement" in str(pub_errors[0])
+        assert rep_marker.read_text() == '{"replacement":true}', "replacement marker was unlinked!"
+        hs_owned.close()
+
+        # SF#2a: Failed scope cleanup reports failure (False) when cgroup remains populated!
+        stuck_cg = fake_cg_v2 / "user.slice" / ("cua-" + "d" * 32 + ".scope")
+        stuck_cg.mkdir(parents=True)
+        (stuck_cg / "cgroup.procs").write_text("424242\n")
+        assert not cleanup_verified_scope(
+            stuck_cg.name,
+            stuck_cg,
+            systemctl=str(denied_bin / "systemctl"),
+            deadline=time.monotonic() + 0.25,
+        )
+
+        # SF#2b: SIGSTOPped inner launcher under supervise_scoped_launch escalates within budget,
+        # kills the stopped inner child, and never hangs!
+        stop_bin = Path(parent) / "stop-systemd-bin"
+        stop_bin.mkdir()
+        inner_pid_record = Path(parent) / "stopped-inner.pid"
+        fake_proc_stop = Path(parent) / "stop-proc"
+        fake_proc_stop.mkdir()
+
+        stop_systemctl = stop_bin / "systemctl"
+        stop_systemctl.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, shutil, sys\n"
+            "if 'stop' in sys.argv:\n"
+            "    unit = sys.argv[-1]\n"
+            f"    cg = pathlib.Path({str(fake_cg_v2)!r}) / 'user.slice' / unit\n"
+            "    shutil.rmtree(cg, ignore_errors=True)\n"
+            "sys.exit(0)\n"
+        )
+        stop_systemctl.chmod(0o755)
+
+        stop_systemd_run = stop_bin / "systemd-run"
+        stop_systemd_run.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, signal, sys, time\n"
+            "if '--help' in sys.argv:\n"
+            "    print('systemd-run --expand-environment=no')\n"
+            "    sys.exit(0)\n"
+            "boot = json.loads(os.environ['_KMSCUA_SCOPE_BOOT'])\n"
+            "sep = sys.argv.index('--')\n"
+            "sdir = pathlib.Path(sys.argv[sep + 3])\n"
+            "sdir.mkdir(mode=0o700, exist_ok=True)\n"
+            "pid = os.getpid()\n"
+            f"pathlib.Path({str(inner_pid_record)!r}).write_text(str(pid))\n"
+            f"pdir = pathlib.Path({str(fake_proc_stop)!r}) / str(pid)\n"
+            "pdir.mkdir(parents=True, exist_ok=True)\n"
+            "(pdir / 'cgroup').write_text('0::/user.slice/' + boot['unit'] + '\\n')\n"
+            f"cg = pathlib.Path({str(fake_cg_v2)!r}) / 'user.slice' / boot['unit']\n"
+            "cg.mkdir(parents=True, exist_ok=True)\n"
+            "(cg / 'cgroup.procs').write_text(str(pid) + '\\n')\n"
+            "marker = sdir / ('.scope-' + boot['token'])\n"
+            "marker.write_text(json.dumps({'pid': pid, 'unit': boot['unit']}))\n"
+            "os.chmod(marker, 0o600)\n"
+            "until = time.monotonic() + 3.0\n"
+            "while marker.exists() and time.monotonic() < until:\n"
+            "    time.sleep(0.01)\n"
+            "os.kill(pid, signal.SIGSTOP)\n"
+            "time.sleep(30)\n"
+        )
+        stop_systemd_run.chmod(0o755)
+
+        p_stopped = subprocess.Popen(
+            [
+                sys.executable,
+                str(HERE / "start"),
+                Path(parent) / "s-stopped",
+                "--memory-max",
+                "512M",
+                "--",
+                "true",
+            ],
+            env=dict(
+                base_env,
+                PATH=f"{stop_bin}:{os.environ.get('PATH', '')}",
+                _KMSCUA_TEST_CGROUP_ROOT=str(fake_cg_v2),
+                _KMSCUA_TEST_PROC_ROOT=str(fake_proc_stop),
+                _KMSCUA_TEST_SCOPE_SHUTDOWN_S="0.35",
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            until = time.monotonic() + 3.0
+            while not inner_pid_record.is_file() or not inner_pid_record.read_text().strip():
+                assert time.monotonic() < until
+                time.sleep(0.02)
+            stopped_pid = int(inner_pid_record.read_text().strip())
+            # Wait until inner launcher has entered state 'T' (stopped).
+            while time.monotonic() < until:
+                st_bytes = Path(f"/proc/{stopped_pid}/stat").read_bytes()
+                state_ch = st_bytes[st_bytes.rfind(b")") + 2 : st_bytes.rfind(b")") + 3]
+                if state_ch == b"T":
+                    break
+                time.sleep(0.02)
+            t0 = time.monotonic()
+            p_stopped.terminate()
+            rc_stopped = p_stopped.wait(timeout=5.0)
+            assert rc_stopped == 143, (rc_stopped, p_stopped.stderr.read())
+            assert time.monotonic() - t0 < 3.5
+            assert not Path(f"/proc/{stopped_pid}").exists(), "SIGSTOPped inner launcher survived"
+        finally:
+            if p_stopped.poll() is None:
+                p_stopped.kill()
+                p_stopped.wait()
+
+        # Denied cgroup.procs write during `control run` join fails closed.
         class _DummyPin:
             def require_match(self):
                 return None
@@ -724,14 +1410,31 @@ def check_memory_scope(base_env):
         else:
             raise AssertionError("expected denied scope migration to fail")
 
-    # 2. Live cgroup v2 integration test when user systemd manager is available on host.
-    probe = subprocess.run(
-        ["systemctl", "--user", "--no-ask-password", "show", "--property=Version"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=3,
-    )
-    if probe.returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+    # 2. Live cgroup v2 integration test gated on systemctl + systemd-run + cgroup v2 + user manager (SF#12).
+    systemctl_bin = shutil.which("systemctl")
+    systemd_run_bin = shutil.which("systemd-run")
+    live_ready = False
+    has_expand_no = False
+    if systemctl_bin and systemd_run_bin and Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        probe = subprocess.run(
+            [systemctl_bin, "--user", "--no-ask-password", "show", "--property=Version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        live_ready = probe.returncode == 0
+        if live_ready:
+            help_out = subprocess.run(
+                [systemd_run_bin, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            ).stdout
+            has_expand_no = "--expand-environment" in help_out
+
+    if live_ready:
         scope_env = dict(base_env)
         for keep_key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
             if keep_key in os.environ:
@@ -744,7 +1447,8 @@ def check_memory_scope(base_env):
             s_fail = Path(parent) / "scope-fail"
             r_fail = subprocess.run(
                 [
-                    HERE / "start",
+                    sys.executable,
+                    str(HERE / "start"),
                     s_fail,
                     "--size",
                     "640x480",
@@ -766,6 +1470,7 @@ def check_memory_scope(base_env):
 
             s_live = Path(parent) / "scope-live"
             arg_out = Path(parent) / "literal-arg.txt"
+            expected_arg = "$LITERAL_DOLLAR_ARG" if has_expand_no else "PLAIN_SCOPE_ARG"
             owner_code = (
                 "import pathlib, sys, time\n"
                 "pathlib.Path(sys.argv[1]).write_text(sys.argv[2])\n"
@@ -773,7 +1478,8 @@ def check_memory_scope(base_env):
             )
             p = subprocess.Popen(
                 [
-                    HERE / "start",
+                    sys.executable,
+                    str(HERE / "start"),
                     s_live,
                     "--size",
                     "640x480",
@@ -786,7 +1492,7 @@ def check_memory_scope(base_env):
                     "-c",
                     owner_code,
                     str(arg_out),
-                    "$LITERAL_DOLLAR_ARG",
+                    expected_arg,
                 ],
                 env=scope_env,
             )
@@ -807,7 +1513,7 @@ def check_memory_scope(base_env):
                 while not arg_out.is_file():
                     assert time.monotonic() < until
                     time.sleep(0.02)
-                assert arg_out.read_text() == "$LITERAL_DOLLAR_ARG"
+                assert arg_out.read_text() == expected_arg
 
                 run_cg = subprocess.check_output(
                     [
@@ -832,11 +1538,33 @@ def check_memory_scope(base_env):
             while cg_dir.exists() and time.monotonic() < until:
                 time.sleep(0.05)
             assert not cg_dir.exists(), f"transient scope cgroup {cg_dir} was not collected"
-    print("Passed: optional --memory-max/--memory-swap-max transient scope, SO_PEERCRED join and teardown")
+    print("Passed: atomic scope handshake, SIGSTOPped supervisor escalation, SO_PEERCRED join and teardown")
+
+
+def _session_grim_pids(runtime_str: str) -> list[int]:
+    uid = os.getuid()
+    want_rt = f"XDG_RUNTIME_DIR={runtime_str}".encode()
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pdir = Path("/proc") / name
+        try:
+            if pdir.stat().st_uid != uid:
+                continue
+            comm = (pdir / "comm").read_text().strip()
+            if comm != "grim":
+                continue
+            env_items = set((pdir / "environ").read_bytes().split(b"\0"))
+            if want_rt in env_items:
+                found.append(int(name))
+        except OSError:
+            continue
+    return found
+
 
 def check_mcp_owner_mode(cua, base_env, xwayland):
     cua_abs = str(Path(cua).resolve())
-    # 1. Invalid --mcp combinations fail upfront without leaving directories.
     with tempfile.TemporaryDirectory() as parent:
         missing = Path(parent) / "no-such-dir"
         for bad_args in (
@@ -862,11 +1590,10 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
         assert r.stdout == b"", f"unexpected stdout noise: {r.stdout!r}"
         assert not eof_dir.exists(), "auto-created DIR was not removed on EOF"
 
-        # 3. Full MCP session (discover before initialize -> tools/list -> local `control run` demo ->
-        # screenshot -> click/type -> clean EOF) PLUS a simultaneous second independent --mcp session.
+        # 3. Full MCP session + simultaneous second independent --mcp session + SF#17 stalled preview viewer on EOF!
         s1 = Path(parent) / "mcp-s1"
         s2 = Path(parent) / "mcp-s2"
-        s2.mkdir(mode=0o700)  # Pre-existing DIR must be preserved empty on exit!
+        s2.mkdir(mode=0o700)
         flags = ["--size", "640x480", *(["--xwayland"] if xwayland else [])]
         p1 = subprocess.Popen(
             [HERE / "start", s1, *flags, "--mcp", cua_abs, "--max-side", "320"],
@@ -885,7 +1612,9 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
             env=base_env,
         )
         guest_demo = None
+        stalled_viewer = None
         try:
+
             def rpc(proc, req_id, method, params=None):
                 msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
                 if req_id is not None:
@@ -899,7 +1628,6 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
                 assert line, f"EOF on {method}: {proc.stderr.read()}"
                 return json.loads(line)
 
-            # Preflight server/discover before initialize must return -32601 cleanly on pure JSON stdout.
             disc = rpc(p1, 1, "server/discover")
             assert disc["id"] == 1 and disc["error"]["code"] == -32601, disc
             init1 = rpc(
@@ -924,13 +1652,13 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
             assert {"screenshot", "click", "type_text", "computer_batch"} <= tools
             assert tools.isdisjoint({"hold_key", "left_mouse_down", "left_mouse_up", "pen_stroke"})
 
-            # Launch demo into s1 via local `control DIR run --` and drive it over p1's MCP stdio!
-            # Before launching demo, empty s1 must report 0 windows and append the empty-screen hint!
             assert json.loads(subprocess.check_output([HERE / "control", s1, "windows"], timeout=5)) == {"count": 0}
             empty_shot = rpc(p1, 90, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
             assert len(empty_shot["content"]) == 2, empty_shot
             assert empty_shot["content"][0]["type"] == "image"
             assert "No app windows on this private desktop yet." in empty_shot["content"][1]["text"]
+
+            s1_app_env = json.loads(subprocess.check_output([HERE / "control", s1, "app-env"], timeout=5))
 
             run_cmd = [HERE / "control", s1, "run", "--"]
             if xwayland:
@@ -952,20 +1680,30 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
             png = base64.b64decode(shot["content"][0]["data"])
             assert struct.unpack(">II", png[16:24]) == (320, 240)
 
-            # s2 must stay isolated (no focused window in s2).
             foc2 = rpc(p2, 2, "tools/call", {"name": "get_focused", "arguments": {}})["result"]
             assert "No focused window" in foc2["content"][0]["text"], foc2
 
+            # SF#17: Connect a preview viewer with minimal receive buffer that reads NOTHING,
+            # then close p1 stdin (EOF): supervisor must interrupt preview transfer, reap grim, and exit 0!
+            stalled_viewer = socket.socket(socket.AF_UNIX)
+            stalled_viewer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+            stalled_viewer.connect(str(s1 / "preview.sock"))
+            time.sleep(0.05)
+
+            t_eof = time.monotonic()
             p1.stdin.close()
             assert p1.wait(timeout=8) == 0
+            assert time.monotonic() - t_eof < 5.0
             assert p1.stdout.read() == "", "extra trailing stdout after MCP shutdown"
             assert not s1.exists(), "auto-created s1 should be removed after clean exit"
+            assert _session_grim_pids(s1_app_env["runtime"]) == [], "preview grim outlived supervisor!"
 
-            # Terminate p2 via SIGTERM: must exit 143 and leave pre-existing s2 empty (no sockets).
             p2.terminate()
             assert p2.wait(timeout=8) == 143
             assert s2.is_dir() and list(s2.iterdir()) == []
         finally:
+            if stalled_viewer is not None:
+                stalled_viewer.close()
             for proc in (p1, p2, guest_demo):
                 if proc is not None and proc.poll() is None:
                     proc.kill()
@@ -994,10 +1732,20 @@ def check_mcp_owner_mode(cua, base_env, xwayland):
             if p3.poll() is None:
                 p3.kill()
                 p3.wait()
-    print("Passed: --mcp owner mode, discover preflight, clean stdout, concurrent isolation and crash cleanup")
+    print("Passed: --mcp owner mode, stalled preview cleanup, concurrent isolation and crash cleanup")
+
 
 def check_chrome_pipe_probe(xwayland):
+    from chrome_probe import find_browser
+
     subprocess.run([sys.executable, HERE / "chrome_probe.py", "--self-test"], check=True, timeout=15)
+
+    # SF#11: Resolve and validate browser (including KMSCUA_TEST_CHROME) OUTSIDE the guest
+    # environment before `start` strips non-allowlisted vars, and forward explicit `--browser`!
+    browser = find_browser()
+    assert browser is not None, "no Chrome/Chromium binary available for --chrome smoke"
+    browser_abs = str(Path(browser).resolve())
+
     cua = os.environ.get("KMSCUA_TEST_CUA")
     launch_env = dict(
         os.environ,
@@ -1010,21 +1758,38 @@ def check_chrome_pipe_probe(xwayland):
         cmd = [HERE / "start", sdir, "--size", "960x720"]
         if xwayland:
             cmd.append("--xwayland")
-        cmd.extend(["--", sys.executable, HERE / "chrome_probe.py", "--session", sdir])
+        cmd.extend(
+            [
+                "--",
+                sys.executable,
+                HERE / "chrome_probe.py",
+                "--session",
+                sdir,
+                "--browser",
+                browser_abs,
+            ]
+        )
         if cua:
             cmd.extend(["--cua", str(Path(cua).resolve())])
-        out = subprocess.run(cmd, env=launch_env, capture_output=True, text=True, timeout=40)
-        assert out.returncode == 0, f"chrome_probe failed ({out.returncode}):\nstdout={out.stdout}\nstderr={out.stderr}"
-        summary = json.loads(out.stdout.strip().splitlines()[-1])
+        rc, out_text, err_text = _run_bounded_launcher(cmd, env=launch_env, timeout=40.0)
+        assert rc == 0, f"chrome_probe failed ({rc}):\nstdout={out_text}\nstderr={err_text}"
+        summary = json.loads(out_text.strip().splitlines()[-1])
         assert summary["ok"] is True and summary["clicked"]["isTrusted"] is True, summary
         assert summary["clicked"]["count"] == 1, summary
     print("Passed: zero-port Chrome CDP-pipe 2x rAF pacing and real private-desktop isTrusted click")
 
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")
+    parser = argparse.ArgumentParser(
+        description="Offline integration test. Only sends input to a freshly launched private desktop."
+    )
     parser.add_argument("--tablet", action="store_true", help="test the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="run the GTK fixture on private X11")
-    parser.add_argument("--chrome", action="store_true", help="run the opt-in zero-port Chrome CDP-pipe click probe")
+    parser.add_argument(
+        "--chrome",
+        action="store_true",
+        help="run the opt-in zero-port Chrome CDP-pipe click probe",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         test(Path(directory), args.tablet, args.xwayland)

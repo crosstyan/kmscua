@@ -38,6 +38,7 @@ from typing import Any, Callable
 
 SKIP_EXIT = 77
 MAX_FRAME_BYTES = 1 << 20  # 1 MiB cap per NUL-delimited CDP frame
+MAX_MCP_LINE_BYTES = 16 << 20
 DEFAULT_TIMEOUT_S = 20.0
 RAF_TIMEOUT_MS = 3000
 CLICK_VERIFY_TIMEOUT_S = 2.0
@@ -56,29 +57,144 @@ class ProbeError(RuntimeError):
     """Raised on any probe contract, protocol, or verification failure."""
 
 
+def _ensure_default_sigchld() -> None:
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+
 def _set_nonblocking(fd: int) -> None:
     flags = fcntl.fcntl(fd, fcntl.F_GETFL)
     fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
 
 
-def kill_group(proc: subprocess.Popen[Any]) -> None:
-    """Terminate and reap only the owned child process group."""
-    if proc.poll() is not None:
-        return
+def _waitid_no_reap(pid: int) -> tuple[str, int | None]:
+    """Inspect direct child `pid` via waitid(WNOWAIT) without reaping it.
+
+    Returns:
+      - ("live", None): child is still running
+      - ("zombie", code): child exited, still unreaped in kernel (PGID pinned!)
+      - ("lost", None): ChildProcessError (already reaped / not our child)
+    """
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        res = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return "lost", None
+    if res is None:
+        return "live", None
+    if res.si_code == os.CLD_EXITED:
+        return "zombie", res.si_status
+    return "zombie", 128 + res.si_status
+
+
+def _pgid_has_live_members(pgid: int, *, proc_root: Path = Path("/proc")) -> bool:
+    """Return True if any non-zombie task owned by current UID remains in process group `pgid`."""
+    uid = os.getuid()
+    want_pgrp = str(pgid).encode("ascii")
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return True
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pdir = proc_root / name
         try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=2.0)
-    except ProcessLookupError:
+            if os.stat(pdir).st_uid != uid:
+                continue
+            fd = os.open(pdir / "stat", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                raw = os.read(fd, 16384)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        idx = raw.rfind(b")")
+        if idx < 0:
+            continue
+        fields = raw[idx + 1 :].split()
+        if len(fields) >= 3 and fields[2] == want_pgrp and fields[0] != b"Z":
+            return True
+    return False
+
+
+def terminate_pinned_group(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_s: float = 1.0,
+    kill_wait_s: float = 2.0,
+    live_members_fn: Callable[[int], bool] = _pgid_has_live_members,
+) -> bool:
+    """Terminate and reap an owned process group while keeping the leader pinned
+    until group cleanup completes. Returns True iff every group member exited and
+    the leader was cleanly reaped."""
+    if proc.returncode is not None:
+        return not live_members_fn(proc.pid)
+
+    state, _ = _waitid_no_reap(proc.pid)
+    if state == "lost":
+        proc.returncode = 0
+        return False
+
+    pgid = proc.pid
+    if state == "live" or live_members_fn(pgid):
         try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
             pass
+        term_end = time.monotonic() + max(0.02, grace_s)
+        while time.monotonic() < term_end:
+            state, _ = _waitid_no_reap(pgid)
+            if state == "lost":
+                proc.returncode = 0
+                return False
+            if state == "zombie" and not live_members_fn(pgid):
+                break
+            time.sleep(0.02)
+
+    state, _ = _waitid_no_reap(pgid)
+    if state == "lost":
+        proc.returncode = 0
+        return False
+
+    if state == "live" or live_members_fn(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kill_end = time.monotonic() + max(0.05, kill_wait_s)
+        while time.monotonic() < kill_end:
+            state, _ = _waitid_no_reap(pgid)
+            if state == "lost":
+                proc.returncode = 0
+                return False
+            if state == "zombie" and not live_members_fn(pgid):
+                break
+            time.sleep(0.02)
+
+    state, _ = _waitid_no_reap(pgid)
+    if state != "zombie" or live_members_fn(pgid):
+        return False
+
+    try:
+        res = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG)
+    except ChildProcessError:
+        proc.returncode = 0
+        return False
+    if res is None:
+        return False
+    proc.returncode = res.si_status if res.si_code == os.CLD_EXITED else -res.si_status
+    return True
+
+
+def cleanup_profile_dir(profile_dir: Path, *, clean: bool) -> bool:
+    """Remove `profile_dir` only when browser group exit is confirmed."""
+    if not clean:
+        print(
+            f"chrome probe: retaining profile {profile_dir} because browser group exit was not confirmed",
+            file=sys.stderr,
+        )
+        return False
+    shutil.rmtree(profile_dir, ignore_errors=True)
+    return True
 
 
 def find_browser(
@@ -141,7 +257,6 @@ def build_chrome_argv(browser: str, profile_dir: str | Path, ozone: str) -> list
         "--disable-background-networking",
         "--no-first-run",
         "--no-default-browser-check",
-        "--password-store=basic",
         "--force-device-scale-factor=1",
         "--disable-features=WebAssemblyTrapHandler",
         "about:blank",
@@ -151,6 +266,8 @@ def build_chrome_argv(browser: str, profile_dir: str | Path, ozone: str) -> list
             raise ProbeError(f"forbidden TCP debug flag in argv: {flag}")
         if flag == "--no-sandbox":
             raise ProbeError("forbidden --no-sandbox flag in argv")
+        if flag == "--password-store" or flag.startswith("--password-store="):
+            raise ProbeError(f"forbidden --password-store flag in argv: {flag}")
     return argv
 
 
@@ -187,6 +304,7 @@ class CdpPipe:
         *,
         deadline: float | None = None,
     ) -> "CdpPipe":
+        _ensure_default_sigchld()
         log_file = tempfile.TemporaryFile()
         trampoline = ["sh", "-c", 'exec "$@" 3<&0 4>&1 </dev/null >/dev/null', "sh", *argv]
         try:
@@ -221,6 +339,18 @@ class CdpPipe:
         text = data.decode(errors="replace").strip()
         return text[-limit:] if len(text) > limit else text
 
+    def _wait_leader_zombie_no_reap(self, wait_s: float = 0.5) -> int | None:
+        if self.proc is None:
+            return None
+        end = time.monotonic() + wait_s
+        while True:
+            state, code = _waitid_no_reap(self.proc.pid)
+            if state == "zombie":
+                return code
+            if state == "lost" or time.monotonic() >= end:
+                return None
+            time.sleep(0.02)
+
     def _effective_deadline(self, timeout: float | None) -> float:
         if timeout is None:
             return self.deadline
@@ -243,11 +373,7 @@ class CdpPipe:
             except BlockingIOError:
                 continue
             except OSError as exc:
-                if self.proc is not None and self.proc.poll() is None:
-                    try:
-                        self.proc.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        pass
+                self._wait_leader_zombie_no_reap(0.5)
                 tail = self.stderr_tail()
                 suffix = f"\nbrowser stderr:\n{tail}" if tail else ""
                 raise ProbeError(f"CDP write failed: {exc}{suffix}") from exc
@@ -295,12 +421,7 @@ class CdpPipe:
                     continue
                 raise ProbeError(f"CDP read failed: {exc}") from exc
             if not chunk:
-                if self.proc is not None and self.proc.poll() is None:
-                    try:
-                        self.proc.wait(timeout=0.5)
-                    except subprocess.TimeoutExpired:
-                        pass
-                rc = self.proc.poll() if self.proc is not None else None
+                rc = self._wait_leader_zombie_no_reap(0.5)
                 tail = self.stderr_tail()
                 suffix = f"\nbrowser stderr:\n{tail}" if tail else ""
                 raise ProbeError(f"browser exited (rc={rc}) before CDP reply{suffix}")
@@ -383,21 +504,29 @@ class CdpPipe:
                         pass
                     setattr(self, attr, None)
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        clean = True
         try:
-            if self.proc is not None and self.proc.poll() is None and self._w_fd is not None:
-                try:
-                    self.call("Browser.close", browser_level=True, timeout=BROWSER_CLOSE_TIMEOUT_S)
-                except ProbeError:
-                    pass
+            if self.proc is not None and self._w_fd is not None:
+                state, _ = _waitid_no_reap(self.proc.pid)
+                if state == "live":
+                    try:
+                        self.call(
+                            "Browser.close",
+                            browser_level=True,
+                            timeout=BROWSER_CLOSE_TIMEOUT_S,
+                        )
+                    except ProbeError:
+                        pass
             self._close_pipes()
             if self.proc is not None:
-                if self.proc.poll() is None:
-                    try:
-                        self.proc.wait(timeout=BROWSER_CLOSE_TIMEOUT_S)
-                    except subprocess.TimeoutExpired:
-                        pass
-                kill_group(self.proc)
+                wait_end = time.monotonic() + 1.0
+                while time.monotonic() < wait_end:
+                    st, _ = _waitid_no_reap(self.proc.pid)
+                    if st != "live" and not _pgid_has_live_members(self.proc.pid):
+                        break
+                    time.sleep(0.02)
+                clean = terminate_pinned_group(self.proc)
         finally:
             self._close_pipes()
             if self._log_file is not None:
@@ -406,55 +535,130 @@ class CdpPipe:
                 except OSError:
                     pass
                 self._log_file = None
+        return clean
 
 
 class CuaMcpClient:
-    """Minimal stdio JSON-RPC client for `cua --private DIR mcp`."""
+    """Minimal non-blocking stdio JSON-RPC client for `cua --private DIR mcp`."""
 
     def __init__(self, cua_path: str, session_dir: Path, deadline: float):
+        _ensure_default_sigchld()
         self.deadline = deadline
-        self.proc = subprocess.Popen(
-            [cua_path, "--private", str(session_dir), "mcp"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        self._err_file: Any = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(
+                [cua_path, "--private", str(session_dir), "mcp"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._err_file,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self._err_file.close()
+            self._err_file = None
+            raise ProbeError(f"failed to launch cua mcp: {exc}") from exc
+
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._r_fd = self.proc.stdout.fileno()
+        self._w_fd = self.proc.stdin.fileno()
+        _set_nonblocking(self._r_fd)
+        _set_nonblocking(self._w_fd)
+        self._buf = bytearray()
         self._ids = count(1)
-        self._rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "kmscua-chrome-probe", "version": "1"},
-            },
-            next(self._ids),
-        )
-        self._rpc("notifications/initialized", {})
+        try:
+            self._rpc(
+                "initialize",
+                {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "kmscua-chrome-probe", "version": "1"},
+                },
+                next(self._ids),
+            )
+            self._rpc("notifications/initialized", {})
+        except BaseException:
+            self.close()
+            raise
+
+    def _stderr_tail(self, limit: int = 2000) -> str:
+        if self._err_file is None:
+            return ""
+        try:
+            self._err_file.seek(0)
+            raw = self._err_file.read()
+        except OSError:
+            return ""
+        text = raw.decode(errors="replace").strip()
+        return text[-limit:] if len(text) > limit else text
+
+    def _write_all(self, payload: bytes) -> None:
+        view = memoryview(payload)
+        sent = 0
+        while sent < len(view):
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise ProbeError("cua mcp write timed out")
+            _, writable, _ = select.select([], [self._w_fd], [], left)
+            if not writable:
+                raise ProbeError("cua mcp write timed out")
+            try:
+                n = os.write(self._w_fd, view[sent:])
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                raise ProbeError(f"cua mcp write failed: {exc}") from exc
+            if n <= 0:
+                raise ProbeError("cua mcp stdin closed unexpectedly")
+            sent += n
+
+    def _read_line(self, method: str) -> bytes:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl])
+                del self._buf[: nl + 1]
+                return line
+            if len(self._buf) > MAX_MCP_LINE_BYTES:
+                raise ProbeError(f"cua mcp reply exceeded {MAX_MCP_LINE_BYTES} bytes on {method}")
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise ProbeError(f"cua mcp timed out waiting for {method}")
+            readable, _, _ = select.select([self._r_fd], [], [], left)
+            if not readable:
+                raise ProbeError(f"cua mcp timed out waiting for {method}")
+            try:
+                chunk = os.read(self._r_fd, min(65536, MAX_MCP_LINE_BYTES + 1 - len(self._buf)))
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise ProbeError(f"cua mcp read failed on {method}: {exc}") from exc
+            if not chunk:
+                err = self._stderr_tail()
+                raise ProbeError(f"cua mcp exited on {method}: {err}")
+            self._buf.extend(chunk)
 
     def _rpc(self, method: str, params: dict[str, Any], ident: int | None = None) -> Any:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
         req: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
         if ident is not None:
             req["id"] = ident
-        try:
-            self.proc.stdin.write(json.dumps(req) + "\n")
-            self.proc.stdin.flush()
-        except OSError as exc:
-            raise ProbeError(f"cua mcp write failed on {method}: {exc}") from exc
+        self._write_all(json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n")
         if ident is None:
             return None
-        left = self.deadline - time.monotonic()
-        if left <= 0 or not select.select([self.proc.stdout], [], [], left)[0]:
-            raise ProbeError(f"cua mcp timed out waiting for {method}")
-        line = self.proc.stdout.readline()
-        if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise ProbeError(f"cua mcp exited on {method}: {err.strip()}")
-        resp = json.loads(line)
-        if "error" in resp:
-            raise ProbeError(f"cua mcp error on {method}: {resp['error']}")
-        return resp["result"]
+        while True:
+            raw_line = self._read_line(method)
+            if not raw_line.strip():
+                continue
+            try:
+                resp = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ProbeError(f"malformed cua mcp JSON on {method}: {exc}") from exc
+            if resp.get("id") != ident:
+                continue
+            if "error" in resp:
+                raise ProbeError(f"cua mcp error on {method}: {resp['error']}")
+            return resp["result"]
 
     def call_tool(self, name: str, **arguments: Any) -> dict[str, Any]:
         res = self._rpc("tools/call", {"name": name, "arguments": arguments}, next(self._ids))
@@ -464,24 +668,30 @@ class CuaMcpClient:
 
     def close(self) -> None:
         try:
-            if self.proc.stdin:
+            if self.proc.stdin is not None:
                 try:
                     self.proc.stdin.close()
                 except OSError:
                     pass
-            if self.proc.poll() is None:
-                try:
-                    self.proc.wait(timeout=4.0)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=2.0)
+            wait_end = time.monotonic() + 2.0
+            while time.monotonic() < wait_end:
+                st, _ = _waitid_no_reap(self.proc.pid)
+                if st != "live" and not _pgid_has_live_members(self.proc.pid):
+                    break
+                time.sleep(0.02)
+            terminate_pinned_group(self.proc, grace_s=1.0, kill_wait_s=1.5)
         finally:
-            for s in (self.proc.stdout, self.proc.stderr):
-                if s is not None:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
+            if self.proc.stdout is not None:
+                try:
+                    self.proc.stdout.close()
+                except OSError:
+                    pass
+            if self._err_file is not None:
+                try:
+                    self._err_file.close()
+                except OSError:
+                    pass
+                self._err_file = None
 
 
 def _run_control(control_path: Path, session_dir: Path, *args: str, timeout: float = 5.0) -> bytes:
@@ -574,6 +784,8 @@ def verify_focus_matches(
 ) -> dict[str, Any] | str:
     last: dict[str, Any] | str = ""
     while True:
+        if time.monotonic() >= deadline:
+            raise ProbeError(f"wrong focus: expected title containing {expected_title!r}, got {last!r}")
         last = fetch_focus()
         if isinstance(last, dict):
             title = str(last.get("title") or "")
@@ -632,6 +844,7 @@ def run_probe(
 
     cdp: CdpPipe | None = None
     mcp: CuaMcpClient | None = None
+    browser_clean = True
     try:
         argv = build_chrome_argv(browser, profile_dir, ozone)
         cdp = CdpPipe.launch(argv, dict(os.environ), deadline=deadline)
@@ -648,7 +861,11 @@ def run_probe(
         attached = cdp.call("Target.attachToTarget", browser_level=True, targetId=target_id, flatten=True)
         cdp.session_id = attached["sessionId"]
 
-        raf = cdp.evaluate(_setup_probe_page_js(probe_title), await_promise=True)
+        raf = cdp.evaluate(
+            _setup_probe_page_js(probe_title),
+            await_promise=True,
+            timeout=max(0.1, min(RAF_TIMEOUT_MS / 1000.0 + 2.0, deadline - time.monotonic())),
+        )
         verify_raf_result(raf)
 
         focus_deadline = min(deadline, time.monotonic() + FOCUS_TIMEOUT_S)
@@ -702,12 +919,18 @@ def run_probe(
                 timeout=deadline - time.monotonic(),
             )
 
-        # Read DOM click state via CDP within 2s (single click, never retried).
+        # Read DOM click state via CDP within 2s (single click, never retried), passing remaining budget.
         verify_deadline = min(deadline, time.monotonic() + CLICK_VERIFY_TIMEOUT_S)
         last_state: tuple[Any, Any] = (None, None)
         clicked: dict[str, Any] | None = None
         while True:
-            state = cdp.evaluate("({ probe: window.__probe, clicked: window.__clicked })")
+            rem = verify_deadline - time.monotonic()
+            if rem <= 0:
+                verify_click_state(*last_state)
+            state = cdp.evaluate(
+                "({ probe: window.__probe, clicked: window.__clicked })",
+                timeout=rem,
+            )
             probe_val = state.get("probe") if isinstance(state, dict) else None
             clicked_val = state.get("clicked") if isinstance(state, dict) else None
             last_state = (probe_val, clicked_val)
@@ -716,7 +939,7 @@ def run_probe(
                 break
             if time.monotonic() >= verify_deadline:
                 verify_click_state(*last_state)
-            time.sleep(0.05)
+            time.sleep(min(0.05, max(0.005, verify_deadline - time.monotonic())))
 
         if mcp is not None:
             focused_after = verify_focus_matches(
@@ -748,20 +971,24 @@ def run_probe(
         if mcp is not None:
             mcp.close()
         if cdp is not None:
-            cdp.close()
-        shutil.rmtree(profile_dir, ignore_errors=True)
+            browser_clean = cdp.close()
+        cleanup_profile_dir(profile_dir, clean=browser_clean)
+        if not browser_clean and sys.exc_info()[0] is None:
+            raise ProbeError("browser process group did not terminate cleanly")
 
 
 class ChromeProbeUnitTests(unittest.TestCase):
-    def test_argv_excludes_remote_debugging_port_and_no_sandbox(self) -> None:
+    def test_argv_excludes_remote_debugging_port_no_sandbox_and_password_store(self) -> None:
         for ozone in ("wayland", "x11"):
             argv = build_chrome_argv("/usr/bin/google-chrome-stable", "/tmp/probe-prof", ozone)
             self.assertIn("--remote-debugging-pipe", argv)
             self.assertIn("--user-data-dir=/tmp/probe-prof", argv)
             self.assertIn(f"--ozone-platform={ozone}", argv)
             self.assertIn("--disable-features=WebAssemblyTrapHandler", argv)
+            self.assertNotIn("--password-store=basic", argv)
             for arg in argv:
                 self.assertFalse(arg.startswith("--remote-debugging-port"), arg)
+                self.assertFalse(arg.startswith("--password-store"), arg)
                 self.assertNotEqual(arg, "--no-sandbox")
         with self.assertRaises(ProbeError):
             build_chrome_argv("/usr/bin/chrome", "relative/profile", "wayland")
@@ -772,6 +999,14 @@ class ChromeProbeUnitTests(unittest.TestCase):
             find_browser(env={"KMSCUA_TEST_CHROME": "relative-chrome"})
         with self.assertRaises(ProbeError):
             find_browser(explicit="/nonexistent-kmscua-chrome")
+        # Invalid KMSCUA_TEST_CHROME must fail closed even when PATH has a valid browser candidate!
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "google-chrome-stable"
+            stub.write_text("#!/bin/sh\nexit 0\n")
+            stub.chmod(0o755)
+            self.assertEqual(find_browser(env={"PATH": td}), str(stub))
+            with self.assertRaises(ProbeError):
+                find_browser(env={"PATH": td, "KMSCUA_TEST_CHROME": "/nonexistent-override-chrome"})
 
     def test_split_coalesced_replies_and_events_and_session_match(self) -> None:
         c2s_r, c2s_w = os.pipe()
@@ -779,7 +1014,6 @@ class ChromeProbeUnitTests(unittest.TestCase):
         cdp = CdpPipe(s2c_r, c2s_w, deadline=time.monotonic() + 5.0)
         try:
             cdp.session_id = "sess-A"
-            # Deliver split mid-frame across two writes, plus coalesced frames for id=1 & id=2
             payload = (
                 b'{"method":"Page.loadEventFired","params":{}}\0'
                 b'{"id":1,"sessionId":"sess-OTHER","result":{"wrong":true}}\0'
@@ -827,7 +1061,6 @@ class ChromeProbeUnitTests(unittest.TestCase):
         c2s_r, c2s_w = os.pipe()
         s2c_r, s2c_w = os.pipe()
         _set_nonblocking(c2s_w)
-        # Fill pipe buffer so next write would block forever without select deadline
         while True:
             try:
                 os.write(c2s_w, b"A" * 4096)
@@ -853,6 +1086,80 @@ class ChromeProbeUnitTests(unittest.TestCase):
                     cdp.call("Browser.getVersion", browser_level=True)
             finally:
                 cdp.close()
+
+    def test_cua_mcp_partial_line_and_undrained_stderr_times_out_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "mcp.pid"
+            fake_cua = Path(td) / "fake-cua"
+            fake_cua.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "sys.stderr.write('E' * 262144)\n"
+                "sys.stderr.flush()\n"
+                "sys.stdout.write('{\"jsonrpc\":\"2.0\"')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(30)\n"
+            )
+            fake_cua.chmod(0o755)
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(ProbeError, "timed out"):
+                CuaMcpClient(str(fake_cua), Path(td), deadline=t0 + 0.25)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertTrue(pid_file.is_file())
+            spawned_pid = int(pid_file.read_text().strip())
+            self.assertFalse(Path(f"/proc/{spawned_pid}").exists())
+
+    def test_leader_exits_ahead_of_term_resistant_child_and_profile_retention(self) -> None:
+        _ensure_default_sigchld()
+        with tempfile.TemporaryDirectory() as td:
+            prof = Path(td) / "profile"
+            prof.mkdir()
+            (prof / "Cookies").write_text("in-use")
+            child_pid_file = Path(td) / "child.pid"
+            script = (
+                "import os, signal, time\n"
+                "pid = os.fork()\n"
+                "if pid > 0:\n"
+                "    os._exit(0)\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"open({str(child_pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script],
+                start_new_session=True,
+            )
+            try:
+                until = time.monotonic() + 3.0
+                while not child_pid_file.is_file() or not child_pid_file.read_text().strip():
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(0.01)
+                child_pid = int(child_pid_file.read_text().strip())
+                # Wait until leader is already a zombie while resistant child stays alive in pgid.
+                while _waitid_no_reap(proc.pid)[0] != "zombie":
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(0.01)
+                self.assertTrue(Path(f"/proc/{child_pid}").exists())
+
+                # Uncertain exit retains profile directory untouched.
+                self.assertFalse(cleanup_profile_dir(prof, clean=False))
+                self.assertTrue((prof / "Cookies").is_file())
+
+                # Pinned group cleanup kills the resistant child before reaping the zombie leader!
+                clean = terminate_pinned_group(proc, grace_s=0.1, kill_wait_s=1.0)
+                self.assertTrue(clean)
+                self.assertFalse(Path(f"/proc/{child_pid}").exists())
+                self.assertIsNotNone(proc.returncode)
+                self.assertTrue(cleanup_profile_dir(prof, clean=clean))
+                self.assertFalse(prof.exists())
+            finally:
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=1.0)
 
     def test_no_raf_fails(self) -> None:
         with self.assertRaisesRegex(ProbeError, "animation frame"):

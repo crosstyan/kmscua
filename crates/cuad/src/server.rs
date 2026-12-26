@@ -640,8 +640,19 @@ fn stream_only_peer_acl_allows_read_and_stream_but_rejects_control() {
 
     let (probe, _) = UnixStream::pair().unwrap();
     let uid = rustix::net::sockopt::socket_peercred(&probe).unwrap().uid.as_raw();
-    let live = PeerPolicy { control_uid: None, stream_uid: None, stream_only_uid: Some(uid) };
+    let distinct_owner =
+        PeerPolicy { control_uid: Some(uid.wrapping_add(1)), stream_uid: None, stream_only_uid: Some(uid) };
     let mut dispatched = 0usize;
+    for denied_req in [
+        Request::Click { x: 0, y: 0, button: kmscua::Button::Left, count: 1, modifiers: vec![] },
+        Request::PointerMove { x: 4, y: 8 },
+    ] {
+        let denied = run_boundary(distinct_owner, &denied_req, &mut dispatched);
+        assert!(!denied.ok && denied.error.unwrap().contains("restricted"));
+    }
+    assert_eq!(dispatched, 0, "denied input from dedicated viewer UID must not reach dispatch");
+
+    let live = PeerPolicy { control_uid: None, stream_uid: None, stream_only_uid: Some(uid) };
     let denied = run_boundary(
         live,
         &Request::Click { x: 0, y: 0, button: kmscua::Button::Left, count: 1, modifiers: vec![] },
@@ -650,9 +661,16 @@ fn stream_only_peer_acl_allows_read_and_stream_but_rejects_control() {
     assert!(!denied.ok && denied.error.unwrap().contains("restricted"));
     assert_eq!(dispatched, 0, "denied click must not reach dispatch");
 
-    let allowed = run_boundary(live, &Request::Ping, &mut dispatched);
+    let allowed = run_boundary(distinct_owner, &Request::Ping, &mut dispatched);
     assert!(allowed.ok);
     assert_eq!(dispatched, 1);
+
+    // Same-UID exception through the real SO_PEERCRED boundary: when stream_only_uid == control_uid,
+    // the configured control owner retains input access.
+    let shared_owner = PeerPolicy { control_uid: Some(uid), stream_uid: None, stream_only_uid: Some(uid) };
+    let owner_input = run_boundary(shared_owner, &Request::PointerMove { x: 4, y: 8 }, &mut dispatched);
+    assert!(owner_input.ok);
+    assert_eq!(dispatched, 2);
 }
 
 fn handle_connection_gated(

@@ -1,9 +1,10 @@
 import errno
 import fcntl
+import json
 import os
 import re
 import secrets
-import shutil
+import select
 import signal
 import socket
 import stat
@@ -20,13 +21,26 @@ MAX_APP_ENV_BYTES = 4096
 MAX_XDG_RUNTIME_BASE = MAX_UNIX_PATH - len("/cua-12345678/sway-ipc.4294967295.4194304.sock")
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 APP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+SCOPE_TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
 DISPLAY_RE = re.compile(r"^:[0-9]+$")
 MEM_SIZE_RE = re.compile(r"^([1-9][0-9]*)([MG])$")
 MAX_MEM_LIMIT_BYTES = 1024 << 30
 O_PATH = getattr(os, "O_PATH", 0o10000000)
 PEERCRED_STRUCT = struct.Struct("3i")
+SWAY_IPC_HEADER = struct.Struct("=6sII")
+
+VALID_SWAY_NODE_TYPES = frozenset(
+    {"root", "output", "workspace", "con", "floating_con", "dockarea"}
+)
+REQUIRED_APP_ENV_KEYS = frozenset(
+    {"v", "id", "runtime", "home", "wayland", "sway", "dbus", "display", "scope"}
+)
 
 GUEST_BASE_ENV = ("PATH", "USER", "LANG", "LC_ALL", "TZ")
+
+
+def ensure_default_sigchld() -> None:
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
 
 def check_unix_path(path: Path) -> bytes:
@@ -73,6 +87,72 @@ def validate_ancestors(path: Path, uid: int, *, allow_missing_leaf: bool = False
                 raise ValueError(f"writable non-sticky ancestor refused: {current}")
 
 
+def _rmtree_fd(dir_fd: int) -> None:
+    """Recursively remove all contents inside an open directory FD without following symlinks."""
+    try:
+        os.fchmod(dir_fd, 0o700)
+    except OSError:
+        pass
+    dup_fd = os.dup(dir_fd)
+    with os.scandir(dup_fd) as it:
+        for entry in it:
+            name = entry.name
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    _rmtree_fd(child_fd)
+                finally:
+                    os.close(child_fd)
+                try:
+                    os.rmdir(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            else:
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+
+
+def _rmdir_if_same_leaf(path: Path, dev: int, ino: int) -> bool:
+    """Remove empty leaf directory `path` only if its parent entry still names `(dev, ino)`."""
+    uid = os.getuid()
+    try:
+        validate_ancestors(path, uid, allow_missing_leaf=True)
+    except (OSError, ValueError):
+        return False
+    try:
+        parent_fd = os.open(
+            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except OSError:
+        return False
+    try:
+        try:
+            st = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino):
+            return False
+        try:
+            os.rmdir(path.name, dir_fd=parent_fd)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+    finally:
+        os.close(parent_fd)
+
+
 @dataclass
 class OwnedDir:
     path: Path
@@ -94,16 +174,26 @@ class OwnedDir:
             fd, self.fd = self.fd, -1
             os.close(fd)
 
-    def remove_tree_if_same(self) -> None:
+    def remove_tree_if_same(self, *, _before_walk=None) -> None:
         try:
+            if self.fd < 0:
+                return
             if not self.matches_path():
-                if self.path.exists():
+                if os.path.lexists(self.path):
                     print(
                         f"private desktop: leaving replaced runtime path untouched: {self.path}",
                         file=sys.stderr,
                     )
                 return
-            shutil.rmtree(self.path)
+            if _before_walk is not None:
+                _before_walk()
+            _rmtree_fd(self.fd)
+            if not _rmdir_if_same_leaf(self.path, self.dev, self.ino):
+                if os.path.lexists(self.path):
+                    print(
+                        f"private desktop: leaving replaced runtime path untouched: {self.path}",
+                        file=sys.stderr,
+                    )
         except FileNotFoundError:
             pass
         finally:
@@ -111,11 +201,8 @@ class OwnedDir:
 
     def remove_empty_if_created(self) -> None:
         try:
-            if self.created and self.matches_path():
-                try:
-                    os.rmdir(self.path)
-                except OSError:
-                    pass
+            if self.created and self.locked and self.fd >= 0:
+                _rmdir_if_same_leaf(self.path, self.dev, self.ino)
         finally:
             self.close()
 
@@ -126,7 +213,10 @@ def open_session_dir(
     create: bool = False,
     lock: bool = False,
     check_sockets: bool = True,
+    _before_lock=None,
 ) -> OwnedDir:
+    if create and not lock:
+        raise ValueError("create=True requires lock=True")
     uid = os.getuid()
     if create or lock:
         os.umask(0o077)
@@ -136,7 +226,7 @@ def open_session_dir(
         check_unix_path(path / "preview.sock")
     validate_ancestors(path, uid, allow_missing_leaf=create)
     created = False
-    if create and not os.path.lexists(path):
+    if create:
         try:
             os.mkdir(path, 0o700)
             created = True
@@ -146,26 +236,36 @@ def open_session_dir(
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
         raise ValueError(f"cannot open session directory {path}: {error}") from error
+    have_lock = False
+    st = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
             raise ValueError("session directory must be owned by you with mode 0700")
-        lst = os.lstat(path)
-        if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
-            raise ValueError("session directory changed during open")
+        if _before_lock is not None:
+            _before_lock()
         if lock:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                have_lock = True
             except BlockingIOError as error:
                 raise RuntimeError(f"session directory already in use: {path}") from error
-        return OwnedDir(path=path, fd=fd, dev=st.st_dev, ino=st.st_ino, created=created, locked=lock)
+        lst = os.lstat(path)
+        if (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError("session directory changed during open")
+        return OwnedDir(
+            path=path,
+            fd=fd,
+            dev=st.st_dev,
+            ino=st.st_ino,
+            created=created and have_lock,
+            locked=have_lock,
+        )
     except BaseException:
+        # Never remove a directory unless we both created it AND acquired its exclusive lock.
+        if created and have_lock and st is not None:
+            _rmdir_if_same_leaf(path, st.st_dev, st.st_ino)
         os.close(fd)
-        if created:
-            try:
-                os.rmdir(path)
-            except OSError:
-                pass
         raise
 
 
@@ -174,17 +274,19 @@ def _allocate_locked_tempdir(base: Path, prefix: str) -> OwnedDir:
     os.umask(0o077)
     validate_ancestors(base, uid, allow_missing_leaf=False)
     created_path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(base)))
-    text = str(created_path)
-    if not SAFE_PATH_RE.fullmatch(text) or ".." in created_path.parts:
-        shutil.rmtree(created_path, ignore_errors=True)
-        raise ValueError(f"unsafe generated runtime path: {created_path}")
     fd = os.open(created_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    have_lock = False
+    st = None
     try:
         os.fchmod(fd, 0o700)
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077):
             raise RuntimeError(f"generated directory has unexpected ownership/mode: {created_path}")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        have_lock = True
+        text = str(created_path)
+        if not SAFE_PATH_RE.fullmatch(text) or ".." in created_path.parts:
+            raise ValueError(f"unsafe generated runtime path: {created_path}")
         return OwnedDir(
             path=created_path,
             fd=fd,
@@ -194,8 +296,10 @@ def _allocate_locked_tempdir(base: Path, prefix: str) -> OwnedDir:
             locked=True,
         )
     except BaseException:
+        if have_lock and st is not None:
+            _rmtree_fd(fd)
+            _rmdir_if_same_leaf(created_path, st.st_dev, st.st_ino)
         os.close(fd)
-        shutil.rmtree(created_path, ignore_errors=True)
         raise
 
 
@@ -324,41 +428,28 @@ class PinnedSocket:
             raise
 
 
-def _clear_stale_socket(owner_dir: OwnedDir, name: str, uid: int) -> None:
-    try:
-        st = os.stat(name, dir_fd=owner_dir.fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
-        raise RuntimeError(f"refusing to overwrite existing entry: {owner_dir.path / name}")
-    probe = socket.socket(socket.AF_UNIX)
-    probe.setblocking(False)
-    try:
-        probe.connect(str(owner_dir.path / name))
-    except ConnectionRefusedError:
-        pass
-    except BlockingIOError as error:
-        raise RuntimeError(f"socket already in use: {owner_dir.path / name}") from error
-    except OSError as error:
-        raise RuntimeError(f"cannot replace socket {owner_dir.path / name}: {error}") from error
-    else:
-        raise RuntimeError(f"socket already in use: {owner_dir.path / name}")
-    finally:
-        probe.close()
-    cur = os.stat(name, dir_fd=owner_dir.fd, follow_symlinks=False)
-    if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
-        raise RuntimeError(f"socket changed during startup check: {owner_dir.path / name}")
-    os.unlink(name, dir_fd=owner_dir.fd)
-
-
 def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, PinnedSocket]:
     uid = os.getuid()
     full_path = owner_dir.path / name
     check_unix_path(full_path)
-    _clear_stale_socket(owner_dir, name, uid)
+    try:
+        os.stat(name, dir_fd=owner_dir.fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise RuntimeError(
+            f"refusing existing entry at {full_path}; choose a fresh session directory"
+        )
     listener = socket.socket(socket.AF_UNIX)
     try:
-        listener.bind(str(full_path))
+        try:
+            listener.bind(str(full_path))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                raise RuntimeError(
+                    f"refusing existing entry at {full_path}; choose a fresh session directory"
+                ) from error
+            raise
         os.chmod(name, 0o600, dir_fd=owner_dir.fd, follow_symlinks=False)
         pin_fd = os.open(name, O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=owner_dir.fd)
         try:
@@ -402,6 +493,91 @@ def open_pinned_socket(owner_dir: OwnedDir, name: str) -> PinnedSocket:
         ino=st.st_ino,
         uid=uid,
     )
+
+
+def _sendall_until(sock: socket.socket, payload: bytes, deadline: float) -> None:
+    view = memoryview(payload)
+    sent = 0
+    while sent < len(view):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Sway IPC write timed out")
+        _, writable, _ = select.select([], [sock], [], left)
+        if not writable:
+            raise TimeoutError("Sway IPC write timed out")
+        try:
+            n = sock.send(view[sent:])
+        except BlockingIOError:
+            continue
+        if n <= 0:
+            raise RuntimeError("Sway IPC socket closed during write")
+        sent += n
+
+
+def _recv_exact_until(sock: socket.socket, size: int, deadline: float) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Sway IPC read timed out")
+        readable, _, _ = select.select([sock], [], [], left)
+        if not readable:
+            raise TimeoutError("Sway IPC read timed out")
+        try:
+            chunk = sock.recv(min(65536, size - len(buf)))
+        except BlockingIOError:
+            continue
+        if not chunk:
+            raise RuntimeError("Sway IPC closed before full reply")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def query_sway(
+    swaysock: str,
+    kind: str,
+    *,
+    deadline: float | None = None,
+    timeout: float = 2.0,
+):
+    opcode = {"get_outputs": 3, "get_tree": 4}[kind]
+    eff_deadline = (time.monotonic() + timeout) if deadline is None else deadline
+    with socket.socket(socket.AF_UNIX) as ipc:
+        left = eff_deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Sway IPC connect timed out")
+        ipc.settimeout(left)
+        ipc.connect(swaysock)
+        ipc.setblocking(False)
+        _sendall_until(ipc, SWAY_IPC_HEADER.pack(b"i3-ipc", 0, opcode), eff_deadline)
+        raw_hdr = _recv_exact_until(ipc, SWAY_IPC_HEADER.size, eff_deadline)
+        magic, size, reply = SWAY_IPC_HEADER.unpack(raw_hdr)
+        if magic != b"i3-ipc" or reply != opcode or size > (8 << 20):
+            raise RuntimeError("invalid Sway reply")
+        raw_body = _recv_exact_until(ipc, size, eff_deadline)
+        return json.loads(raw_body)
+
+
+def check_geometry(
+    swaysock: str,
+    width: int,
+    height: int,
+    *,
+    deadline: float | None = None,
+) -> None:
+    outputs = query_sway(swaysock, "get_outputs", deadline=deadline)
+    rect = {"x": 0, "y": 0, "width": width, "height": height}
+    if (
+        not isinstance(outputs, list)
+        or len(outputs) != 1
+        or not isinstance(outputs[0], dict)
+        or outputs[0].get("name") != "HEADLESS-1"
+        or not outputs[0].get("active", True)
+        or outputs[0].get("rect") != rect
+        or outputs[0].get("scale") != 1
+        or outputs[0].get("transform") != "normal"
+    ):
+        raise RuntimeError("unexpected private output geometry")
 
 
 def build_guest_env(
@@ -456,7 +632,7 @@ def new_app_id() -> str:
 
 
 def count_sway_windows(tree: object) -> int:
-    if not isinstance(tree, dict):
+    if not isinstance(tree, dict) or tree.get("type") != "root" or not isinstance(tree.get("nodes"), list):
         raise RuntimeError("invalid Sway tree root")
     stack: list[object] = [tree]
     seen_ids: set[int] = set()
@@ -465,29 +641,51 @@ def count_sway_windows(tree: object) -> int:
         node = stack.pop()
         if not isinstance(node, dict):
             raise RuntimeError("invalid Sway tree node")
+        ntype = node.get("type")
+        if not isinstance(ntype, str) or ntype not in VALID_SWAY_NODE_TYPES:
+            raise RuntimeError(f"invalid Sway node type: {ntype!r}")
         nodes = node.get("nodes", [])
         floating = node.get("floating_nodes", [])
         if not isinstance(nodes, list) or not isinstance(floating, list):
             raise RuntimeError("invalid Sway tree children")
-        ntype = node.get("type")
+
+        nid = node.get("id")
+        if nid is not None and type(nid) is not int:
+            raise RuntimeError("invalid Sway node id")
+
+        pid = node.get("pid")
+        if pid is not None and (type(pid) is not int or pid <= 0):
+            raise RuntimeError("invalid Sway node pid")
+        has_pid = pid is not None
+
+        app_id = node.get("app_id")
+        if app_id is not None and not isinstance(app_id, str):
+            raise RuntimeError("invalid Sway node app_id")
+        has_app_id = isinstance(app_id, str) and len(app_id) > 0
+
+        shell = node.get("shell")
+        if shell is not None and (not isinstance(shell, str) or len(shell) == 0):
+            raise RuntimeError("invalid Sway node shell")
+        has_shell = shell is not None
+
+        win_id = node.get("window")
+        if win_id is not None and (type(win_id) is not int or win_id <= 0):
+            raise RuntimeError("invalid Sway node window")
+        has_x11_win = win_id is not None
+
+        has_client_indicator = has_pid or has_app_id or has_shell or has_x11_win
         if ntype in ("con", "floating_con"):
-            pid = node.get("pid")
-            has_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-            app_id = node.get("app_id")
-            has_app_id = isinstance(app_id, str) and len(app_id) > 0
-            shell = node.get("shell")
-            has_shell = isinstance(shell, str) and len(shell) > 0
-            win_id = node.get("window")
-            has_x11_win = isinstance(win_id, int) and not isinstance(win_id, bool) and win_id > 0
-            if has_pid or has_app_id or has_shell or has_x11_win:
-                nid = node.get("id")
-                if isinstance(nid, int) and not isinstance(nid, bool):
+            if has_client_indicator:
+                if nid is not None:
                     if nid not in seen_ids:
                         seen_ids.add(nid)
                         count += 1
                 else:
                     count += 1
                 continue
+        elif has_client_indicator:
+            raise RuntimeError(f"unexpected client indicator on Sway {ntype} node")
+
         stack.extend(nodes)
         stack.extend(floating)
     return count
@@ -524,40 +722,40 @@ def _validate_socket_basename(runtime_dir: OwnedDir, value: object, field: str, 
 
 
 def validate_app_env(raw: bytes) -> dict:
-    import json
-
     if not raw or len(raw) > MAX_APP_ENV_BYTES:
         raise ValueError("invalid or oversized app-env response")
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f"malformed app-env JSON: {error}") from error
-    if not isinstance(data, dict) or data.get("v") != 1:
+    if not isinstance(data, dict) or type(data.get("v")) is not int or data["v"] != 1:
         raise ValueError("unsupported app-env version")
-    app_id = data.get("id")
+    missing = REQUIRED_APP_ENV_KEYS - data.keys()
+    if missing:
+        raise ValueError(f"incomplete app-env response missing keys: {sorted(missing)}")
+
+    app_id = data["id"]
     if not isinstance(app_id, str) or not APP_ID_RE.fullmatch(app_id):
         raise ValueError("invalid app-env id")
 
     uid = os.getuid()
-    runtime_path = _validate_private_dir_field(data.get("runtime"), "runtime", uid)
-    home_raw = data.get("home", data.get("runtime"))
-    home_path = _validate_private_dir_field(home_raw, "home", uid)
+    runtime_path = _validate_private_dir_field(data["runtime"], "runtime", uid)
+    home_path = _validate_private_dir_field(data["home"], "home", uid)
 
     rt_dir = open_session_dir(runtime_path, create=False, lock=False, check_sockets=False)
     try:
-        wayland = _validate_socket_basename(rt_dir, data.get("wayland"), "wayland", uid)
-        sway = _validate_socket_basename(rt_dir, data.get("sway"), "sway", uid)
-        dbus_raw = data.get("dbus", "bus")
-        dbus = _validate_socket_basename(rt_dir, dbus_raw, "dbus", uid)
+        wayland = _validate_socket_basename(rt_dir, data["wayland"], "wayland", uid)
+        sway = _validate_socket_basename(rt_dir, data["sway"], "sway", uid)
+        dbus = _validate_socket_basename(rt_dir, data["dbus"], "dbus", uid)
     finally:
         rt_dir.close()
 
-    display = data.get("display")
+    display = data["display"]
     if display is not None:
         if not isinstance(display, str) or not DISPLAY_RE.fullmatch(display):
             raise ValueError("invalid app-env display")
 
-    scope = data.get("scope")
+    scope = data["scope"]
     if scope is not None:
         if not isinstance(scope, str) or scope != f"cua-{app_id}.scope":
             raise ValueError("invalid app-env scope")
@@ -649,6 +847,213 @@ def verify_scope_limits(
     return rel, eff_max, eff_swap
 
 
+def publish_and_wait_scope_ack(
+    session_dir: OwnedDir,
+    *,
+    token: str,
+    unit: str,
+    pid: int | None = None,
+    ack_timeout: float = 5.0,
+    _before_write=None,
+) -> None:
+    """Atomically publish complete `.scope-<token>` handshake via exclusive tmp + link
+    and wait for the outer supervisor to verify and unlink that exact inode."""
+    if not SCOPE_TOKEN_RE.fullmatch(token):
+        raise ValueError("invalid scope handshake token")
+    my_pid = os.getpid() if pid is None else pid
+    marker_name = f".scope-{token}"
+    tmp_name = f".scope-{token}.{my_pid}.tmp"
+    payload = json.dumps({"pid": my_pid, "unit": unit}, separators=(",", ":")).encode("utf-8")
+
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=session_dir.fd,
+    )
+    try:
+        if _before_write is not None:
+            _before_write()
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        st = os.fstat(fd)
+        published_id = (st.st_dev, st.st_ino)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=session_dir.fd)
+        except FileNotFoundError:
+            pass
+        raise
+    os.close(fd)
+
+    try:
+        os.link(
+            tmp_name,
+            marker_name,
+            src_dir_fd=session_dir.fd,
+            dst_dir_fd=session_dir.fd,
+            follow_symlinks=False,
+        )
+    finally:
+        try:
+            os.unlink(tmp_name, dir_fd=session_dir.fd)
+        except FileNotFoundError:
+            pass
+
+    try:
+        deadline = time.monotonic() + ack_timeout
+        while time.monotonic() < deadline:
+            try:
+                cur = os.stat(marker_name, dir_fd=session_dir.fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if (cur.st_dev, cur.st_ino) != published_id:
+                raise RuntimeError("scope handshake marker was replaced before acknowledgement")
+            time.sleep(0.02)
+        raise RuntimeError("outer scope supervisor did not acknowledge startup")
+    finally:
+        try:
+            cur = os.stat(marker_name, dir_fd=session_dir.fd, follow_symlinks=False)
+            if (cur.st_dev, cur.st_ino) == published_id:
+                os.unlink(marker_name, dir_fd=session_dir.fd)
+        except FileNotFoundError:
+            pass
+
+
+def try_consume_scope_ack(
+    norm_dir: Path,
+    *,
+    token: str,
+    unit: str,
+    uid: int | None = None,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    _before_unlink=None,
+) -> tuple[int, Path] | None:
+    """Inspect and acknowledge `.scope-<token>` inside a pinned session directory.
+    Returns `(inner_pid, verified_cg_dir)` once verified and unlinked, or `None` while pending."""
+    if not SCOPE_TOKEN_RE.fullmatch(token):
+        raise ValueError("invalid scope handshake token")
+    if not os.path.lexists(norm_dir):
+        return None
+    my_uid = os.getuid() if uid is None else uid
+    outer_dir = open_session_dir(norm_dir, create=False, lock=False)
+    marker_name = f".scope-{token}"
+    try:
+        try:
+            fd = os.open(
+                marker_name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=outer_dir.fd,
+            )
+        except FileNotFoundError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or (st.st_mode & 0o077):
+                raise RuntimeError("invalid scope handshake file permissions")
+            marker_id = (st.st_dev, st.st_ino)
+            raw = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        if not raw or len(raw) > 4096:
+            raise RuntimeError("invalid scope handshake payload length")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise RuntimeError("invalid scope handshake payload")
+        inner_pid = data.get("pid")
+        inner_unit = data.get("unit")
+        if type(inner_pid) is not int or inner_pid <= 0 or inner_unit != unit:
+            raise RuntimeError("scope handshake payload mismatch")
+        if os.stat(proc_root / str(inner_pid)).st_uid != my_uid:
+            raise RuntimeError("scope handshake PID owner mismatch")
+        inner_rel = read_unified_cgroup(inner_pid, proc_root=proc_root)
+        if Path(inner_rel).name != unit:
+            raise RuntimeError(f"inner launcher cgroup {inner_rel} does not match {unit}")
+        if _before_unlink is not None:
+            _before_unlink()
+        if not outer_dir.matches_path():
+            raise RuntimeError("session directory replaced during scope handshake")
+        try:
+            cur = os.stat(marker_name, dir_fd=outer_dir.fd, follow_symlinks=False)
+        except FileNotFoundError as error:
+            raise RuntimeError("scope handshake marker disappeared before acknowledgement") from error
+        if (cur.st_dev, cur.st_ino) != marker_id:
+            raise RuntimeError("scope handshake marker replaced before acknowledgement")
+        os.unlink(marker_name, dir_fd=outer_dir.fd)
+        return inner_pid, cgroup_root / inner_rel.lstrip("/")
+    finally:
+        outer_dir.close()
+
+
+def scope_is_empty(cg_dir: Path) -> bool:
+    if not cg_dir.exists():
+        return True
+    procs_file = cg_dir / "cgroup.procs"
+    try:
+        content = procs_file.read_text().strip()
+    except FileNotFoundError:
+        return not cg_dir.exists()
+    except OSError:
+        return False
+    return content == ""
+
+
+def cleanup_verified_scope(
+    verified_unit: str | None,
+    verified_cg_dir: Path | None,
+    *,
+    systemctl: str,
+    deadline: float | None = None,
+) -> bool:
+    """Kill and stop a verified transient scope and confirm no processes remain."""
+    if verified_cg_dir is None:
+        return True
+    eff_deadline = (time.monotonic() + 3.5) if deadline is None else deadline
+    if verified_cg_dir.is_dir():
+        kill_knob = verified_cg_dir / "cgroup.kill"
+        if kill_knob.is_file():
+            try:
+                kill_knob.write_text("1\n")
+            except OSError as error:
+                print(
+                    f"private desktop: cgroup.kill failed on {verified_cg_dir}: {error}",
+                    file=sys.stderr,
+                )
+    if verified_unit is not None and verified_cg_dir.is_dir():
+        stop_timeout = max(0.5, min(3.0, eff_deadline - time.monotonic()))
+        try:
+            res = subprocess.run(
+                [systemctl, "--user", "--no-ask-password", "stop", verified_unit],
+                capture_output=True,
+                text=True,
+                timeout=stop_timeout,
+                check=False,
+            )
+            if res.returncode != 0 and verified_cg_dir.exists():
+                detail = res.stderr.strip() or f"exit {res.returncode}"
+                print(
+                    f"private desktop: systemctl stop {verified_unit} returned {detail}",
+                    file=sys.stderr,
+                )
+        except (OSError, subprocess.SubprocessError) as error:
+            print(
+                f"private desktop: systemctl stop {verified_unit} failed: {error}",
+                file=sys.stderr,
+            )
+
+    settle_until = min(eff_deadline, time.monotonic() + 1.5)
+    while True:
+        if scope_is_empty(verified_cg_dir):
+            return True
+        if time.monotonic() >= settle_until:
+            return scope_is_empty(verified_cg_dir)
+        time.sleep(0.03)
+
+
 def join_verified_scope(
     expected_scope: str,
     peer_pid: int,
@@ -696,41 +1101,79 @@ def join_verified_scope(
 
 
 class ManagedGroup:
-    """Process-group leader observed with waitid(WNOWAIT) so its PGID stays
-    pinned in the kernel process table until group signaling completes."""
+    """Process-group leader observed exclusively via waitid(WNOWAIT) until reap()
+    so its PGID stays pinned in the kernel process table and lost ownership (ECHILD)
+    never signals an unowned PGID."""
 
     def __init__(self, proc: subprocess.Popen) -> None:
         self.proc = proc
         self.reaped_code: int | None = None
+        self.zombie_code: int | None = None
+        self.lost_ownership: bool = False
 
     @property
     def pid(self) -> int:
         return self.proc.pid
 
-    def exited_status(self) -> int | None:
+    def probe_ownership(self) -> str:
         if self.reaped_code is not None:
-            return self.reaped_code
+            return "reaped"
+        if self.lost_ownership:
+            return "lost"
         try:
             res = os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
-            rc = self.proc.poll()
-            self.reaped_code = 0 if rc is None else (rc if rc >= 0 else 128 - rc)
-            return self.reaped_code
+            self.lost_ownership = True
+            if self.proc.returncode is None:
+                self.proc.returncode = 0
+            return "lost"
         if res is None:
-            return None
+            return "live"
         if res.si_code == os.CLD_EXITED:
-            return res.si_status
-        return 128 + res.si_status
+            self.zombie_code = res.si_status
+        else:
+            self.zombie_code = 128 + res.si_status
+        return "zombie"
+
+    def exited_status(self) -> int | None:
+        if self.reaped_code is not None:
+            return self.reaped_code
+        state = self.probe_ownership()
+        if state == "live":
+            return None
+        if state == "zombie":
+            return self.zombie_code
+        # Ownership lost unexpectedly: report exited so caller stops running and runs teardown
+        # (which sees self.lost_ownership == True, skips killpg, and fails closed).
+        return 1
 
     def reap(self, timeout: float = 1.0) -> int | None:
         if self.reaped_code is not None:
             return self.reaped_code
-        try:
-            rc = self.proc.wait(timeout=max(0.05, timeout))
-        except subprocess.TimeoutExpired:
+        if self.lost_ownership:
             return None
-        self.reaped_code = rc if rc >= 0 else 128 - rc
-        return self.reaped_code
+        end = time.monotonic() + max(0.05, timeout)
+        while True:
+            try:
+                res = os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                self.lost_ownership = True
+                if self.proc.returncode is None:
+                    self.proc.returncode = 0
+                return None
+            if res is not None:
+                if res.si_code == os.CLD_EXITED:
+                    raw_rc = res.si_status
+                    code = res.si_status
+                else:
+                    raw_rc = -res.si_status
+                    code = 128 + res.si_status
+                self.proc.returncode = raw_rc
+                self.reaped_code = code
+                return code
+            if time.monotonic() >= end:
+                return None
+            time.sleep(min(0.02, max(0.005, end - time.monotonic())))
 
 
 def stop_managed_groups(
@@ -739,46 +1182,69 @@ def stop_managed_groups(
     grace_s: float = 1.0,
     deadline: float | None = None,
 ) -> bool:
-    pending = [g for g in groups if g.reaped_code is None]
-    if not pending:
+    if not groups:
         return True
     now = time.monotonic()
     hard_deadline = (now + 5.0) if deadline is None else deadline
     term_deadline = min(now + grace_s, hard_deadline)
 
-    for g in pending:
+    ok = True
+    active: list[ManagedGroup] = []
+    for g in groups:
+        state = g.probe_ownership()
+        if state == "reaped":
+            continue
+        if state == "lost":
+            ok = False
+            print(
+                f"private desktop: lost child ownership for group {g.pid}; skipping SIGTERM",
+                file=sys.stderr,
+            )
+            continue
         try:
             os.killpg(g.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
+        active.append(g)
 
-    while time.monotonic() < term_deadline:
-        if all(g.exited_status() is not None for g in pending):
+    while active and time.monotonic() < term_deadline:
+        still_live = False
+        for g in active:
+            state = g.probe_ownership()
+            if state == "lost":
+                ok = False
+            elif state == "live":
+                still_live = True
+        if not still_live:
             break
-        time.sleep(0.02)
+        time.sleep(min(0.02, max(0.005, term_deadline - time.monotonic())))
 
-    # Always issue SIGKILL to still-running leaders (and catch sub-members of exited leaders
-    # while the zombie leader still pins the PGID) before reaping.
-    for g in pending:
-        if g.reaped_code is None:
-            if g.exited_status() is None:
-                try:
-                    os.killpg(g.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                try:
-                    os.killpg(g.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+    for g in active:
+        state = g.probe_ownership()
+        if state == "reaped":
+            continue
+        if state == "lost":
+            ok = False
+            print(
+                f"private desktop: lost child ownership for group {g.pid}; skipping SIGKILL",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            os.killpg(g.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
-    all_reaped = True
-    for g in pending:
+    for g in active:
+        if g.lost_ownership:
+            ok = False
+            continue
         left = max(0.05, hard_deadline - time.monotonic())
         if g.reap(timeout=left) is None:
-            all_reaped = False
-            print(f"private desktop: timed out reaping child group {g.pid}", file=sys.stderr)
-    return all_reaped
+            ok = False
+            if not g.lost_ownership:
+                print(f"private desktop: timed out reaping child group {g.pid}", file=sys.stderr)
+    return ok
 
 
 def parse_stat_starttime(stat_bytes: bytes) -> bytes | None:
@@ -932,6 +1398,7 @@ def sweep_session_orphans(
     proc_root: Path = Path("/proc"),
     pidfd_open=_DEFAULT_FN,
     pidfd_send=_DEFAULT_FN,
+    scan_fn=None,
 ) -> bool:
     open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
     send_fn = getattr(signal, "pidfd_send_signal", None) if pidfd_send is _DEFAULT_FN else pidfd_send
@@ -939,75 +1406,103 @@ def sweep_session_orphans(
         print("private desktop: pidfd unavailable; skipping detached orphan sweep", file=sys.stderr)
         return True
 
+    do_scan = (
+        (lambda: scan_session_orphans(app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root))
+        if scan_fn is None
+        else scan_fn
+    )
+
     now = time.monotonic()
     hard_deadline = (now + 3.0) if deadline is None else deadline
     term_deadline = min(now + grace_s, hard_deadline)
     warned_blocked = False
     termed: dict[int, bytes] = {}
+    consecutive_empty = 0
 
+    # Require at least two consecutive empty scans separated by a brief settle interval so a
+    # marked parent that forked and exited mid-listdir(/proc) cannot hide its child from teardown.
     while True:
-        procs = scan_session_orphans(
-            app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root
-        )
+        procs = do_scan()
         if not procs:
-            return True
-        for pid, ticks in procs.items():
-            if termed.get(pid) == ticks:
-                continue
-            try:
-                signal_verified_orphan(
-                    pid,
-                    ticks,
-                    signal.SIGTERM,
-                    app_id=app_id,
-                    runtime=runtime,
-                    proc_root=proc_root,
-                    pidfd_open=open_fn,
-                    pidfd_send=send_fn,
-                )
-                termed[pid] = ticks
-            except OSError as error:
-                if error.errno == errno.ENOSYS:
-                    print(
-                        "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep",
-                        file=sys.stderr,
+            consecutive_empty += 1
+            if consecutive_empty >= 2:
+                return True
+        else:
+            consecutive_empty = 0
+            for pid, ticks in procs.items():
+                if termed.get(pid) == ticks:
+                    continue
+                try:
+                    signal_verified_orphan(
+                        pid,
+                        ticks,
+                        signal.SIGTERM,
+                        app_id=app_id,
+                        runtime=runtime,
+                        proc_root=proc_root,
+                        pidfd_open=open_fn,
+                        pidfd_send=send_fn,
                     )
-                    return True
-                if not warned_blocked:
-                    warned_blocked = True
-                    print(f"private desktop: pidfd signal warning: {error}", file=sys.stderr)
+                    termed[pid] = ticks
+                except OSError as error:
+                    if error.errno == errno.ENOSYS:
+                        print(
+                            "private desktop: pidfd blocked by kernel/sandbox; skipping detached orphan sweep",
+                            file=sys.stderr,
+                        )
+                        return True
+                    if not warned_blocked:
+                        warned_blocked = True
+                        print(f"private desktop: pidfd signal warning: {error}", file=sys.stderr)
         if time.monotonic() >= term_deadline:
             break
-        time.sleep(min(0.1, max(0.01, term_deadline - time.monotonic())))
+        sleep_s = 0.03 if not procs else min(0.08, max(0.01, term_deadline - time.monotonic()))
+        time.sleep(min(sleep_s, max(0.005, term_deadline - time.monotonic())))
 
+    consecutive_empty = 0
     for attempt in range(2):
         if time.monotonic() >= hard_deadline:
             break
-        procs = scan_session_orphans(
-            app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root
-        )
+        procs = do_scan()
         if not procs:
-            return True
-        for pid, ticks in procs.items():
-            try:
-                signal_verified_orphan(
-                    pid,
-                    ticks,
-                    signal.SIGKILL,
-                    app_id=app_id,
-                    runtime=runtime,
-                    proc_root=proc_root,
-                    pidfd_open=open_fn,
-                    pidfd_send=send_fn,
-                )
-            except OSError:
-                pass
-        if attempt == 0 and time.monotonic() + 0.1 < hard_deadline:
-            time.sleep(0.1)
+            consecutive_empty += 1
+            if consecutive_empty >= 2:
+                return True
+        else:
+            consecutive_empty = 0
+            for pid, ticks in procs.items():
+                try:
+                    signal_verified_orphan(
+                        pid,
+                        ticks,
+                        signal.SIGKILL,
+                        app_id=app_id,
+                        runtime=runtime,
+                        proc_root=proc_root,
+                        pidfd_open=open_fn,
+                        pidfd_send=send_fn,
+                    )
+                except OSError:
+                    pass
+        if attempt == 0 and time.monotonic() + 0.03 < hard_deadline:
+            time.sleep(min(0.05, max(0.01, hard_deadline - time.monotonic())))
 
-    remaining = scan_session_orphans(
-        app_id, runtime, exclude_pids=exclude_pids, proc_root=proc_root
-    )
+    # Allow freshly SIGKILLed processes time within budget to finish exiting and leave /proc.
+    wait_until = min(hard_deadline, time.monotonic() + 0.35)
+    consecutive_empty = 0
+    remaining: dict[int, bytes] = {}
+    while True:
+        remaining = do_scan()
+        if not remaining:
+            consecutive_empty += 1
+            if consecutive_empty >= 2 or time.monotonic() >= wait_until:
+                return True
+        else:
+            consecutive_empty = 0
+        if time.monotonic() >= wait_until:
+            break
+        time.sleep(min(0.02, max(0.005, wait_until - time.monotonic())))
+
     if remaining:
         print(
             f"private desktop: {len(remaining)} detached process(es) survived teardown",
@@ -1015,4 +1510,3 @@ def sweep_session_orphans(
         )
         return False
     return True
-

@@ -56,26 +56,38 @@ pub struct Capturer {
     motion: MotionTracker,
 }
 
+fn driver_tier(driver: Option<&str>) -> u8 {
+    match driver.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("vkms") => 0,
+        None => 1,
+        Some(_) => 2,
+    }
+}
+
 fn pick_preferred_card<T>(
     candidates: impl IntoIterator<Item = T>,
-    mut inspect: impl FnMut(&T) -> Option<(bool, Option<String>)>,
+    mut inspect: impl FnMut(&T) -> Option<(usize, Option<String>)>,
 ) -> Option<T> {
-    let mut fallback = None;
+    let mut best: Option<(u8, usize, T)> = None;
     for candidate in candidates {
-        let Some((active, driver)) = inspect(&candidate) else {
+        let Some((active_crtcs, driver)) = inspect(&candidate) else {
             continue;
         };
-        if !active {
+        if active_crtcs == 0 {
             continue;
         }
-        if driver.as_deref() != Some("vkms") {
-            return Some(candidate);
-        }
-        if fallback.is_none() {
-            fallback = Some(candidate);
+        let tier = driver_tier(driver.as_deref());
+        let replace = match &best {
+            None => true,
+            Some((best_tier, best_active, _)) => {
+                tier > *best_tier || (tier == *best_tier && active_crtcs > *best_active)
+            }
+        };
+        if replace {
+            best = Some((tier, active_crtcs, candidate));
         }
     }
-    fallback
+    best.map(|(_, _, chosen)| chosen)
 }
 
 fn auto_select_physical_card(only_crtc: u32, helper: &Option<String>) -> Option<String> {
@@ -100,9 +112,13 @@ fn auto_select_physical_card(only_crtc: u32, helper: &Option<String>) -> Option<
         let mut tap = DrmTap::open(Some(cfg)).ok()?;
         let driver = tap.gpu_driver();
         let listed = tap.list_displays().ok()?;
-        let active =
-            listed.iter().any(|d| d.active && d.crtc_id != 0 && (only_crtc == 0 || d.crtc_id == only_crtc));
-        Some((active, driver))
+        let mut active_crtcs = std::collections::BTreeSet::new();
+        for d in listed {
+            if d.active && d.crtc_id != 0 && (only_crtc == 0 || d.crtc_id == only_crtc) {
+                active_crtcs.insert(d.crtc_id);
+            }
+        }
+        Some((active_crtcs.len(), driver))
     })
 }
 
@@ -115,7 +131,7 @@ impl Capturer {
     ) -> Result<Self> {
         let resolved_device = match device {
             Some(dev) => Some(dev),
-            None if seat.is_none() => auto_select_physical_card(crtc_id, &helper),
+            None if matches!(seat, None | Some("seat0")) => auto_select_physical_card(crtc_id, &helper),
             None => None,
         };
         let mut s = Self {
@@ -779,17 +795,55 @@ mod tests {
     #[test]
     fn default_card_selection_prefers_active_physical_gpu_over_vkms() {
         let cards = vec![
-            ("/dev/dri/card0", Some((true, Some("vkms".to_string())))),
-            ("/dev/dri/card1", Some((false, Some("nvidia-drm".to_string())))),
-            ("/dev/dri/card2", Some((true, Some("nvidia-drm".to_string())))),
+            ("/dev/dri/card0", Some((1usize, Some("vkms".to_string())))),
+            ("/dev/dri/card1", Some((0usize, Some("nvidia-drm".to_string())))),
+            ("/dev/dri/card2", Some((1usize, Some("nvidia-drm".to_string())))),
         ];
         let chosen = pick_preferred_card(0..cards.len(), |&i| cards[i].1.clone());
         assert_eq!(cards[chosen.unwrap()].0, "/dev/dri/card2");
 
-        // Falls back to vkms when vkms is the only active DRM card on the host.
+        let multi = vec![
+            ("/dev/dri/card0", Some((1usize, Some("i915".to_string())))),
+            ("/dev/dri/card1", Some((3usize, Some("nvidia-drm".to_string())))),
+        ];
+        assert_eq!(
+            multi[pick_preferred_card(0..multi.len(), |&i| multi[i].1.clone()).unwrap()].0,
+            "/dev/dri/card1"
+        );
+
+        let tied = vec![
+            ("/dev/dri/card0", Some((2usize, Some("amdgpu".to_string())))),
+            ("/dev/dri/card1", Some((2usize, Some("nvidia-drm".to_string())))),
+        ];
+        assert_eq!(
+            tied[pick_preferred_card(0..tied.len(), |&i| tied[i].1.clone()).unwrap()].0,
+            "/dev/dri/card0"
+        );
+
+        let unknown_vs_phys = vec![
+            ("/dev/dri/card0", Some((2usize, None))),
+            ("/dev/dri/card1", Some((1usize, Some("amdgpu".to_string())))),
+        ];
+        assert_eq!(
+            unknown_vs_phys
+                [pick_preferred_card(0..unknown_vs_phys.len(), |&i| unknown_vs_phys[i].1.clone()).unwrap()]
+            .0,
+            "/dev/dri/card1"
+        );
+        let unknown_vs_vkms = vec![
+            ("/dev/dri/card0", Some((1usize, Some("vkms".to_string())))),
+            ("/dev/dri/card1", Some((1usize, None))),
+        ];
+        assert_eq!(
+            unknown_vs_vkms
+                [pick_preferred_card(0..unknown_vs_vkms.len(), |&i| unknown_vs_vkms[i].1.clone()).unwrap()]
+            .0,
+            "/dev/dri/card1"
+        );
+
         let vkms_only = vec![
-            ("/dev/dri/card0", Some((true, Some("vkms".to_string())))),
-            ("/dev/dri/card1", Some((false, Some("i915".to_string())))),
+            ("/dev/dri/card0", Some((1usize, Some("vkms".to_string())))),
+            ("/dev/dri/card1", Some((0usize, Some("i915".to_string())))),
         ];
         let fallback = pick_preferred_card(0..vkms_only.len(), |&i| vkms_only[i].1.clone());
         assert_eq!(vkms_only[fallback.unwrap()].0, "/dev/dri/card0");

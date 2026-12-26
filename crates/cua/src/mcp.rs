@@ -14,7 +14,7 @@ use serde::Deserialize;
 #[cfg(feature = "atspi")]
 use kmscua_desktop::atspi;
 use kmscua_desktop::{
-    backend::{check_private_socket_pin, open_cuad_socket_pin, Endpoint},
+    backend::{inspect_private_socket_pin, open_cuad_socket_pin, Endpoint, PrivatePinStatus},
     handedness::Handedness,
     session::SessionPolicy,
     Backend,
@@ -109,6 +109,7 @@ enum PendingNotice {
 struct EndpointState {
     endpoint: Endpoint,
     pin: Option<(Arc<std::fs::File>, (u64, u64))>,
+    reset_complete_for: Option<(u64, u64)>,
     private_notified: bool,
     pending_notice: Option<PendingNotice>,
     needs_frame_after_turnover: bool,
@@ -124,9 +125,11 @@ impl EndpointState {
             }
             Endpoint::Cuad { path } => open_cuad_socket_pin(path).ok(),
         };
+        let reset_complete_for = pin.as_ref().map(|(_, id)| *id);
         Self {
             endpoint,
             pin,
+            reset_complete_for,
             private_notified: false,
             pending_notice: None,
             needs_frame_after_turnover: false,
@@ -164,6 +167,7 @@ pub struct CuaServer {
     endpoint_state: Arc<Mutex<EndpointState>>,
     active_pin_id: Option<(u64, u64)>,
     missing_cuad_error: Option<String>,
+    frame_published_in_turn: Option<Arc<std::sync::atomic::AtomicBool>>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "atspi")]
     ui: Arc<tokio::sync::Mutex<Option<atspi::Ui>>>,
@@ -321,6 +325,7 @@ impl CuaServer {
         &self,
         f: impl FnOnce(&dyn Backend) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<T, ErrorData> {
+        self.check_cuad_available()?;
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || f(&*backend))
             .await
@@ -338,6 +343,9 @@ impl CuaServer {
     fn mark_frame_ready(&self, target: DisplayTarget, region: Option<Rect>, view: View) {
         *self.screen.lock().unwrap() = Screen::Ready { target, region, view };
         self.endpoint_state.lock().unwrap().needs_frame_after_turnover = false;
+        if let Some(flag) = &self.frame_published_in_turn {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn invalidate_screen(&self) {
@@ -346,7 +354,7 @@ impl CuaServer {
         *scr = Screen::AwaitingFrame(t);
     }
 
-    async fn reset_after_cuad_turnover(&self, new_pin_id: (u64, u64)) {
+    async fn reset_after_cuad_turnover(&self, new_file: Arc<std::fs::File>, new_pin_id: (u64, u64)) {
         self.invalidate_screen();
         *self.policy.lock().unwrap() = SessionPolicy::from_status(None);
         *self.hand.lock().await = None;
@@ -362,26 +370,35 @@ impl CuaServer {
                     held.button
                 );
                 lb.held = None;
-                lb.stale_after_turnover = true;
             }
         }
+        lb.stale_after_turnover = true;
+        drop(lb);
+        let mut ep = self.endpoint_state.lock().unwrap();
+        ep.pin = Some((new_file, new_pin_id));
+        ep.reset_complete_for = Some(new_pin_id);
     }
 
-    async fn prepare_turn(&self, tool_name: &str) -> (Self, Option<(u64, u64)>) {
+    async fn prepare_turn(
+        &self,
+        tool_name: &str,
+        frame_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (Self, Option<(u64, u64)>) {
         let mut turn = self.clone();
         turn.active_pin_id = None;
         turn.missing_cuad_error = None;
+        turn.frame_published_in_turn = Some(frame_flag);
         let endpoint = self.endpoint_state.lock().unwrap().endpoint.clone();
         match endpoint {
             Endpoint::Untracked => (turn, None),
             Endpoint::Private { dir, dir_pin, .. } => {
                 let orig_id = self.endpoint_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
-                match check_private_socket_pin(&dir, &dir_pin) {
-                    Ok(cur_id) if orig_id == Some(cur_id) => {
+                match inspect_private_socket_pin(&dir, &dir_pin, orig_id) {
+                    PrivatePinStatus::Matching(cur_id) => {
                         turn.active_pin_id = Some(cur_id);
                         (turn, Some(cur_id))
                     }
-                    Ok(_) => {
+                    PrivatePinStatus::Replaced => {
                         self.invalidate_screen();
                         let mut ep = self.endpoint_state.lock().unwrap();
                         if !ep.private_notified {
@@ -390,7 +407,7 @@ impl CuaServer {
                         }
                         (turn, orig_id)
                     }
-                    Err(_) => {
+                    PrivatePinStatus::Missing => {
                         self.invalidate_screen();
                         (turn, orig_id)
                     }
@@ -398,24 +415,28 @@ impl CuaServer {
             }
             Endpoint::Cuad { path } => match open_cuad_socket_pin(&path) {
                 Ok((new_file, new_id)) => {
-                    let turned_over = {
+                    let needs_reset = {
                         let mut ep = self.endpoint_state.lock().unwrap();
                         match &ep.pin {
                             None => {
                                 ep.pin = Some((new_file.clone(), new_id));
+                                ep.reset_complete_for = Some(new_id);
                                 false
                             }
-                            Some((_, old_id)) if *old_id == new_id => false,
+                            Some((_, old_id))
+                                if *old_id == new_id && ep.reset_complete_for == Some(new_id) =>
+                            {
+                                false
+                            }
                             Some(_) => {
-                                ep.pin = Some((new_file.clone(), new_id));
                                 ep.pending_notice = Some(PendingNotice::CuadReplaced);
                                 ep.needs_frame_after_turnover = true;
                                 true
                             }
                         }
                     };
-                    if turned_over {
-                        self.reset_after_cuad_turnover(new_id).await;
+                    if needs_reset {
+                        self.reset_after_cuad_turnover(new_file.clone(), new_id).await;
                     }
                     if let Some(pinned) = self.backend.pinned_for_tool(&new_file) {
                         turn.backend = pinned;
@@ -448,9 +469,9 @@ impl CuaServer {
             Endpoint::Untracked => {}
             Endpoint::Private { dir, dir_pin, .. } => {
                 let orig_id = self.endpoint_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
-                match check_private_socket_pin(&dir, &dir_pin) {
-                    Ok(cur_id) if orig_id == Some(cur_id) => {}
-                    Ok(_) => {
+                match inspect_private_socket_pin(&dir, &dir_pin, orig_id) {
+                    PrivatePinStatus::Matching(_) => {}
+                    PrivatePinStatus::Replaced => {
                         self.invalidate_screen();
                         let mut ep = self.endpoint_state.lock().unwrap();
                         if !ep.private_notified {
@@ -458,7 +479,7 @@ impl CuaServer {
                             ep.pending_notice = Some(PendingNotice::PrivateReplaced);
                         }
                     }
-                    Err(_) => {
+                    PrivatePinStatus::Missing => {
                         self.invalidate_screen();
                     }
                 }
@@ -468,24 +489,28 @@ impl CuaServer {
                     if entry_pin_id != Some(post_id) {
                         // Socket materialized or changed mid-call: never publish an unpinned/old frame!
                         self.invalidate_screen();
-                        let turned_over = {
+                        let needs_reset = {
                             let mut ep = self.endpoint_state.lock().unwrap();
                             match &ep.pin {
                                 None => {
-                                    ep.pin = Some((post_file, post_id));
+                                    ep.pin = Some((post_file.clone(), post_id));
+                                    ep.reset_complete_for = Some(post_id);
                                     false
                                 }
-                                Some((_, old_id)) if *old_id == post_id => false,
+                                Some((_, old_id))
+                                    if *old_id == post_id && ep.reset_complete_for == Some(post_id) =>
+                                {
+                                    false
+                                }
                                 Some(_) => {
-                                    ep.pin = Some((post_file, post_id));
                                     ep.pending_notice = Some(PendingNotice::CuadReplaced);
                                     ep.needs_frame_after_turnover = true;
                                     true
                                 }
                             }
                         };
-                        if turned_over {
-                            self.reset_after_cuad_turnover(post_id).await;
+                        if needs_reset {
+                            self.reset_after_cuad_turnover(post_file, post_id).await;
                         }
                     }
                 }
@@ -848,6 +873,7 @@ impl CuaServer {
             }
             let p = self.physical(Button::Left).await;
             let state = self.left_button.clone();
+            let ep_state = self.endpoint_state.clone();
             let shutdown_signaled = self.shutdown_signaled.clone();
             let backend = self.backend.clone();
             let pin_id = self.active_pin_id;
@@ -871,7 +897,13 @@ impl CuaServer {
                 .and_then(|r| r);
                 match res {
                     Ok(_) => {
-                        st.stale_after_turnover = false;
+                        let current_pin = ep_state.lock().unwrap().pin.as_ref().map(|(_, id)| *id);
+                        if pin_id.is_some() && current_pin != pin_id {
+                            st.held = None;
+                            st.stale_after_turnover = true;
+                        } else {
+                            st.stale_after_turnover = false;
+                        }
                         Ok(())
                     }
                     Err(e) => {
@@ -914,7 +946,7 @@ impl CuaServer {
                 }
                 if st.held.is_none() && st.stale_after_turnover {
                     return Err(bad(
-                        "left mouse button from previous daemon session cannot be released after socket replacement; take a fresh screenshot first",
+                        "no left mouse button is held on the replacement daemon session; call left_mouse_down after taking a fresh screenshot",
                     ));
                 }
                 st.held.clone()
@@ -937,7 +969,7 @@ impl CuaServer {
                 }
                 if st.held.is_none() && st.stale_after_turnover {
                     return Err(bad(
-                        "left mouse button from previous daemon session cannot be released after socket replacement; take a fresh screenshot first",
+                        "no left mouse button is held on the replacement daemon session; call left_mouse_down after taking a fresh screenshot",
                     ));
                 }
                 let (p, b) = match &st.held {
@@ -1054,6 +1086,7 @@ impl CuaServer {
             endpoint_state,
             active_pin_id: None,
             missing_cuad_error: None,
+            frame_published_in_turn: None,
             dispatch: Arc::default(),
             #[cfg(feature = "atspi")]
             ui: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1253,28 +1286,55 @@ impl ServerHandler for CuaServer {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _turn = self.dispatch.lock().await;
+        let ct = context.ct.clone();
+        let _turn = tokio::select! {
+            biased;
+            _ = ct.cancelled() => {
+                return Err(ErrorData::internal_error("request cancelled", None));
+            }
+            guard = self.dispatch.lock() => guard,
+        };
+        if ct.is_cancelled() {
+            return Err(ErrorData::internal_error("request cancelled", None));
+        }
+
+        let frame_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         struct TurnCancelGuard<'a> {
             server: &'a CuaServer,
+            frame_published: Arc<std::sync::atomic::AtomicBool>,
             completed: bool,
         }
         impl Drop for TurnCancelGuard<'_> {
             fn drop(&mut self) {
                 if !self.completed {
-                    let mut ep = self.server.endpoint_state.lock().unwrap();
-                    if ep.pending_notice.is_some() {
-                        ep.needs_frame_after_turnover = true;
-                        drop(ep);
+                    let published = self.frame_published.load(std::sync::atomic::Ordering::Acquire);
+                    let has_notice = {
+                        let mut ep = self.server.endpoint_state.lock().unwrap();
+                        if ep.pending_notice.is_some() {
+                            ep.needs_frame_after_turnover = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if published || has_notice {
                         self.server.invalidate_screen();
                     }
                 }
             }
         }
-        let mut guard = TurnCancelGuard { server: self, completed: false };
-        let (turn_server, entry_pin_id) = self.prepare_turn(request.name.as_ref()).await;
+        let mut guard =
+            TurnCancelGuard { server: self, frame_published: frame_flag.clone(), completed: false };
+        let (turn_server, entry_pin_id) = self.prepare_turn(request.name.as_ref(), frame_flag).await;
+        if ct.is_cancelled() {
+            return Err(ErrorData::internal_error("request cancelled", None));
+        }
         let call = rmcp::handler::server::tool::ToolCallContext::new(&turn_server, request, context);
         let raw_result = turn_server.tool_router.call(call).await;
         self.finish_turn_observation(entry_pin_id).await;
+        if ct.is_cancelled() {
+            return Err(ErrorData::internal_error("request cancelled", None));
+        }
         let final_result = self.drain_notice_into(raw_result);
         guard.completed = true;
         final_result

@@ -609,20 +609,36 @@ impl Backend for PrivateDesktop {
     }
 
     fn doctor(&self, buttons: Option<Handedness>) -> String {
-        let status = self.status();
-        let focus = self.focus_json().ok();
-        let report = json!({
-            "client_build": env!("KMSCUA_BUILD"),
-            "private_dir": self.dir.display().to_string(),
-            "daemon": status,
-            "focus": focus,
-            "can_screenshot": true,
-            "can_input": true,
-            "can_pen": self.tablet,
-            "can_paste_unicode": true,
-            "buttons": buttons,
-            "notes": [],
-        });
+        let report = match self.verify_socket().and_then(|()| self.focus_json()) {
+            Ok(focus) => json!({
+                "client_build": env!("KMSCUA_BUILD"),
+                "private_dir": self.dir.display().to_string(),
+                "daemon": self.status(),
+                "focus": focus,
+                "can_screenshot": true,
+                "can_input": true,
+                "can_pen": self.tablet,
+                "can_paste_unicode": true,
+                "buttons": buttons,
+                "notes": [],
+            }),
+            Err(error) => {
+                let detail = format!("{error:#}");
+                json!({
+                    "client_build": env!("KMSCUA_BUILD"),
+                    "private_dir": self.dir.display().to_string(),
+                    "daemon": null,
+                    "daemon_error": detail,
+                    "focus": null,
+                    "can_screenshot": false,
+                    "can_input": false,
+                    "can_pen": false,
+                    "can_paste_unicode": false,
+                    "buttons": buttons,
+                    "notes": [format!("private desktop unavailable at {}: {detail}", self.dir.display())],
+                })
+            }
+        };
         serde_json::to_string_pretty(&report).unwrap_or_default()
     }
 }
