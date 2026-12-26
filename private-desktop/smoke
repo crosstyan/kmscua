@@ -274,6 +274,7 @@ def test(directory, tablet, xwayland):
 
     check_path_and_pin_safety(cmd, launch_env)
     check_orphan_sweep_and_pidfd_safety(launch_env)
+    check_idle_and_local_run(launch_env, xwayland)
 
     if tablet and cua and find_spec("PyQt6"):
         probe = subprocess.Popen([*cmd, sys.executable, HERE / "tablet_probe.py"], env=launch_env)
@@ -494,6 +495,128 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         bystander.kill()
         bystander.wait()
     print("Passed: waitid(WNOWAIT), detached TERM-resistant pidfd sweep, SIGHUP and bystander survival")
+
+def check_idle_and_local_run(base_env, xwayland):
+    # Bare trailing `--` without a program must still fail.
+    with tempfile.TemporaryDirectory() as bad_dir:
+        bad = subprocess.run([HERE / "start", bad_dir, "--"], env=base_env, capture_output=True, timeout=5)
+        assert bad.returncode != 0
+
+    with tempfile.TemporaryDirectory() as sdir, tempfile.TemporaryDirectory() as work_cwd:
+        start_cmd = [HERE / "start", sdir, "--size", "640x480"]
+        if xwayland:
+            start_cmd.append("--xwayland")
+        p = subprocess.Popen(start_cmd, env=base_env)
+        detached_pid = None
+        try:
+            info = json.loads(subprocess.check_output([HERE / "control", sdir, "wait"], timeout=15))
+            assert info == {"width": 640, "height": 480, "backend": "sway"}
+
+            # Missing `--` on `control run` is rejected; server rejects raw `["run", "id"]` over socket!
+            no_sep = subprocess.run([HERE / "control", sdir, "run", "id"], capture_output=True, timeout=5)
+            assert no_sep.returncode != 0 and b"usage:" in no_sep.stderr
+            with socket.socket(socket.AF_UNIX) as raw_sock:
+                raw_sock.connect(str(Path(sdir) / "control.sock"))
+                raw_sock.sendall(json.dumps(["run", "id"]).encode())
+                raw_sock.shutdown(socket.SHUT_WR)
+                reply = raw_sock.recv(1024)
+            assert reply.startswith(b"-"), reply
+
+            app_env = json.loads(subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5))
+            assert app_env["v"] == 1 and len(app_env["id"]) == 32 and app_env["scope"] is None
+            if xwayland:
+                assert app_env["display"].startswith(":")
+            else:
+                assert app_env["display"] is None
+
+            # Poisoned caller environment + spaces, literal `$VAR`, and shell metacharacters in argv.
+            poisoned = dict(
+                base_env,
+                HTTP_PROXY="http://127.0.0.1:9",
+                HTTPS_PROXY="http://127.0.0.1:9",
+                XAUTHORITY="/poison/xauth",
+                KMSCUA_PRIVATE="/poison/private",
+                KMSCUA_SOCKET="/poison/cuad.sock",
+                KMSCUA_TABLET_FD="99",
+                TMUX="/poison/tmux",
+                ELECTRON_RUN_AS_NODE="1",
+                XDG_CURRENT_DESKTOP="GNOME",
+            )
+            tricky_args = ["space arg", "$UNEXPANDED_VAR", "; echo PWNED | cat", "'quotes\"!"]
+            probe_code = (
+                "import json, os, sys\n"
+                "pid_out = sys.argv[1]\n"
+                "if os.fork() == 0:\n"
+                "    os.setsid()\n"
+                "    dn = os.open(os.devnull, os.O_RDWR)\n"
+                "    for fd in (0, 1, 2):\n"
+                "        os.dup2(dn, fd)\n"
+                "    os.close(dn)\n"
+                "    open(pid_out, 'w').write(str(os.getpid()))\n"
+                "    import time; time.sleep(30)\n"
+                "    os._exit(0)\n"
+                "print(json.dumps({'cwd': os.getcwd(), 'argv': sys.argv[2:], 'env': dict(os.environ)}))\n"
+            )
+            pid_file = Path(work_cwd) / "run-detached.pid"
+            out = subprocess.check_output(
+                [
+                    HERE / "control",
+                    sdir,
+                    "run",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    probe_code,
+                    str(pid_file),
+                    *tricky_args,
+                ],
+                cwd=work_cwd,
+                env=poisoned,
+                timeout=10,
+            )
+            report = json.loads(out)
+            assert Path(report["cwd"]).resolve() == Path(work_cwd).resolve()
+            assert report["argv"] == tricky_args
+            renv = report["env"]
+            assert renv["KMSCUA_APP_ID"] == app_env["id"]
+            assert renv["XDG_RUNTIME_DIR"] == app_env["runtime"]
+            assert renv["HOME"] == app_env["home"]
+            assert renv["WAYLAND_DISPLAY"] == str(Path(app_env["runtime"]) / app_env["wayland"])
+            assert renv["GTK_USE_PORTAL"] == "0"
+            for bad_key in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "XAUTHORITY",
+                "WAYLAND_SOCKET",
+                "KMSCUA_PRIVATE",
+                "KMSCUA_SOCKET",
+                "KMSCUA_TABLET_FD",
+                "TMUX",
+                "ELECTRON_RUN_AS_NODE",
+                "XDG_CURRENT_DESKTOP",
+            ):
+                assert bad_key not in renv, bad_key
+            if xwayland:
+                assert renv["DISPLAY"] == app_env["display"]
+                assert "GDK_BACKEND" not in renv
+            else:
+                assert "DISPLAY" not in renv
+                assert renv["GDK_BACKEND"] == "wayland"
+
+            until = time.monotonic() + 3
+            while not pid_file.is_file() or not pid_file.read_text().strip():
+                assert time.monotonic() < until
+                time.sleep(0.02)
+            detached_pid = int(pid_file.read_text().strip())
+            assert Path(f"/proc/{detached_pid}").exists()
+        finally:
+            p.terminate()
+            p.wait(timeout=6)
+        assert detached_pid is not None and not Path(f"/proc/{detached_pid}").exists()
+        # Stale directory after shutdown fails `control run` cleanly.
+        stale = subprocess.run([HERE / "control", sdir, "run", "--", "true"], capture_output=True, timeout=5)
+        assert stale.returncode != 0
+    print("Passed: idle session mode, app-env v1, sanitized local `control run` and detached cleanup")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Offline integration test. Only sends input to a freshly launched private desktop.")

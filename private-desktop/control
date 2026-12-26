@@ -1,26 +1,93 @@
 #!/usr/bin/env python3
 
 import json
+import os
+import select
 import socket
 import sys
 import time
 from pathlib import Path
 
-from session import open_pinned_socket, open_session_dir
+from session import (
+    MAX_APP_ENV_BYTES,
+    build_guest_env,
+    open_pinned_socket,
+    open_session_dir,
+    validate_app_env,
+)
 
 
-def send_request(session_dir, pin, args, timeout=20.0):
-    client, _peer_pid = pin.connect(timeout=timeout)
+def _read_bounded_reply(client: socket.socket, limit: int | None, deadline: float) -> tuple[bytes, bytes]:
+    client.setblocking(False)
+    buf = bytearray()
+    cap = (limit + 2) if limit is not None else None
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private desktop reply timed out")
+        readable, _, _ = select.select([client], [], [], left)
+        if not readable:
+            raise TimeoutError("private desktop reply timed out")
+        want = 65536 if cap is None else max(1, min(65536, cap - len(buf)))
+        try:
+            chunk = client.recv(want)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if cap is not None and len(buf) >= cap:
+            raise ValueError("private desktop response exceeded size limit")
+    if not buf:
+        return b"", b""
+    return bytes(buf[:1]), bytes(buf[1:])
+
+
+def send_request(pin, args, *, timeout=20.0, max_bytes=None):
+    deadline = time.monotonic() + timeout
+    client, peer_pid = pin.connect(timeout=max(0.2, deadline - time.monotonic()))
     with client:
+        client.settimeout(max(0.2, deadline - time.monotonic()))
         client.sendall(json.dumps(args, ensure_ascii=False).encode())
         client.shutdown(socket.SHUT_WR)
-        with client.makefile("rb") as reply:
-            status = reply.read(1)
-            body = reply.read()
-            pin.require_match()
-            if status != b"+":
-                sys.exit(body.decode(errors="replace") or "private desktop disconnected")
-            return body
+        status, body = _read_bounded_reply(client, max_bytes, deadline)
+        pin.require_match()
+        if status != b"+":
+            sys.exit(body.decode(errors="replace") or "private desktop disconnected")
+        return body, peer_pid
+
+
+def run_local(raw_dir: Path, prog_argv: list[str]) -> None:
+    if not prog_argv or not prog_argv[0]:
+        sys.exit("usage: control SESSION-DIR run -- PROGRAM [ARG...]")
+    session_dir = open_session_dir(raw_dir, create=False, lock=False)
+    pin = None
+    try:
+        pin = open_pinned_socket(session_dir, "control.sock")
+        raw_reply, _peer_pid = send_request(
+            pin, ["app-env"], timeout=5.0, max_bytes=MAX_APP_ENV_BYTES
+        )
+        info = validate_app_env(raw_reply)
+        if info["scope"] is not None:
+            raise RuntimeError(f"unsupported private scope {info['scope']}")
+        local_deps = Path(__file__).resolve().parent / ".deps/usr"
+        runtime = info["runtime"]
+        guest_env = build_guest_env(
+            runtime=runtime,
+            home=info["home"],
+            local_deps=local_deps,
+            dbus_name=info["dbus"],
+            wayland_path=runtime / info["wayland"],
+            sway_path=runtime / info["sway"],
+            display=info["display"],
+            app_id=info["id"],
+        )
+        pin.require_match()
+    finally:
+        if pin is not None:
+            pin.close()
+        session_dir.close()
+    os.execvpe(prog_argv[0], prog_argv, guest_env)
 
 
 def main():
@@ -28,6 +95,13 @@ def main():
         sys.exit("usage: control SESSION-DIR VERB [ARGS...]")
     raw_dir = Path(sys.argv[1])
     args = sys.argv[2:]
+
+    if args[0] == "run":
+        if len(args) < 3 or args[1] != "--":
+            sys.exit("usage: control SESSION-DIR run -- PROGRAM [ARG...]")
+        run_local(raw_dir, args[2:])
+        return
+
     if args == ["type-stdin"] or (args[0] == "guard" and len(args) == 3 and args[-1] == "type-stdin"):
         args[-1:] = ["type", sys.stdin.read(65537)]
 
@@ -39,7 +113,9 @@ def main():
             try:
                 session_dir = open_session_dir(raw_dir, create=False, lock=False)
                 pin = open_pinned_socket(session_dir, "control.sock")
-                out = send_request(session_dir, pin, ["info"], timeout=min(5.0, max(0.5, deadline - time.monotonic())))
+                out, _ = send_request(
+                    pin, ["info"], timeout=min(5.0, max(0.5, deadline - time.monotonic()))
+                )
                 sys.stdout.buffer.write(out)
                 return
             except (FileNotFoundError, ConnectionRefusedError):
@@ -56,7 +132,7 @@ def main():
     try:
         pin = open_pinned_socket(session_dir, "control.sock")
         try:
-            out = send_request(session_dir, pin, args, timeout=20.0)
+            out, _ = send_request(pin, args, timeout=20.0)
             sys.stdout.buffer.write(out)
         finally:
             pin.close()

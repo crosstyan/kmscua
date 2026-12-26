@@ -8,8 +8,9 @@
 | `DIR/control.sock` | Capture and input. Anyone with access can control the app |
 | MCP and Rust capture | `zwlr_screencopy_manager_v1`, region-sized `wl_shm`. Restart the private launcher when upgrading from PNG-only sessions |
 | `DIR/preview.sock` | Read-only frames. Anyone with access can see the app |
-| `HOME`, `XDG_RUNTIME_DIR`, session bus | Temporary. Save outside the temporary home before quitting |
+| `HOME`, `XDG_RUNTIME_DIR`, session bus | Temporary (`XDG_RUNTIME_DIR` in `$XDG_RUNTIME_DIR/cua-*` or `/tmp/cua-rt-*`; `HOME` in `/tmp/cua-home-*`). Save outside the temporary home before quitting |
 | Working directory, Unix account, files and network | Shared. Proxy variables omitted. Use a separate account, container or VM for untrusted apps |
+| `private-desktop/control DIR run -- PROGRAM [ARG...]` | Validate `DIR/control.sock`, fetch read-only `app-env` v1, and `exec` locally in the caller's working directory with sanitized guest environment |
 | `--xwayland` | Private Xwayland. X11 keys via `xdotool`, Wayland via `wtype` |
 | `private-desktop/.deps/usr` | Optional local `bin` and `lib` search paths |
 
@@ -59,8 +60,10 @@ codex mcp add studio -- "$PWD/target/release/cua" --private "$session" mcp
 
 ```sh
 private-desktop/control "$session" info
+private-desktop/control "$session" app-env
 private-desktop/control "$session" focus
 private-desktop/control "$session" frame > screen.png
+private-desktop/control "$session" run -- private-desktop/demo &
 ```
 
 `["guard","5","key","Return"]` requires Sway container 5 to have focus. Ordinary CLI and MCP actions target the seat directly. A full disconnect during a stroke cancels it and lifts the pen.

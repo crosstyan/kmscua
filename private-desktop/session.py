@@ -16,8 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_UNIX_PATH = 107
+MAX_APP_ENV_BYTES = 4096
 MAX_XDG_RUNTIME_BASE = MAX_UNIX_PATH - len("/cua-12345678/sway-ipc.4294967295.4194304.sock")
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+APP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+DISPLAY_RE = re.compile(r"^:[0-9]+$")
 O_PATH = getattr(os, "O_PATH", 0o10000000)
 PEERCRED_STRUCT = struct.Struct("3i")
 
@@ -448,6 +451,88 @@ def build_guest_env(
 
 def new_app_id() -> str:
     return secrets.token_hex(16)
+
+
+def _validate_private_dir_field(value: object, field: str, uid: int) -> Path:
+    if not isinstance(value, str) or not value or not SAFE_PATH_RE.fullmatch(value):
+        raise ValueError(f"invalid app-env {field}")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"app-env {field} must be a normalized absolute path")
+    owned = open_session_dir(path, create=False, lock=False, check_sockets=False)
+    owned.close()
+    return owned.path
+
+
+def _validate_socket_basename(runtime_dir: OwnedDir, value: object, field: str, uid: int) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or "/" in value
+        or "\0" in value
+        or value in (".", "..")
+    ):
+        raise ValueError(f"invalid app-env {field} basename")
+    check_unix_path(runtime_dir.path / value)
+    try:
+        st = os.stat(value, dir_fd=runtime_dir.fd, follow_symlinks=False)
+    except OSError as error:
+        raise ValueError(f"missing private socket for {field}: {error}") from error
+    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+        raise ValueError(f"expected owned Unix socket for {field}")
+    return value
+
+
+def validate_app_env(raw: bytes) -> dict:
+    import json
+
+    if not raw or len(raw) > MAX_APP_ENV_BYTES:
+        raise ValueError("invalid or oversized app-env response")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"malformed app-env JSON: {error}") from error
+    if not isinstance(data, dict) or data.get("v") != 1:
+        raise ValueError("unsupported app-env version")
+    app_id = data.get("id")
+    if not isinstance(app_id, str) or not APP_ID_RE.fullmatch(app_id):
+        raise ValueError("invalid app-env id")
+
+    uid = os.getuid()
+    runtime_path = _validate_private_dir_field(data.get("runtime"), "runtime", uid)
+    home_raw = data.get("home", data.get("runtime"))
+    home_path = _validate_private_dir_field(home_raw, "home", uid)
+
+    rt_dir = open_session_dir(runtime_path, create=False, lock=False, check_sockets=False)
+    try:
+        wayland = _validate_socket_basename(rt_dir, data.get("wayland"), "wayland", uid)
+        sway = _validate_socket_basename(rt_dir, data.get("sway"), "sway", uid)
+        dbus_raw = data.get("dbus", "bus")
+        dbus = _validate_socket_basename(rt_dir, dbus_raw, "dbus", uid)
+    finally:
+        rt_dir.close()
+
+    display = data.get("display")
+    if display is not None:
+        if not isinstance(display, str) or not DISPLAY_RE.fullmatch(display):
+            raise ValueError("invalid app-env display")
+
+    scope = data.get("scope")
+    if scope is not None:
+        if not isinstance(scope, str) or scope != f"cua-{app_id}.scope":
+            raise ValueError("invalid app-env scope")
+
+    return {
+        "v": 1,
+        "id": app_id,
+        "runtime": runtime_path,
+        "home": home_path,
+        "wayland": wayland,
+        "sway": sway,
+        "dbus": dbus,
+        "display": display,
+        "scope": scope,
+    }
 
 
 class ManagedGroup:

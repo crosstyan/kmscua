@@ -187,7 +187,7 @@ def check_geometry(swaysock, width, height):
     ):
         raise RuntimeError("unexpected private output geometry")
 
-def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer):
+def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer, app_env_payload):
     def run(*cmd, data=None):
         return subprocess.run(
             cmd, input=data, capture_output=True, env=env, timeout=5, check=True
@@ -221,6 +221,8 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer):
                 if tablet:
                     info["tablet"] = True
                 return json.dumps(info).encode() + b"\n"
+            case ["app-env"]:
+                return app_env_payload
             case ["focus"]:
                 return json.dumps(focused(query("get_tree")) or {}).encode() + b"\n"
             case ["screencopy"]:
@@ -258,9 +260,10 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer):
     server.listen(8)
     server.settimeout(0.1)
     while True:
-        owner_rc = app.exited_status()
-        if owner_rc is not None:
-            return owner_rc
+        if app is not None:
+            owner_rc = app.exited_status()
+            if owner_rc is not None:
+                return owner_rc
         if sway.exited_status() is not None or bus.exited_status() is not None:
             raise RuntimeError("private compositor or session bus exited")
         try:
@@ -284,16 +287,21 @@ def serve(server, preview, env, sway, bus, app, width, height, tablet, pointer):
 
 def main():
     parser = argparse.ArgumentParser(
-        usage="start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] -- PROGRAM [ARG...]"
+        usage="start SESSION-DIR [--size WIDTHxHEIGHT] [--tablet] [--xwayland] [-- PROGRAM [ARG...]]"
     )
     parser.add_argument("directory", type=Path)
     parser.add_argument("--size", default="1280x720")
     parser.add_argument("--tablet", action="store_true", help="enable the private wlroots tablet")
     parser.add_argument("--xwayland", action="store_true", help="enable a private X11 display")
-    if "--" not in sys.argv or sys.argv.index("--") == len(sys.argv) - 1:
-        parser.error("a program is required after --")
-    split = sys.argv.index("--")
-    args = parser.parse_args(sys.argv[1:split])
+    if "--" in sys.argv:
+        split = sys.argv.index("--")
+        if split == len(sys.argv) - 1:
+            parser.error("a program is required after --")
+        args = parser.parse_args(sys.argv[1:split])
+        app_argv = sys.argv[split + 1 :]
+    else:
+        args = parser.parse_args(sys.argv[1:])
+        app_argv = None
     width, height = map(int, args.size.lower().split("x"))
     if not (160 <= width <= 4096 and 120 <= height <= 4096):
         parser.error("size outside 160x120..4096x4096")
@@ -387,9 +395,39 @@ def main():
                     subprocess.run(["xdotool", "keyup", "Shift_L"], env=env, timeout=5, check=True)
                 for key in ("GDK_BACKEND", "QT_QPA_PLATFORM", "MOZ_ENABLE_WAYLAND"):
                     del env[key]
-            guest_env = dict(env, KMSCUA_APP_ID=app_id)
-            app = spawn_group(*sys.argv[split + 1 :], child_env=guest_env)
-            return serve(server, preview, env, sway, bus, app, width, height, tablet, pointer)
+            app_env_payload = (
+                json.dumps(
+                    {
+                        "v": 1,
+                        "id": app_id,
+                        "runtime": str(runtime),
+                        "home": str(home_dir.path),
+                        "wayland": Path(env["WAYLAND_DISPLAY"]).name,
+                        "sway": Path(env["SWAYSOCK"]).name,
+                        "dbus": "bus",
+                        "display": env.get("DISPLAY"),
+                        "scope": None,
+                    },
+                    separators=(",", ":"),
+                ).encode()
+                + b"\n"
+            )
+            if app_argv is not None:
+                guest_env = dict(env, KMSCUA_APP_ID=app_id)
+                app = spawn_group(*app_argv, child_env=guest_env)
+            return serve(
+                server,
+                preview,
+                env,
+                sway,
+                bus,
+                app,
+                width,
+                height,
+                tablet,
+                pointer,
+                app_env_payload,
+            )
         finally:
             teardown_deadline = time.monotonic() + 5.0
             for listener in (server, preview):
