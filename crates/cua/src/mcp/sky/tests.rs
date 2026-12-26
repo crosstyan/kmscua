@@ -960,11 +960,24 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         }
     }
 
+    struct KeyGate {
+        received: Arc<tokio::sync::Notify>,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl KeyGate {
+        fn release(&self) {
+            let (lock, cv) = &*self.gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
     struct MockCuad {
         stop: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<Request>>>,
         next_screenshot_delay_ms: Arc<std::sync::atomic::AtomicU64>,
-        next_key_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        next_key_gate: Arc<Mutex<Option<KeyGate>>>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -977,8 +990,14 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
             self.next_screenshot_delay_ms.store(ms, Ordering::Release);
         }
 
-        fn delay_next_key_ms(&self, ms: u64) {
-            self.next_key_delay_ms.store(ms, Ordering::Release);
+        fn hold_next_key(&self) -> KeyGate {
+            let g = KeyGate {
+                received: Arc::new(tokio::sync::Notify::new()),
+                gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            };
+            *self.next_key_gate.lock().unwrap() =
+                Some(KeyGate { received: g.received.clone(), gate: g.gate.clone() });
+            g
         }
 
         fn bind_with_hook(
@@ -993,11 +1012,11 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
             let stop = Arc::new(AtomicBool::new(false));
             let calls = Arc::new(Mutex::new(Vec::new()));
             let next_screenshot_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let next_key_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let next_key_gate: Arc<Mutex<Option<KeyGate>>> = Arc::new(Mutex::new(None));
             let stop_bg = stop.clone();
             let calls_bg = calls.clone();
             let delay_bg = next_screenshot_delay_ms.clone();
-            let key_delay_bg = next_key_delay_ms.clone();
+            let key_gate_bg = next_key_gate.clone();
             let handle = std::thread::spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     let mut stream = match listener.accept() {
@@ -1058,9 +1077,18 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                             })
                         }
                         Request::KeyCombo { .. } => {
-                            let d = key_delay_bg.swap(0, Ordering::AcqRel);
-                            if d > 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(d));
+                            if let Some(kg) = key_gate_bg.lock().unwrap().take() {
+                                kg.received.notify_waiters();
+                                let (lock, cv) = &*kg.gate;
+                                let mut done = lock.lock().unwrap();
+                                while !*done {
+                                    let (next, res) =
+                                        cv.wait_timeout(done, std::time::Duration::from_secs(2)).unwrap();
+                                    done = next;
+                                    if res.timed_out() {
+                                        break;
+                                    }
+                                }
                             }
                             json!({})
                         }
@@ -1079,7 +1107,7 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
                     let _ = write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &payload);
                 }
             });
-            Self { stop, calls, next_screenshot_delay_ms, next_key_delay_ms, handle: Some(handle) }
+            Self { stop, calls, next_screenshot_delay_ms, next_key_gate, handle: Some(handle) }
         }
 
         fn take(&self) -> Vec<Request> {
@@ -1582,10 +1610,10 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
     call(&r2_srv, "left_mouse_down", json!({})).await.unwrap();
     call(&r2_srv, "left_mouse_up", json!({})).await.unwrap();
 
-    // 11. R3 B1: Cancelling `press_key` (`repeat: 100`) while the first key reply is delayed
-    // stops immediately after that single call instead of sending 99 more combos!
+    // 11. R3 B1 & R4 Nit 1: Cancelling `press_key` (`repeat: 100`) deterministically once the
+    // first key arrives at MockCuad stops immediately after that single call (no 99 extra sends)!
     r2_d.take();
-    r2_d.delay_next_key_ms(80);
+    let key_gate = r2_d.hold_next_key();
     let (s_r3k, _o_r3k) = tokio::io::duplex(64);
     let svc_r3k = serve_directly(r2_srv.clone(), s_r3k, None);
     let ctx_r3k = RequestContext::new(NumberOrString::Number(31), svc_r3k.peer().clone());
@@ -1596,8 +1624,9 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
             .with_arguments(json!({"key":"a", "repeat": 100}).as_object().unwrap().clone());
         srv_r3k.call_tool(req, ctx_r3k).await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    key_gate.received.notified().await;
     ct_r3k.cancel();
+    key_gate.release();
     assert!(key_fut.await.unwrap().is_err());
     let key_calls = r2_d.take();
     assert_eq!(key_calls.len(), 1, "cancelled repeat=100 press_key must stop after 1 send: {key_calls:?}");

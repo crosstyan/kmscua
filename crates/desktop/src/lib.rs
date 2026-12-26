@@ -376,6 +376,47 @@ fn guarded_paste_preflights_before_writing_clipboard() {
     assert!(cancel_err.to_string().contains("cancelled"), "{cancel_err}");
     assert_eq!(cancel_mock.calls.lock().unwrap().len(), 1, "must stop after first chunk");
     assert_eq!(cancel_pastes.load(Ordering::Acquire), 0, "cancelled typing must not write clipboard");
+
+    // Cancelling DURING slow clipboard helper discovery OR right before feeding stdin never writes
+    // clipboard bytes and reaps any already-spawned helper!
+    struct NoopBackend;
+    impl Backend for NoopBackend {
+        fn call(&self, _req: &Request) -> Result<kmscua::Reply> {
+            Ok(kmscua::Reply::ok(serde_json::json!({}), vec![]))
+        }
+    }
+    let cancel_during_lookup = AtomicBool::new(false);
+    let err_lookup = paste_with_lookup_cancellable(
+        &NoopBackend,
+        "secret",
+        "ctrl+v",
+        &|| cancel_during_lookup.load(Ordering::Acquire),
+        || {
+            cancel_during_lookup.store(true, Ordering::Release);
+            Some(("/bin/cat", &[] as &[&str]))
+        },
+        || {},
+    )
+    .unwrap_err();
+    assert!(err_lookup.to_string().contains("cancelled"), "{err_lookup}");
+
+    let cancel_before_stdin = AtomicBool::new(false);
+    let out_file = tempfile::NamedTempFile::new().unwrap();
+    let out_arg = format!("cat > {}", out_file.path().display());
+    let out_args_vec = ["-c", out_arg.as_str()];
+    let err_stdin = paste_with_lookup_cancellable(
+        &NoopBackend,
+        "must-not-write",
+        "ctrl+v",
+        &|| cancel_before_stdin.load(Ordering::Acquire),
+        || Some(("/bin/sh", &out_args_vec)),
+        || {
+            cancel_before_stdin.store(true, Ordering::Release);
+        },
+    )
+    .unwrap_err();
+    assert!(err_stdin.to_string().contains("cancelled"), "{err_stdin}");
+    assert!(std::fs::read(out_file.path()).unwrap_or_default().is_empty(), "cancelled paste wrote stdin!");
 }
 
 fn clipboard() -> Option<(&'static str, &'static [&'static str])> {
@@ -404,16 +445,37 @@ fn paste_cancellable(
     chord: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
+    paste_with_lookup_cancellable(c, text, chord, is_cancelled, clipboard, || {})
+}
+
+fn paste_with_lookup_cancellable<'a>(
+    c: &dyn Backend,
+    text: &str,
+    chord: &str,
+    is_cancelled: &dyn Fn() -> bool,
+    lookup: impl FnOnce() -> Option<(&'a str, &'a [&'a str])>,
+    before_stdin_write: impl FnOnce(),
+) -> Result<()> {
     if is_cancelled() {
         bail!("request cancelled");
     }
-    let (bin, args) = clipboard().context("no clipboard helper for the selected display")?;
+    let (bin, args) = lookup().context("no clipboard helper for the selected display")?;
+    if is_cancelled() {
+        bail!("request cancelled");
+    }
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
+    before_stdin_write();
+    if is_cancelled() {
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("request cancelled");
+    }
     let sent = child.stdin.take().unwrap().write_all(text.as_bytes());
     let out = child.wait_with_output()?;
     if !out.status.success() {

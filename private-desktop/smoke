@@ -906,7 +906,7 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         raise AssertionError(f"timed out waiting for SignalLatch installation on pid {pid}")
 
     def _wait_child_recorded_signal(log_path: Path, signum: int, timeout_s: float = 3.0) -> None:
-        want = str(signum)
+        want = str(int(signum))
         until = time.monotonic() + timeout_s
         while time.monotonic() < until:
             if log_path.is_file():
@@ -914,7 +914,7 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
                 if want in recorded:
                     return
             time.sleep(0.005)
-        raise AssertionError(f"timed out waiting for child SignalLatch to record signal {signum}")
+        raise AssertionError(f"timed out waiting for child SignalLatch to record signal {int(signum)}")
 
     bystander = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -922,23 +922,30 @@ def check_orphan_sweep_and_pidfd_safety(base_env):
         start_new_session=True,
     )
     try:
-        # 4a. Synchronized repeated signals during startup: wait until child Python handler records
-        # SIGTERM (failing hard on timeout), then send SIGHUP!
+        # 4a. Synchronized repeated signals during startup: hold child at startup checkpoint until
+        # BOTH SIGTERM and SIGHUP are recorded by Python's SignalLatch, then release and verify 143!
         with tempfile.TemporaryDirectory() as s_early, tempfile.TemporaryDirectory() as sig_td:
             sig_log_early = Path(sig_td) / "signals.log"
+            hold_early = Path(sig_td) / "startup.hold"
+            hold_early.write_text("hold")
             p_early = subprocess.Popen(
                 [HERE / "start", s_early, "--size", "640x480"],
-                env=dict(base_env, _KMSCUA_TEST_SIGNAL_LOG=str(sig_log_early)),
+                env=dict(
+                    base_env,
+                    _KMSCUA_TEST_SIGNAL_LOG=str(sig_log_early),
+                    _KMSCUA_TEST_STARTUP_HOLD_FILE=str(hold_early),
+                ),
             )
-            _wait_signal_handlers_installed(p_early.pid)
-            p_early.send_signal(signal.SIGTERM)
-            _wait_child_recorded_signal(sig_log_early, signal.SIGTERM)
             try:
+                _wait_signal_handlers_installed(p_early.pid)
+                p_early.send_signal(signal.SIGTERM)
+                _wait_child_recorded_signal(sig_log_early, signal.SIGTERM)
                 p_early.send_signal(signal.SIGHUP)
-            except ProcessLookupError:
-                pass
+                _wait_child_recorded_signal(sig_log_early, signal.SIGHUP)
+            finally:
+                hold_early.unlink(missing_ok=True)
             rc_early = p_early.wait(timeout=6)
-            assert rc_early == 128 + signal.SIGTERM, rc_early
+            assert rc_early == 128 + int(signal.SIGTERM), rc_early
             assert not (Path(s_early) / "control.sock").exists()
 
         # 4a-bis. R2 Blocker #5b: Deterministic unit + live test that latching SIGTERM between
@@ -1521,7 +1528,112 @@ def check_memory_scope(base_env):
         assert time.monotonic() - t_fifo < 0.25, "FIFO without writer blocked consumer!"
         assert fifo_path.exists(), "FIFO must not be unlinked on rejection"
         fifo_path.unlink()
+
+        # R4 SF#1: Valid `.ack` linked AND `marker_name` unlinked between `_has_valid_ack()` and
+        # `os.stat(marker_name)` MUST recheck `.ack` and succeed, while genuine disappearance with
+        # no `.ack` fails closed immediately!
+        race_ack_token = "aa11bb22cc33dd44"
+        race_marker = hs_dir_path / f".scope-{race_ack_token}"
+        race_ack = hs_dir_path / f".scope-{race_ack_token}.ack"
+
+        def _link_ack_and_unlink_marker():
+            os.link(race_marker, race_ack)
+            race_marker.unlink()
+
+        publish_and_wait_scope_ack(
+            hs_owned,
+            token=race_ack_token,
+            unit=hs_unit,
+            pid=777,
+            ack_timeout=0.5,
+            _after_first_ack_miss=_link_ack_and_unlink_marker,
+        )
+        assert not race_marker.exists() and not race_ack.exists()
+
+        vanish_token = "5566778899aabbcc"
+        vanish_marker = hs_dir_path / f".scope-{vanish_token}"
+        try:
+            publish_and_wait_scope_ack(
+                hs_owned,
+                token=vanish_token,
+                unit=hs_unit,
+                pid=777,
+                ack_timeout=0.5,
+                _after_first_ack_miss=lambda: vanish_marker.unlink(),
+            )
+        except RuntimeError as err:
+            assert "disappeared without acknowledgement" in str(err), err
+        else:
+            raise AssertionError("expected missing marker without .ack to fail closed")
         hs_owned.close()
+
+        # R4 Blocker #1: An exception in `cleanup_scope_ack_if_same` MUST NOT skip scoped child
+        # termination or `cleanup_verified_scope`, and MUST still be reported afterward!
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        _sc_spec = spec_from_loader("kmscua_start_scope_err", SourceFileLoader("kmscua_start_scope_err", str(HERE / "start")))
+        assert _sc_spec is not None and _sc_spec.loader is not None
+        _sc_mod = module_from_spec(_sc_spec)
+        _sc_spec.loader.exec_module(_sc_mod)
+
+        stage_trace: list[str] = []
+        ok_bin = Path(parent) / "ok-systemd-bin"
+        ok_bin.mkdir()
+        (ok_bin / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+        (ok_bin / "systemctl").chmod(0o755)
+        (ok_bin / "systemd-run").write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('systemd-run --expand-environment=no')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        (ok_bin / "systemd-run").chmod(0o755)
+
+        sc_latch = _sc_mod.SignalLatch()
+        try:
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "PATH": f"{ok_bin}:{os.environ.get('PATH', '')}",
+                        "_KMSCUA_TEST_CGROUP_ROOT": str(fake_cg_v2),
+                    },
+                ),
+                mock.patch.object(
+                    _sc_mod,
+                    "_terminate_scoped_child_bounded",
+                    side_effect=lambda *_a, **_kw: (stage_trace.append("terminate"), True)[1],
+                ),
+                mock.patch.object(
+                    _sc_mod,
+                    "cleanup_verified_scope",
+                    side_effect=lambda *_a, **_kw: (stage_trace.append("cleanup_scope"), True)[1],
+                ),
+                mock.patch.object(
+                    _sc_mod,
+                    "cleanup_scope_ack_if_same",
+                    side_effect=PermissionError("injected marker cleanup EACCES"),
+                ),
+            ):
+                try:
+                    _sc_mod.supervise_scoped_launch(
+                        Path(parent) / "s-marker-err",
+                        "512M",
+                        512 << 20,
+                        None,
+                        None,
+                        latch=sc_latch,
+                    )
+                except PermissionError as perr:
+                    assert "injected marker cleanup EACCES" in str(perr), perr
+                else:
+                    raise AssertionError("expected marker cleanup PermissionError to propagate")
+            assert stage_trace == ["terminate", "cleanup_scope"], stage_trace
+        finally:
+            sc_latch.close()
 
         # SF#2a & R2 SF#3: Failed scope cleanup reports failure (False) when root `cgroup.procs` is
         # populated, when root `cgroup.procs` is empty (`""`) while `cgroup.events` has `populated 1`

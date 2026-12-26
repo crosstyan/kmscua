@@ -88,8 +88,9 @@ class SignalLatch:
             pass
 
     def record(self, signum: int, _frame: object = None) -> None:
+        sig_int = int(signum)
         if self.first_signal is None:
-            self.first_signal = signum
+            self.first_signal = sig_int
         self.signal_count += 1
         if self._trace_path:
             try:
@@ -99,7 +100,7 @@ class SignalLatch:
                     0o600,
                 )
                 try:
-                    os.write(tfd, f"{signum}\n".encode("ascii"))
+                    os.write(tfd, f"{sig_int}\n".encode("ascii"))
                 finally:
                     os.close(tfd)
             except OSError:
@@ -728,15 +729,21 @@ def supervise_scoped_launch(
     verified_unit: str | None = None
     verified_cg_dir: Path | None = None
     verified_marker_id: tuple[int, int] | None = None
+    verified_marker_fd: int = -1
     shutdown_deadline: float | None = None
     forwarded_signals = 0
     cleanup_ok = True
 
-    def _record_verified(u_name: str, cg_path: Path, m_id: tuple[int, int]) -> None:
-        nonlocal verified_unit, verified_cg_dir, verified_marker_id
+    def _record_verified(
+        u_name: str, cg_path: Path, m_id: tuple[int, int], pinned_fd: int
+    ) -> None:
+        nonlocal verified_unit, verified_cg_dir, verified_marker_id, verified_marker_fd
+        if verified_marker_fd >= 0:
+            os.close(verified_marker_fd)
         verified_unit = u_name
         verified_cg_dir = cg_path
         verified_marker_id = m_id
+        verified_marker_fd = pinned_fd
 
     def _sync_signal(budget_s: float) -> None:
         nonlocal shutdown_deadline, forwarded_signals
@@ -800,26 +807,55 @@ def supervise_scoped_launch(
                 latch.drain_wake()
     finally:
         cleanup_deadline = time.monotonic() + 4.5
-        cleanup_scope_ack_if_same(norm_dir, token, verified_marker_id)
-        if verified_cg_dir is not None and child.poll() is None and verified_cg_dir.is_dir():
-            kill_knob = verified_cg_dir / "cgroup.kill"
-            if kill_knob.is_file():
-                try:
-                    kill_knob.write_text("1\n")
-                except OSError:
-                    pass
-        grace = 0.2 if shutdown_deadline is not None else 1.5
-        if not _terminate_scoped_child_bounded(child, grace_s=grace, kill_wait_s=1.5):
+        stage_error: BaseException | None = None
+        marker_error: BaseException | None = None
+
+        try:
+            if verified_cg_dir is not None and child.poll() is None and verified_cg_dir.is_dir():
+                kill_knob = verified_cg_dir / "cgroup.kill"
+                if kill_knob.is_file():
+                    try:
+                        kill_knob.write_text("1\n")
+                    except OSError:
+                        pass
+            grace = 0.2 if shutdown_deadline is not None else 1.5
+            if not _terminate_scoped_child_bounded(child, grace_s=grace, kill_wait_s=1.5):
+                cleanup_ok = False
+        except BaseException as err:
             cleanup_ok = False
-        if not cleanup_verified_scope(
-            verified_unit,
-            verified_cg_dir,
-            systemctl=systemctl,
-            deadline=cleanup_deadline,
-        ):
+            stage_error = stage_error or err
+
+        try:
+            if not cleanup_verified_scope(
+                verified_unit,
+                verified_cg_dir,
+                systemctl=systemctl,
+                deadline=cleanup_deadline,
+            ):
+                cleanup_ok = False
+        except BaseException as err:
             cleanup_ok = False
-        if not cleanup_ok and sys.exc_info()[0] is None:
-            raise RuntimeError(f"failed to clean up transient scope {verified_unit or unit}")
+            stage_error = stage_error or err
+
+        try:
+            fd_to_close, verified_marker_fd = verified_marker_fd, -1
+            cleanup_scope_ack_if_same(
+                norm_dir,
+                token,
+                verified_marker_id,
+                pinned_fd=fd_to_close,
+            )
+        except BaseException as err:
+            cleanup_ok = False
+            marker_error = err
+
+        if sys.exc_info()[0] is None:
+            if stage_error is not None:
+                raise stage_error
+            if marker_error is not None:
+                raise marker_error
+            if not cleanup_ok:
+                raise RuntimeError(f"failed to clean up transient scope {verified_unit or unit}")
 
 
 def main(latch: SignalLatch | None = None) -> int:
@@ -999,6 +1035,13 @@ def _main_with_latch(latch: SignalLatch) -> int:
         app: ManagedGroup | None = None
         preview_srv: PreviewServer | None = None
         exit_rc = 0
+        startup_hold_file = os.environ.get("_KMSCUA_TEST_STARTUP_HOLD_FILE")
+        if startup_hold_file:
+            hold_until = time.monotonic() + 3.0
+            while os.path.exists(startup_hold_file) and time.monotonic() < hold_until:
+                readable, _, _ = select.select([latch.wake_fd], [], [], 0.01)
+                if readable:
+                    latch.drain_wake()
         try:
             if latch.first_signal is not None:
                 exit_rc = 128 + latch.first_signal

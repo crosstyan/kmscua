@@ -104,9 +104,13 @@ codex mcp add x11-browser -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u WAYLA
       cleanup() {
         kill -TERM "$browser" 2>/dev/null || true
         wait "$browser" 2>/dev/null || true
-        rc=0
-        pgrep -f -- "--user-data-dir=$profile" >/dev/null 2>&1 || rc=$?
-        if ! kill -0 "$browser" 2>/dev/null && [ "$rc" -eq 1 ]; then
+        ps_rc=0
+        ps_out=$(ps -eww -o args=) || ps_rc=$?
+        grep_rc=0
+        if [ "$ps_rc" -eq 0 ]; then
+          printf "%s\n" "$ps_out" | grep -Fq -- "--user-data-dir=$profile" || grep_rc=$?
+        fi
+        if ! kill -0 "$browser" 2>/dev/null && [ "$ps_rc" -eq 0 ] && [ "$grep_rc" -eq 1 ]; then
           rm -rf -- "$profile"
         else
           printf "retaining browser profile (exit unconfirmed): %s\n" "$profile" >&2
