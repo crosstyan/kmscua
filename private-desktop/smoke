@@ -4212,6 +4212,85 @@ def check_lazy_lifetime_and_relay(base_env, xwayland, tablet):
         finally:
             os.chmod(fake_proc_svo / "910/environ", 0o600)
 
+        # Linux 5.15 (`cross-orin`) zombie `/proc/<pid>/environ` `EACCES` regression test (`#318`):
+        # When `stat` state is `Z` and `/proc/<pid>/environ` raises `EACCES`:
+        # - Whole-process exited zombie (`pidfd` `POLLIN`-ready on Linux >= 6.9, OR `pidfd_open`
+        #   raising `ESRCH` on Linux 5.15 where `thread_group_exited(pid)` fails `pidfd_open`) is
+        #   cleanly ignored -> `sweep_session_orphans(..., require_pidfd=True)` returns `True`!
+        # - Multi-threaded `Z` leader with live sibling thread (`pidfd` NOT `POLLIN`-ready) fails
+        #   closed -> `sweep_session_orphans(..., require_pidfd=True)` returns `False`!
+        if os.getuid() != 0:
+            fake_proc_z515 = td_p / "fake-proc-z515"
+            (fake_proc_z515 / "915").mkdir(parents=True, mode=0o700)
+            (fake_proc_z515 / "915/stat").write_bytes(
+                b"915 (weston-term) Z 1 915 915 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9150 0 0\n"
+            )
+            (fake_proc_z515 / "915/environ").write_bytes(
+                b"KMSCUA_APP_ID=appz515\0XDG_RUNTIME_DIR=/tmp/rtz515\0"
+            )
+            os.chmod(fake_proc_z515 / "915/environ", 0o000)
+            try:
+                def _open_ready_pipe(_pid: int, _fl: int) -> int:
+                    r_p, w_p = os.pipe()
+                    os.write(w_p, b"x")
+                    os.close(w_p)
+                    return r_p
+
+                def _open_esrch(_pid: int, _fl: int) -> int:
+                    raise ProcessLookupError(errno.ESRCH, "No such process")
+
+                unready_writers: list[int] = []
+
+                def _open_unready_pipe(_pid: int, _fl: int) -> int:
+                    r_p, w_p = os.pipe()
+                    unready_writers.append(w_p)
+                    return r_p
+
+                assert (
+                    sweep_session_orphans(
+                        "appz515",
+                        Path("/tmp/rtz515"),
+                        min_starttime=100,
+                        proc_root=fake_proc_z515,
+                        pidfd_open=_open_ready_pipe,
+                        pidfd_send=lambda _fd, _s: None,
+                        require_pidfd=True,
+                    )
+                    is True
+                ), "POLLIN-ready whole-process zombie with EACCES environ must sweep cleanly!"
+                assert (
+                    sweep_session_orphans(
+                        "appz515",
+                        Path("/tmp/rtz515"),
+                        min_starttime=100,
+                        proc_root=fake_proc_z515,
+                        pidfd_open=_open_esrch,
+                        pidfd_send=lambda _fd, _s: None,
+                        require_pidfd=True,
+                    )
+                    is True
+                ), "Linux 5.15 ESRCH pidfd_open whole-process zombie with EACCES environ must sweep cleanly!"
+                try:
+                    assert (
+                        sweep_session_orphans(
+                            "appz515",
+                            Path("/tmp/rtz515"),
+                            min_starttime=100,
+                            grace_s=0.02,
+                            deadline=time.monotonic() + 0.08,
+                            proc_root=fake_proc_z515,
+                            pidfd_open=_open_unready_pipe,
+                            pidfd_send=lambda _fd, _s: None,
+                            require_pidfd=True,
+                        )
+                        is False
+                    ), "unready pidfd on Z leader (live sibling thread) must fail closed!"
+                finally:
+                    for w_u in unready_writers:
+                        os.close(w_u)
+            finally:
+                os.chmod(fake_proc_z515 / "915/environ", 0o600)
+
         # R3 Blocker #1: `_stream_environ_has_markers` NEVER negatively classifies `EACCES`
         # (including root-owned `PR_SET_DUMPABLE=0` or foreign-GID `environ`), per-session cgroup
         # `scope_unit` positively/negatively classifies nondumpable processes, unscoped sweeps
@@ -6360,6 +6439,9 @@ def check_cua_private_lazy_e2e_and_install(cua, base_env, xwayland, tablet):
                 assert not os.path.lexists(
                     uc_etc / "systemd" / "system" / "multi-user.target.wants" / "cuad.service"
                 ), f"new boot wants link survived unconfirmed stop ({unconf_label})!"
+                assert not os.path.lexists(
+                    uc_etc / "systemd" / "system" / "cuad.service.d" / "owner.conf"
+                ), f"rejected fresh owner.conf survived unconfirmed stop ({unconf_label})!"
                 assert acct_group_flag.exists(), (
                     f"kmscua group deleted while daemon unconfirmed stopped ({unconf_label})!"
                 )

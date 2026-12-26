@@ -529,18 +529,22 @@ def _resolve_canonical_login(raw_name: str):
     return pw
 
 
-def _inspect_cuad_service_state() -> tuple[str, str, str]:
-    res = subprocess.run(
-        [
-            "systemctl",
-            "show",
-            "--property=ActiveState,SubState,InvocationID",
-            "cuad.service",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+def _inspect_cuad_service_state(*, timeout_s: float = 10.0) -> tuple[str, str, str]:
+    try:
+        res = subprocess.run(
+            [
+                "systemctl",
+                "show",
+                "--property=ActiveState,SubState,InvocationID",
+                "cuad.service",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as terr:
+        raise RuntimeError(f"systemctl show cuad.service timed out after {timeout_s:.1f}s") from terr
     out = res.stdout.decode("utf-8", errors="replace")
     err = res.stderr.decode("utf-8", errors="replace").strip()
     if res.returncode != 0:
@@ -986,105 +990,198 @@ try:
                 if attempted_service_start:
                     must_stop_new = not was_previously_active
                     stop_diag = ""
+                    uncertain_prior_invocation = False
+                    stop_deadline = time.monotonic() + 30.0
                     if was_previously_active:
-                        try:
-                            cur_act, cur_sub, cur_inv = _inspect_cuad_service_state()
-                        except (RuntimeError, OSError) as perr:
-                            allow_destructive_rollback = False
-                            stop_diag = f"cannot verify post-activation state: {perr}"
-                        else:
-                            if (
-                                cur_act == "active"
-                                and cur_sub != "auto-restart"
-                                and cur_inv == prior_invocation_id
-                            ):
-                                must_stop_new = False
-                            elif cur_act in ("inactive", "failed") and cur_sub != "auto-restart":
-                                must_stop_new = False
-                            else:
-                                must_stop_new = True
-                                stop_diag = (
-                                    f"ActiveState={cur_act},SubState={cur_sub},"
-                                    f"InvocationID={cur_inv} (prior {prior_invocation_id})"
+                        must_stop_new = False
+                        settled_prior = False
+                        for probe_attempt in range(3):
+                            if probe_attempt > 0:
+                                time.sleep(0.05)
+                            rem_t = max(0.5, min(5.0, stop_deadline - time.monotonic()))
+                            try:
+                                cur_act, cur_sub, cur_inv = _inspect_cuad_service_state(
+                                    timeout_s=rem_t
                                 )
+                            except (RuntimeError, OSError) as perr:
+                                stop_diag = f"cannot verify post-activation state: {perr}"
+                                continue
+                            if cur_act in ("inactive", "failed") and cur_sub != "auto-restart":
+                                settled_prior = True
+                                break
+                            if (
+                                bool(cur_inv)
+                                and cur_inv == prior_invocation_id
+                                and cur_sub != "auto-restart"
+                                and cur_act in ("active", "reloading")
+                            ):
+                                settled_prior = True
+                                break
+                            if bool(cur_inv) and cur_inv != prior_invocation_id:
+                                must_stop_new = True
+                                settled_prior = True
+                                stop_diag = (
+                                    f"replacement InvocationID={cur_inv} "
+                                    f"(prior {prior_invocation_id})"
+                                )
+                                break
+                            stop_diag = (
+                                f"uncertain prior service state ActiveState={cur_act},"
+                                f"SubState={cur_sub},InvocationID={cur_inv!r}"
+                            )
+                        if not settled_prior:
+                            allow_destructive_rollback = False
+                            uncertain_prior_invocation = True
+
                     if must_stop_new:
                         need_daemon_reload = True
                         confirmed_stopped = False
+                        last_stop_cmd_err = ""
                         for stop_attempt in range(3):
+                            if time.monotonic() >= stop_deadline and stop_attempt > 0:
+                                break
                             if stop_attempt > 0:
                                 time.sleep(0.05)
+                            rem_stop = max(0.5, min(10.0, stop_deadline - time.monotonic()))
                             try:
                                 stop_res = subprocess.run(
                                     ["systemctl", "stop", "cuad.service"],
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                     check=False,
+                                    timeout=rem_stop,
                                 )
                                 stop_err = stop_res.stderr.decode(
                                     "utf-8", errors="replace"
                                 ).strip()
                                 if stop_res.returncode != 0:
-                                    stop_diag = (
+                                    last_stop_cmd_err = (
                                         f"systemctl stop exited {stop_res.returncode}"
                                         + (f": {stop_err}" if stop_err else "")
                                     )
+                            except subprocess.TimeoutExpired:
+                                last_stop_cmd_err = (
+                                    f"systemctl stop timed out after {rem_stop:.1f}s"
+                                )
+                            except OSError as serr:
+                                last_stop_cmd_err = f"systemctl stop failed: {serr}"
+                            try:
                                 subprocess.run(
                                     ["systemctl", "reset-failed", "cuad.service"],
                                     stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
                                     check=False,
+                                    timeout=5.0,
                                 )
-                                st_act, st_sub, _ = _inspect_cuad_service_state()
+                            except (subprocess.TimeoutExpired, OSError):
+                                pass
+                            try:
+                                rem_show = max(0.5, min(5.0, stop_deadline - time.monotonic()))
+                                st_act, st_sub, _ = _inspect_cuad_service_state(timeout_s=rem_show)
                                 if st_act in ("inactive", "failed") and st_sub != "auto-restart":
                                     confirmed_stopped = True
                                     break
-                                stop_diag = f"ActiveState={st_act},SubState={st_sub}"
+                                state_desc = f"ActiveState={st_act},SubState={st_sub}"
+                                stop_diag = (
+                                    f"{last_stop_cmd_err}; {state_desc}"
+                                    if last_stop_cmd_err
+                                    else state_desc
+                                )
                             except (RuntimeError, OSError) as serr:
-                                stop_diag = str(serr)
+                                stop_diag = (
+                                    f"{last_stop_cmd_err}; {serr}"
+                                    if last_stop_cmd_err
+                                    else str(serr)
+                                )
                         if not confirmed_stopped:
                             allow_destructive_rollback = False
 
                     if not allow_destructive_rollback:
+                        reason_label = (
+                            "could not confirm original cuad.service invocation identity"
+                            if uncertain_prior_invocation
+                            else "could not confirm shutdown of newly activated cuad.service"
+                        )
                         _err_log(
-                            "install.sh: CRITICAL: could not confirm shutdown of newly activated "
-                            f"cuad.service ({stop_diag or 'unknown state'}); retaining live unit, "
-                            "binaries, kmscua group, and recovery backups "
-                            "(manual recovery: sudo systemctl stop cuad.service)"
+                            f"install.sh: CRITICAL: {reason_label} "
+                            f"({stop_diag or 'unknown state'}); reinstating prior owner policy "
+                            "while retaining live unit, binaries, kmscua group, and recovery backups "
+                            f"at {bin_work_dir}, {lib_backup_dir}, {systemd_unit_work_dir}, "
+                            f"{systemd_dropin_work_dir} "
+                            "(live listener may still grant access until stopped; "
+                            "manual recovery: sudo systemctl stop cuad.service)"
                         )
 
-                if allow_destructive_rollback:
-                    try:
-                        st_owner_new = _lstat_or_none(owner_new) if owner_new else None
-                        st_owner_bak = _lstat_or_none(owner_bak) if owner_bak else None
-                        eff_moved_owner = moved_owner or (owner_new_staged and st_owner_new is None)
-                        eff_had_owner = had_old_owner or (st_owner_bak is not None)
-                        if not eff_moved_owner:
+                # Always reinstate prior `owner.conf` policy (even during non-destructive recovery,
+                # preserving `owner.conf.bak` + `owner.conf.rejected` in `systemd_dropin_work_dir`
+                # when `not allow_destructive_rollback`) so future starts/reboots never inherit a
+                # rejected install's `KMSCUA_OWNER`.
+                try:
+                    st_owner_new = _lstat_or_none(owner_new) if owner_new else None
+                    st_owner_bak = _lstat_or_none(owner_bak) if owner_bak else None
+                    eff_moved_owner = moved_owner or (owner_new_staged and st_owner_new is None)
+                    eff_had_owner = had_old_owner or (st_owner_bak is not None)
+                    if not eff_moved_owner:
+                        if allow_destructive_rollback:
                             can_delete_owner_backup = True
-                        elif eff_had_owner:
-                            if st_owner_bak is None or not stat.S_ISREG(st_owner_bak.st_mode):
-                                raise OSError(errno.ENOENT, "missing owner.conf backup")
+                    elif eff_had_owner:
+                        if st_owner_bak is None or not stat.S_ISREG(st_owner_bak.st_mode):
+                            raise OSError(errno.ENOENT, "missing owner.conf backup")
+                        if allow_destructive_rollback:
                             _atomic_replace_regular(
                                 owner_bak, systemd_owner_dst, allowed_owners=(0,)
                             )
                             can_delete_owner_backup = True
-                            need_daemon_reload = True
-                        elif confirmed_absent_owner:
-                            st_cur_o = _lstat_or_none(systemd_owner_dst)
-                            if st_cur_o is not None:
-                                if stat.S_ISLNK(st_cur_o.st_mode) or not stat.S_ISREG(
-                                    st_cur_o.st_mode
-                                ):
-                                    raise RuntimeError("refusing to unlink non-regular owner.conf")
-                                os.unlink(systemd_owner_dst)
-                                need_daemon_reload = True
-                            can_delete_owner_backup = True
                         else:
-                            raise RuntimeError("unconfirmed prior owner.conf state")
-                    except BaseException as rerr:
-                        _err_log(
-                            f"install.sh: failed to restore {systemd_owner_dst} ({rerr}); retaining backup at {systemd_dropin_work_dir}"
-                        )
+                            assert systemd_dropin_work_dir is not None
+                            rej_p = os.path.join(systemd_dropin_work_dir, "owner.conf.rejected")
+                            st_cur_o = _lstat_or_none(systemd_owner_dst)
+                            if (
+                                st_cur_o is not None
+                                and stat.S_ISREG(st_cur_o.st_mode)
+                                and _lstat_or_none(rej_p) is None
+                            ):
+                                _backup_regular_preserve_metadata(
+                                    systemd_owner_dst, rej_p, st_cur_o
+                                )
+                            rest_tmp = os.path.join(systemd_dropin_work_dir, "owner.conf.restore")
+                            if _lstat_or_none(rest_tmp) is not None:
+                                os.unlink(rest_tmp)
+                            _backup_regular_preserve_metadata(owner_bak, rest_tmp, st_owner_bak)
+                            _atomic_replace_regular(
+                                rest_tmp, systemd_owner_dst, allowed_owners=(0,)
+                            )
+                        need_daemon_reload = True
+                    elif confirmed_absent_owner:
+                        st_cur_o = _lstat_or_none(systemd_owner_dst)
+                        if st_cur_o is not None:
+                            if stat.S_ISLNK(st_cur_o.st_mode) or not stat.S_ISREG(
+                                st_cur_o.st_mode
+                            ):
+                                raise RuntimeError("refusing to unlink non-regular owner.conf")
+                            if (
+                                not allow_destructive_rollback
+                                and systemd_dropin_work_dir is not None
+                            ):
+                                rej_p = os.path.join(
+                                    systemd_dropin_work_dir, "owner.conf.rejected"
+                                )
+                                if _lstat_or_none(rej_p) is None:
+                                    _backup_regular_preserve_metadata(
+                                        systemd_owner_dst, rej_p, st_cur_o
+                                    )
+                            os.unlink(systemd_owner_dst)
+                            need_daemon_reload = True
+                        if allow_destructive_rollback:
+                            can_delete_owner_backup = True
+                    else:
+                        raise RuntimeError("unconfirmed prior owner.conf state")
+                except BaseException as rerr:
+                    _err_log(
+                        f"install.sh: failed to restore {systemd_owner_dst} ({rerr}); retaining backup at {systemd_dropin_work_dir}"
+                    )
 
+                if allow_destructive_rollback:
                     try:
                         st_unit_new = _lstat_or_none(unit_new) if unit_new else None
                         st_unit_bak = _lstat_or_none(unit_bak) if unit_bak else None
@@ -1156,13 +1253,14 @@ try:
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             check=False,
+                            timeout=10.0,
                         )
                         rel_err = rel_res.stderr.decode("utf-8", errors="replace").strip()
                         if rel_res.returncode != 0:
                             _err_log(
                                 f"install.sh: recovery systemctl daemon-reload failed (exit {rel_res.returncode}): {rel_err}"
                             )
-                    except OSError as rel_err:
+                    except (subprocess.TimeoutExpired, OSError) as rel_err:
                         _err_log(f"install.sh: recovery systemctl daemon-reload failed: {rel_err}")
 
             if allow_destructive_rollback:

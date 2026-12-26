@@ -2163,18 +2163,24 @@ def parse_stat_state_and_starttime(stat_bytes: bytes) -> tuple[bytes, bytes, int
     return state, ticks, int(sid_raw)
 
 
-def parse_stat_pgrp_and_starttime(stat_bytes: bytes) -> tuple[int, bytes] | None:
+def parse_stat_state_pgrp_and_starttime(stat_bytes: bytes) -> tuple[bytes, int, bytes] | None:
     idx = stat_bytes.rfind(b")")
     if idx < 0:
         return None
     fields = stat_bytes[idx + 1 :].split()
     if len(fields) <= 19:
         return None
+    state = fields[0]
     pgrp_raw = fields[2]
     ticks = fields[19]
     if not ticks.isdigit() or not pgrp_raw.lstrip(b"-").isdigit():
         return None
-    return int(pgrp_raw), ticks
+    return state, int(pgrp_raw), ticks
+
+
+def parse_stat_pgrp_and_starttime(stat_bytes: bytes) -> tuple[int, bytes] | None:
+    parsed = parse_stat_state_pgrp_and_starttime(stat_bytes)
+    return (parsed[1], parsed[2]) if parsed is not None else None
 
 
 def parse_stat_starttime(stat_bytes: bytes) -> bytes | None:
@@ -2391,6 +2397,54 @@ def _cgroup_parts_within_scope(
     )
 
 
+def _classify_zombie_thread_group(
+    pid: int,
+    ticks: bytes,
+    *,
+    uid: int,
+    proc_root: Path,
+    strict: bool,
+    pidfd_open=None,
+    pidfd_poll=None,
+) -> str:
+    """Classify a `Z`/`X`/`x` task via kernel `pidfd` thread-group exit readiness.
+    On Linux 5.15 (`cross-orin`), `/proc/<zombie>/environ` raises `EACCES` instead of `ESRCH`;
+    meanwhile `pidfd_open(pid, 0)` raises `ESRCH` once `thread_group_exited(pid)` is true (Linux
+    < 6.9) or returns a `POLLIN`-ready `pidfd` (Linux >= 6.9), whereas a zombie thread-group
+    leader with live sibling threads opens a non-ready `pidfd` (`poll(0) == []`)."""
+    if proc_root != Path("/proc") and pidfd_open is _DEFAULT_FN:
+        return "unknown"
+    open_fn = getattr(os, "pidfd_open", None) if pidfd_open is _DEFAULT_FN else pidfd_open
+    if open_fn is None:
+        return "unknown"
+    try:
+        pfd = open_fn(pid, 0)
+    except ProcessLookupError:
+        return "dead"
+    except OSError as err:
+        if err.errno in (errno.ESRCH, errno.ENOENT):
+            return "dead"
+        return "unknown"
+    try:
+        inc = _verify_pid_incarnation(
+            pid, ticks, uid=uid, proc_root=proc_root, strict=strict
+        )
+        if inc is None or inc is False:
+            return "dead"
+        if pidfd_poll is None:
+            try:
+                if stat.S_ISCHR(os.fstat(pfd).st_mode):
+                    return "unknown"
+            except OSError:
+                return "unknown"
+        exited, poll_err = _pidfd_poll_exited(pfd, poll_fn=pidfd_poll)
+        if poll_err is not None:
+            return "unknown"
+        return "dead" if exited else "live_siblings"
+    finally:
+        os.close(pfd)
+
+
 def match_session_orphan(
     pid: int,
     *,
@@ -2401,8 +2455,12 @@ def match_session_orphan(
     min_starttime: int | None = None,
     scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
+    pidfd_open=None,
+    pidfd_poll=None,
     strict: bool = False,
 ) -> bytes | None:
+    if pidfd_open is None:
+        pidfd_open = _DEFAULT_FN
     scope_prefix_parts = (
         _normalize_scope_prefix_parts(scope_unit) if scope_unit is not None else None
     )
@@ -2427,16 +2485,30 @@ def match_session_orphan(
         return None
     if raw_stat is None:
         return None
-    parsed = parse_stat_pgrp_and_starttime(raw_stat)
+    parsed = parse_stat_state_pgrp_and_starttime(raw_stat)
     if parsed is None:
         if strict:
             raise _ProcInspectError(f"malformed stat for {pdir}")
         return None
-    pgrp, ticks = parsed
+    state, pgrp, ticks = parsed
     if exclude_pgids and pgrp in exclude_pgids:
         return None
     if min_starttime is not None and int(ticks) < min_starttime:
         return None
+
+    zombie_group_state: str | None = None
+    if state in (b"Z", b"X", b"x"):
+        zombie_group_state = _classify_zombie_thread_group(
+            pid,
+            ticks,
+            uid=uid,
+            proc_root=proc_root,
+            strict=strict,
+            pidfd_open=pidfd_open,
+            pidfd_poll=pidfd_poll,
+        )
+        if zombie_group_state == "dead":
+            return None
 
     # When a dedicated per-session cgroup v2 scope subtree is active, `/proc/<pid>/cgroup`
     # (mode 0444 even under `PR_SET_DUMPABLE=0`) provides independent per-session membership proof:
@@ -2450,6 +2522,14 @@ def match_session_orphan(
             return None
         if cg_parts is not None and _cgroup_parts_within_scope(cg_parts, scope_prefix_parts):
             return ticks
+        if zombie_group_state == "live_siblings":
+            if cg_parts is not None:
+                return None
+            if strict:
+                raise _ProcInspectError(
+                    f"cannot inspect {pdir}/environ: zombie leader {pid} still has live sibling threads"
+                )
+            return None
         try:
             matched = _stream_environ_has_markers(
                 pdir / "environ", want_id, want_rt, owner_uid=uid
@@ -2461,6 +2541,13 @@ def match_session_orphan(
                 raise
             return None
         return ticks if matched else None
+
+    if zombie_group_state == "live_siblings":
+        if strict:
+            raise _ProcInspectError(
+                f"cannot inspect {pdir}/environ: zombie leader {pid} still has live sibling threads"
+            )
+        return None
 
     try:
         matched = _stream_environ_has_markers(
@@ -2485,8 +2572,12 @@ def _scan_session_orphans_with_errors(
     min_starttime: int | None = None,
     scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
+    pidfd_open=None,
+    pidfd_poll=None,
     strict_proc: bool = False,
 ) -> tuple[dict[int, bytes], list[str]]:
+    if pidfd_open is None:
+        pidfd_open = _DEFAULT_FN
     my_uid = os.getuid() if uid is None else uid
     skip = {os.getpid()} | (exclude_pids or set())
     want_id = f"KMSCUA_APP_ID={app_id}".encode()
@@ -2515,6 +2606,8 @@ def _scan_session_orphans_with_errors(
                 min_starttime=min_starttime,
                 scope_unit=scope_unit,
                 proc_root=proc_root,
+                pidfd_open=pidfd_open,
+                pidfd_poll=pidfd_poll,
                 strict=strict_proc,
             )
         except _ProcInspectError as err:
@@ -2535,6 +2628,8 @@ def scan_session_orphans(
     min_starttime: int | None = None,
     scope_unit: str | None = None,
     proc_root: Path = Path("/proc"),
+    pidfd_open=None,
+    pidfd_poll=None,
     strict_proc: bool = False,
 ) -> dict[int, bytes]:
     found, errors = _scan_session_orphans_with_errors(
@@ -2546,6 +2641,8 @@ def scan_session_orphans(
         min_starttime=min_starttime,
         scope_unit=scope_unit,
         proc_root=proc_root,
+        pidfd_open=pidfd_open,
+        pidfd_poll=pidfd_poll,
         strict_proc=strict_proc,
     )
     if strict_proc and errors:
@@ -2632,6 +2729,7 @@ def signal_verified_orphan(
             want_rt=want_rt,
             scope_unit=scope_unit,
             proc_root=proc_root,
+            pidfd_open=open_fn,
             strict=strict,
         )
         if cur_ticks != ticks:
@@ -2767,6 +2865,8 @@ def sweep_session_orphans(
                 min_starttime=min_starttime,
                 scope_unit=scope_unit,
                 proc_root=proc_root,
+                pidfd_open=open_fn,
+                pidfd_poll=pidfd_poll,
                 strict_proc=require_pidfd,
             )
         except (_ProcInspectError, OSError) as err:
