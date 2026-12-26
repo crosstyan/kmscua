@@ -292,6 +292,8 @@ import errno
 import os
 import re
 import shutil
+import grp
+import pwd
 import signal
 import stat
 import subprocess
@@ -503,6 +505,61 @@ def _backup_regular_preserve_metadata(src: str, dst: str, expected_st) -> None:
             raise _InstallAbort(f"install.sh: failed to verify hard-linked backup at {dst}", 1)
 
 
+def _is_valid_login_token(name: str) -> bool:
+    return bool(name) and not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in ('"', "'", "\\", "=", ":")
+        for ch in name
+    )
+
+
+def _resolve_canonical_login(raw_name: str):
+    if not _is_valid_login_token(raw_name):
+        raise _InstallAbort(f"install.sh: invalid target login name: {raw_name!r}", 1)
+    try:
+        pw = pwd.getpwnam(raw_name)
+    except KeyError:
+        raise _InstallAbort(
+            f"install.sh: target user login does not exist in passwd database: {raw_name!r}", 1
+        )
+    if pw.pw_name != raw_name or not _is_valid_login_token(pw.pw_name):
+        raise _InstallAbort(
+            f"install.sh: non-canonical target login name: {raw_name!r} (resolved {pw.pw_name!r})",
+            1,
+        )
+    return pw
+
+
+def _cuad_is_running_or_pending() -> tuple[bool, str]:
+    res = subprocess.run(
+        ["systemctl", "show", "--property=ActiveState,SubState", "cuad.service"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    out = res.stdout.decode("utf-8", errors="replace")
+    err = res.stderr.decode("utf-8", errors="replace").strip()
+    if res.returncode != 0:
+        ia = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "cuad.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return ia.returncode == 0, err or f"systemctl show exited {res.returncode}"
+    props: dict[str, str] = {}
+    for ln in out.splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            props[k.strip()] = v.strip()
+    active_st = props.get("ActiveState", "")
+    sub_st = props.get("SubState", "")
+    running = (
+        active_st in ("active", "activating", "reloading", "deactivating")
+        or sub_st == "auto-restart"
+    )
+    return running, f"ActiveState={active_st},SubState={sub_st}"
+
+
 def _ensure_dir_preserve_existing(target: str) -> None:
     st = _lstat_or_none(target)
     if st is not None:
@@ -580,8 +637,11 @@ moved_owner = False
 owner_new_staged = False
 created_kmscua_group = False
 had_prior_wants_link = False
-was_previously_enabled = False
-attempted_systemctl_enable = False
+was_previously_active = False
+attempted_service_start = False
+canonical_user = target_user
+target_pw = None
+kmscua_gid: int | None = None
 
 try:
     try:
@@ -646,21 +706,20 @@ try:
         _checkpoint("after_lock")
 
         if not private_only:
+            target_pw = _resolve_canonical_login(target_user)
+            canonical_user = target_pw.pw_name
             _validate_systemd_destinations()
             _ensure_dir_preserve_existing(systemd_dir)
             _ensure_dir_preserve_existing(systemd_dropin_dir)
             _validate_systemd_destinations()
             had_prior_wants_link = _lstat_or_none(systemd_wants_link) is not None
-            is_en_res = subprocess.run(
-                ["systemctl", "is-enabled", "--quiet", "cuad.service"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            was_previously_enabled = had_prior_wants_link or (is_en_res.returncode == 0)
-            if subprocess.run(["getent", "group", "kmscua"], stdout=subprocess.DEVNULL).returncode != 0:
+            was_previously_active, _ = _cuad_is_running_or_pending()
+            try:
+                kmscua_gid = grp.getgrnam("kmscua").gr_gid
+            except KeyError:
                 subprocess.run(["groupadd", "--system", "kmscua"], check=True)
                 created_kmscua_group = True
+                kmscua_gid = grp.getgrnam("kmscua").gr_gid
 
         # Build the 0755 helper tree inside a mode-0700 staging parent so partial contents are
         # never world-traversable prior to atomic publication.
@@ -732,7 +791,7 @@ try:
             unit_new_staged = True
             _stage_exclusive_regular_bytes(
                 owner_new,
-                f"[Service]\nEnvironment=KMSCUA_OWNER={target_user}\n".encode("utf-8"),
+                f"[Service]\nEnvironment=KMSCUA_OWNER={canonical_user}\n".encode("utf-8"),
                 0o644,
             )
             owner_new_staged = True
@@ -747,10 +806,7 @@ try:
                 raise _InstallAbort(
                     f"install.sh: existing binary target is not a regular file: {cua_dst}", 1
                 )
-            shutil.copy2(cua_dst, cua_bak)
-            st_cb = _lstat_or_none(cua_bak)
-            if st_cb is None or not stat.S_ISREG(st_cb.st_mode):
-                raise _InstallAbort(f"install.sh: failed to verify backup at {cua_bak}", 1)
+            _backup_regular_preserve_metadata(cua_dst, cua_bak, st_c)
             had_old_cua = True
 
         if not private_only:
@@ -762,10 +818,7 @@ try:
                     raise _InstallAbort(
                         f"install.sh: existing binary target is not a regular file: {cuad_dst}", 1
                     )
-                shutil.copy2(cuad_dst, cuad_bak)
-                st_db = _lstat_or_none(cuad_bak)
-                if st_db is None or not stat.S_ISREG(st_db.st_mode):
-                    raise _InstallAbort(f"install.sh: failed to verify backup at {cuad_bak}", 1)
+                _backup_regular_preserve_metadata(cuad_dst, cuad_bak, st_d)
                 had_old_cuad = True
 
             _validate_systemd_destinations()
@@ -837,17 +890,14 @@ try:
             _checkpoint("after_systemd_files")
 
             subprocess.run(["systemctl", "daemon-reload"], check=True)
-            attempted_systemctl_enable = True
+            attempted_service_start = True
             subprocess.run(["systemctl", "enable", "--now", "cuad.service"], check=True)
             _checkpoint("before_usermod")
-            id_res = subprocess.run(
-                ["id", "-Gn", target_user],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            if "kmscua" not in id_res.stdout.split():
-                subprocess.run(["usermod", "-aG", "kmscua", target_user], check=True)
+            assert target_pw is not None and kmscua_gid is not None
+            user_gids = set(os.getgrouplist(canonical_user, target_pw.pw_gid))
+            user_gids.add(target_pw.pw_gid)
+            if kmscua_gid not in user_gids:
+                subprocess.run(["usermod", "-aG", "kmscua", canonical_user], check=True)
 
         publish_committed = True
     except BaseException as exc:
@@ -896,6 +946,36 @@ try:
                 can_delete_owner_backup = True
             else:
                 need_daemon_reload = False
+                # Stop and verify shutdown of any newly activated `cuad.service` FIRST (before
+                # undoing unit files, binaries, helpers, or group!) while preserving a daemon
+                # that was already active before this install began.
+                if attempted_service_start and not was_previously_active:
+                    need_daemon_reload = True
+                    try:
+                        stop_res = subprocess.run(
+                            ["systemctl", "stop", "cuad.service"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            check=False,
+                        )
+                        stop_err = stop_res.stderr.decode("utf-8", errors="replace").strip()
+                        if stop_res.returncode != 0:
+                            _err_log(
+                                f"install.sh: recovery systemctl stop cuad.service failed (exit {stop_res.returncode}): {stop_err}"
+                            )
+                        subprocess.run(
+                            ["systemctl", "reset-failed", "cuad.service"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                        still_up, state_desc = _cuad_is_running_or_pending()
+                        if still_up:
+                            _err_log(
+                                f"install.sh: recovery failed to confirm cuad.service shutdown ({state_desc})"
+                            )
+                    except OSError as serr:
+                        _err_log(f"install.sh: recovery systemctl stop cuad.service failed: {serr}")
                 try:
                     st_owner_new = _lstat_or_none(owner_new) if owner_new else None
                     st_owner_bak = _lstat_or_none(owner_bak) if owner_bak else None
@@ -952,41 +1032,51 @@ try:
                         f"install.sh: failed to restore {systemd_unit_dst} ({rerr}); retaining backup at {systemd_unit_work_dir}"
                     )
 
-                if attempted_systemctl_enable and not was_previously_enabled:
+                # Reconcile `multi-user.target.wants/cuad.service` purely from its own prior
+                # link state (`had_prior_wants_link`), never trusting `is-enabled` (which returns
+                # 0 for `enabled-runtime`/`static`/`indirect`/alternate-target units) and avoiding
+                # broad `systemctl disable` (which could touch unrelated manual/`Also=` links).
+                if attempted_service_start and not had_prior_wants_link:
                     need_daemon_reload = True
                     try:
-                        dis_res = subprocess.run(
-                            ["systemctl", "disable", "cuad.service"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
                         st_wl_cur = _lstat_or_none(systemd_wants_link)
-                        if (
-                            not had_prior_wants_link
-                            and st_wl_cur is not None
-                            and stat.S_ISLNK(st_wl_cur.st_mode)
-                        ):
-                            os.unlink(systemd_wants_link)
-                            st_wl_cur = _lstat_or_none(systemd_wants_link)
-                        if dis_res.returncode != 0 and st_wl_cur is not None:
-                            _err_log(
-                                f"install.sh: recovery systemctl disable cuad.service failed (exit {dis_res.returncode}): {dis_res.stderr.strip()}"
-                            )
+                        if st_wl_cur is not None:
+                            if not stat.S_ISLNK(st_wl_cur.st_mode):
+                                _err_log(
+                                    f"install.sh: refusing to remove non-symlink at {systemd_wants_link}"
+                                )
+                            else:
+                                raw_target = os.readlink(systemd_wants_link)
+                                resolved_target = os.path.normpath(
+                                    raw_target
+                                    if os.path.isabs(raw_target)
+                                    else os.path.join(
+                                        os.path.dirname(systemd_wants_link), raw_target
+                                    )
+                                )
+                                if resolved_target != systemd_unit_dst:
+                                    _err_log(
+                                        f"install.sh: leaving unexpected symlink at {systemd_wants_link} -> {raw_target}"
+                                    )
+                                else:
+                                    os.unlink(systemd_wants_link)
                     except OSError as derr:
-                        _err_log(f"install.sh: recovery disable failed: {derr}")
+                        _err_log(
+                            f"install.sh: failed to remove newly created enablement link {systemd_wants_link}: {derr}"
+                        )
 
                 if need_daemon_reload:
                     try:
                         rel_res = subprocess.run(
                             ["systemctl", "daemon-reload"],
-                            capture_output=True,
-                            text=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
                             check=False,
                         )
+                        rel_err = rel_res.stderr.decode("utf-8", errors="replace").strip()
                         if rel_res.returncode != 0:
                             _err_log(
-                                f"install.sh: recovery systemctl daemon-reload failed (exit {rel_res.returncode}): {rel_res.stderr.strip()}"
+                                f"install.sh: recovery systemctl daemon-reload failed (exit {rel_res.returncode}): {rel_err}"
                             )
                     except OSError as rel_err:
                         _err_log(f"install.sh: recovery systemctl daemon-reload failed: {rel_err}")
@@ -1090,13 +1180,14 @@ try:
                 try:
                     gd_res = subprocess.run(
                         ["groupdel", "kmscua"],
-                        capture_output=True,
-                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
                         check=False,
                     )
+                    gd_err = gd_res.stderr.decode("utf-8", errors="replace").strip()
                     if gd_res.returncode != 0:
                         _err_log(
-                            f"install.sh: recovery groupdel kmscua failed (exit {gd_res.returncode}): {gd_res.stderr.strip()}"
+                            f"install.sh: recovery groupdel kmscua failed (exit {gd_res.returncode}): {gd_err}"
                         )
                 except OSError as gd_err:
                     _err_log(f"install.sh: recovery groupdel kmscua failed: {gd_err}")
@@ -1147,7 +1238,7 @@ if not raw_test_hook:
     time.sleep(2.0)
 subprocess.run(["systemctl", "--no-pager", "--lines=5", "status", "cuad.service"], check=False)
 
-print(f"Installed for {target_user}. Restart an existing daemon with sudo systemctl restart cuad.")
+print(f"Installed for {canonical_user}. Restart an existing daemon with sudo systemctl restart cuad.")
 print(f"codex mcp add kmscua -- {quoted_cua} mcp")
 print(f"codex mcp add kmscua-private -- {quoted_cua} --private-lazy mcp")
 PY

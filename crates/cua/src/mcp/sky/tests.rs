@@ -2302,36 +2302,48 @@ finally:
         sock_id: (u64, u64),
     }
     impl PinnedReplacementDir {
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))]
-        const O_DIRECTORY: i32 = 0o40000;
-        #[cfg(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))]
-        const O_NOFOLLOW: i32 = 0o100000;
-        #[cfg(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        ))]
-        const O_DIRECTORY: i32 = 0o200000;
-        #[cfg(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        ))]
-        const O_NOFOLLOW: i32 = 0o400000;
+        const VERIFIED_OPEN_FLAGS: Option<(i32, i32)> = {
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))]
+            {
+                Some((0o40000, 0o100000))
+            }
+            #[cfg(any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            ))]
+            {
+                Some((0o200000, 0o400000))
+            }
+            #[cfg(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc64"))]
+            {
+                Some((0x10000, 0x20000))
+            }
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc64"
+            )))]
+            {
+                None
+            }
+        };
         const O_RDONLY: i32 = 0;
         const O_CLOEXEC: i32 = 0o2000000;
         const O_PATH: i32 = 0o10000000;
@@ -2365,36 +2377,36 @@ finally:
 
         fn stat_entry_no_follow(dir: &std::fs::File, leaf: &str) -> std::io::Result<std::fs::Metadata> {
             use std::os::fd::AsRawFd;
-            let pin =
-                Self::sys_openat(dir.as_raw_fd(), leaf, Self::O_PATH | Self::O_NOFOLLOW | Self::O_CLOEXEC)?;
+            let (_, o_nofollow) = Self::VERIFIED_OPEN_FLAGS.expect("verified openat flags required");
+            let pin = Self::sys_openat(dir.as_raw_fd(), leaf, Self::O_PATH | o_nofollow | Self::O_CLOEXEC)?;
             pin.metadata()
         }
 
-        fn open(dir: &std::path::Path, sock_name: &str) -> anyhow::Result<Self> {
+        fn open(dir: &std::path::Path, sock_name: &str) -> anyhow::Result<Option<Self>> {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let Some((o_directory, o_nofollow)) = Self::VERIFIED_OPEN_FLAGS else {
+                return Ok(None);
+            };
             let parent = dir.parent().expect("replacement directory missing parent");
             let dir_leaf = dir.file_name().unwrap().to_str().unwrap().to_owned();
             let parent_fd = Self::sys_openat(
                 Self::AT_FDCWD,
                 parent.to_str().unwrap(),
-                Self::O_RDONLY | Self::O_DIRECTORY | Self::O_NOFOLLOW | Self::O_CLOEXEC,
+                Self::O_RDONLY | o_directory | o_nofollow | Self::O_CLOEXEC,
             )?;
             let dir_fd = Self::sys_openat(
                 parent_fd.as_raw_fd(),
                 &dir_leaf,
-                Self::O_RDONLY | Self::O_DIRECTORY | Self::O_NOFOLLOW | Self::O_CLOEXEC,
+                Self::O_RDONLY | o_directory | o_nofollow | Self::O_CLOEXEC,
             )?;
             let dm = dir_fd.metadata()?;
             let dir_id = (dm.dev(), dm.ino());
             let p_entry = Self::stat_entry_no_follow(&parent_fd, &dir_leaf)?;
             anyhow::ensure!((p_entry.dev(), p_entry.ino()) == dir_id, "replacement dir replaced during open");
 
-            let sock_pin = Self::sys_openat(
-                dir_fd.as_raw_fd(),
-                sock_name,
-                Self::O_PATH | Self::O_NOFOLLOW | Self::O_CLOEXEC,
-            )?;
+            let sock_pin =
+                Self::sys_openat(dir_fd.as_raw_fd(), sock_name, Self::O_PATH | o_nofollow | Self::O_CLOEXEC)?;
             let sm = sock_pin.metadata()?;
             anyhow::ensure!(sm.file_type().is_socket(), "replacement leaf is not a Unix socket");
             let sock_id = (sm.dev(), sm.ino());
@@ -2403,7 +2415,7 @@ finally:
                 (s_entry.dev(), s_entry.ino()) == sock_id,
                 "replacement socket replaced during open"
             );
-            Ok(Self {
+            Ok(Some(Self {
                 parent_fd,
                 dir_leaf,
                 dir_fd,
@@ -2411,7 +2423,7 @@ finally:
                 sock_name: sock_name.to_owned(),
                 sock_pin,
                 sock_id,
-            })
+            }))
         }
 
         fn verify_intact(&self) -> anyhow::Result<()> {
@@ -2474,11 +2486,16 @@ finally:
     // R4 SF10: Keep listener, `O_PATH` socket pin, directory FD, and parent directory FD open
     // through teardown verification, verify intact before dropping the listener, and remove ONLY
     // matching leaves through the pinned parent/dir descriptors!
-    pinned_rep.verify_intact().expect("replacement dir or socket changed during owner teardown!");
-    drop(fake_rep_listener);
-    pinned_rep
-        .unlink_and_rmdir_verified()
-        .expect("verified FD-pinned cleanup of replacement dir/socket failed!");
+    if let Some(pinned_rep) = pinned_rep {
+        pinned_rep.verify_intact().expect("replacement dir or socket changed during owner teardown!");
+        drop(fake_rep_listener);
+        pinned_rep
+            .unlink_and_rmdir_verified()
+            .expect("verified FD-pinned cleanup of replacement dir/socket failed!");
+    } else {
+        drop(fake_rep_listener);
+        let _ = std::fs::remove_dir_all(&ren_sdir);
+    }
     let _ = std::fs::remove_dir_all(&moved_sdir);
 
     // 5. Blocker 7 + R2 SF3 + R3 SF10: Transient `doctor` (`focus`) failure AND per-server

@@ -2664,8 +2664,11 @@ impl LazyTransportGuard {
     }
 
     fn record_incoming_request_line(&self, line: &[u8]) {
+        // Strip only RFC 8259 JSON whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) so control bytes
+        // like form-feed (`\x0c`) that `serde_json` / `rmcp` reject as ID-less `-32700` parse
+        // errors are rejected identically here and never leave a phantom pending request ID.
         let trimmed = match std::str::from_utf8(line) {
-            Ok(s) => s.trim(),
+            Ok(s) => s.trim_matches([' ', '\t', '\r', '\n']),
             Err(_) => return,
         };
         if trimmed.is_empty() {
@@ -4471,11 +4474,33 @@ mod preflight_tests {
                 .unwrap()
                 .expect("split-request driver failed clean EOF drain!");
 
-            // 10. R6 SF1 + R6 Nit #1:
-            // (a) Oversized >8 MiB first line at preflight is bounded, emits a `-32700` parse
-            // error, and recovers cleanly on the next valid `initialize` + post-init request;
-            // (b) A >4 MiB (`4.2 MiB`) string request ID accepted by `AtomicLineJsonRpcReader` is
-            // retired by `ResponseIdScanner` on flush so clean EOF succeeds!
+            // 10. R6 SF1 + R6 Nit #1 + R7 Nits #1 & #2:
+            // (a) Direct unit check on `read_preflight_line_bounded`: returns short overflow
+            // sentinel without corrupting the intact following line;
+            // (b) Oversized >8 MiB first line at preflight is bounded, emits a `-32700` parse
+            // error, and recovers cleanly on the next valid `initialize`;
+            // (c) Post-init form-feed (`\x0c`) prefixed request emits `-32700` without leaving a
+            // phantom pending request ID at EOF;
+            // (d) A >4 MiB (`4.125 MiB`) string request ID accepted by `AtomicLineJsonRpcReader`
+            // is retired by `ResponseIdScanner` on flush so clean EOF succeeds!
+            {
+                let mut direct_in = Vec::with_capacity(256);
+                direct_in.resize(200, b'Z');
+                direct_in.extend_from_slice(b"\n{\"ok\":true}\n");
+                let mut direct_br = tokio::io::BufReader::with_capacity(32, std::io::Cursor::new(direct_in));
+                let first_ov = super::read_preflight_line_bounded(&mut direct_br, 64)
+                    .await
+                    .unwrap()
+                    .expect("expected overflow marker line");
+                assert_eq!(first_ov, "\x00oversized_jsonrpc_line\n");
+                let second_ok = super::read_preflight_line_bounded(&mut direct_br, 64)
+                    .await
+                    .unwrap()
+                    .expect("expected intact second line");
+                assert_eq!(second_ok, "{\"ok\":true}\n");
+                assert!(super::read_preflight_line_bounded(&mut direct_br, 64).await.unwrap().is_none());
+            }
+
             let (mut cli_big_in, srv_big_in) = tokio::io::duplex(256 * 1024);
             let (srv_big_out, cli_big_out) = tokio::io::duplex(256 * 1024);
             let (lz_big_e2e, pol_big_e2e) = make_lazy();
@@ -4509,6 +4534,7 @@ mod preflight_tests {
                         concat!(
                             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bigid\",\"version\":\"1\"}}}\n",
                             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+                            "\x0c{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"tools/list\",\"params\":{}}\n",
                         )
                         .as_bytes(),
                     )
@@ -4536,6 +4562,14 @@ mod preflight_tests {
             let bv2: serde_json::Value = serde_json::from_str(bl2.trim()).unwrap();
             assert_eq!(bv2["id"], 1, "expected recovery initialize reply id=1: {bv2}");
 
+            let mut bl_ff = String::new();
+            tokio::time::timeout(Duration::from_secs(2), big_out_lines.read_line(&mut bl_ff))
+                .await
+                .expect("form-feed parse error reply never arrived")
+                .unwrap();
+            let bv_ff: serde_json::Value = serde_json::from_str(bl_ff.trim()).unwrap();
+            assert_eq!(bv_ff["error"]["code"], -32700, "expected -32700 on form-feed prefix: {bv_ff}");
+
             let mut bl3 = String::new();
             tokio::time::timeout(Duration::from_secs(3), big_out_lines.read_line(&mut bl3))
                 .await
@@ -4548,9 +4582,9 @@ mod preflight_tests {
             writer_task.await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), drv_big_e2e)
                 .await
-                .expect(">4 MiB ID driver hung at EOF")
+                .expect(">4 MiB ID / form-feed driver hung at EOF")
                 .unwrap()
-                .expect(">4 MiB ID was not retired by ResponseIdScanner on flush!");
+                .expect(">4 MiB ID or form-feed malformed frame failed clean EOF!");
         }
     }
 
