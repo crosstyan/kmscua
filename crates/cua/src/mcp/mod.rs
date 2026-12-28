@@ -36,7 +36,7 @@ const HANDEDNESS_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_NAME: &str = "kmscua";
 const DEFAULT_INSTRUCTIONS: &str = "Start with screenshot. Use its pixels even after zoom. switch_display only crops the view. Check focus before typing. Use settle=true or end computer_batch with screenshot.";
 const EMPTY_PRIVATE_DESKTOP_HINT: &str =
-    "No app windows on this private desktop yet. Start an app with private-desktop/control DIR run -- PROGRAM.";
+    "No app windows on this private desktop yet. Start an app with cua private run DIR -- PROGRAM.";
 const LAZY_DOCTOR_DESCRIPTION: &str =
     "Start the lazy private desktop if not yet running, and report capture, input, session directory and app launch prefix.";
 

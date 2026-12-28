@@ -16,7 +16,7 @@ use crate::lazy_private::{LazyPrivateBackend, LazyPrivateConfig};
 
 fn make_lazy_server() -> CuaServer {
     let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg.libdir_override = Some(std::ffi::OsString::from("/tmp/nonexistent-kmscua-stdio-helpers"));
+    cfg.launcher_override = Some(vec![std::ffi::OsString::from("/tmp/nonexistent-kmscua-stdio-helper")]);
     let lazy = Arc::new(LazyPrivateBackend::new(cfg));
     let pol = SessionPolicy::resolve(&*lazy);
     CuaServer::new_lazy(lazy, pol, 320, false)

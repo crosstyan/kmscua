@@ -1,6 +1,5 @@
 mod child;
 mod lifecycle;
-pub(crate) mod paths;
 
 #[cfg(test)]
 mod tests;
@@ -8,11 +7,12 @@ mod tests;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Result};
 use kmscua::{Reply, Request};
 use kmscua_desktop::{
     backend::{BackendInfo, Endpoint},
     handedness::Handedness,
+    private_host::{parse_memory_limit, parse_size},
     Backend,
 };
 use serde_json::{json, Value};
@@ -21,8 +21,6 @@ use serde_json::{json, Value};
 pub use lifecycle::LazyAdmission;
 pub use lifecycle::{CommittedPinObservation, LazyPrivateBackend};
 
-const DEFAULT_SIZE: &str = "1280x720";
-const MAX_MEM_LIMIT_BYTES: u64 = 1024_u64 << 30;
 const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 
@@ -31,49 +29,11 @@ pub fn posix_shell_quote(s: &str) -> String {
 }
 
 pub fn parse_lazy_size(raw: Option<&str>) -> Result<(String, u32, u32)> {
-    let text = raw.unwrap_or(DEFAULT_SIZE);
-    let mut parts = text.split(['x', 'X']);
-    let (Some(w_s), Some(h_s), None) = (parts.next(), parts.next(), parts.next()) else {
-        bail!("expected --size WIDTHxHEIGHT (two ASCII decimal integers)");
-    };
-    ensure!(
-        !w_s.is_empty() && !h_s.is_empty() && w_s.bytes().chain(h_s.bytes()).all(|b| b.is_ascii_digit()),
-        "expected --size WIDTHxHEIGHT (two ASCII decimal integers)"
-    );
-    let width: u32 = w_s.parse().context("invalid --size width")?;
-    let height: u32 = h_s.parse().context("invalid --size height")?;
-    ensure!(
-        (160..=4096).contains(&width) && (120..=4096).contains(&height),
-        "size {width}x{height} outside 160x120..4096x4096"
-    );
-    Ok((format!("{width}x{height}"), width, height))
+    parse_size(raw)
 }
 
 pub fn parse_memory_cap(raw: &str, allow_zero: bool) -> Result<(String, u64)> {
-    if allow_zero && raw == "0" {
-        return Ok(("0".into(), 0));
-    }
-    let allowed =
-        if allow_zero { "0 or positive integer with M or G" } else { "positive integer with M or G" };
-    let Some((&unit, num)) = raw.as_bytes().split_last().filter(|(_, n)| !n.is_empty()) else {
-        bail!("invalid memory limit {raw:?} (expected {allowed})");
-    };
-    let scale = match unit {
-        b'M' => 1_u64 << 20,
-        b'G' => 1_u64 << 30,
-        _ => bail!("invalid memory limit {raw:?} (expected {allowed})"),
-    };
-    ensure!(
-        matches!(num.first(), Some(b'1'..=b'9')) && num.iter().all(|b| b.is_ascii_digit()),
-        "invalid memory limit {raw:?} (expected {allowed})"
-    );
-    let count: u64 = std::str::from_utf8(num)
-        .unwrap()
-        .parse()
-        .with_context(|| format!("memory limit out of range: {raw:?}"))?;
-    let total = count.checked_mul(scale).with_context(|| format!("memory limit out of range: {raw:?}"))?;
-    ensure!(total > 0 && total <= MAX_MEM_LIMIT_BYTES, "memory limit out of range: {raw:?}");
-    Ok((format!("{count}{}", char::from(unit)), total))
+    parse_memory_limit(raw, allow_zero)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +47,10 @@ pub struct LazyPrivateConfig {
     pub memory_swap_max: Option<String>,
     pub launch_timeout: Duration,
     pub shutdown_budget: Duration,
-    pub libdir_override: Option<std::ffi::OsString>,
+    #[cfg(test)]
+    pub(crate) launcher_override: Option<Vec<std::ffi::OsString>>,
+    #[cfg(test)]
+    pub(crate) exe_display_override: Option<String>,
 }
 
 impl LazyPrivateConfig {
@@ -115,7 +78,10 @@ impl LazyPrivateConfig {
                 .transpose()?,
             launch_timeout: DEFAULT_LAUNCH_TIMEOUT,
             shutdown_budget: DEFAULT_SHUTDOWN_BUDGET,
-            libdir_override: None,
+            #[cfg(test)]
+            launcher_override: None,
+            #[cfg(test)]
+            exe_display_override: None,
         })
     }
 }
@@ -214,15 +180,13 @@ impl Backend for LazyPrivateBackend {
             obj.insert("backend".into(), Value::String(info.id.into()));
             obj.insert("tier".into(), Value::from(info.tier.as_u8()));
             obj.insert("private_lazy".into(), Value::Bool(true));
+            obj.remove("control_path");
             if obj.get("daemon").is_none_or(Value::is_null) {
-                obj.remove("control_path");
                 obj.remove("run_argv_prefix");
+                obj.remove("control_argv_prefix");
             } else {
-                obj.insert("control_path".into(), Value::String(session.control_str.clone()));
-                obj.insert(
-                    "run_argv_prefix".into(),
-                    json!([session.control_str, session.dir_str, "run", "--"]),
-                );
+                obj.insert("run_argv_prefix".into(), json!(session.run_argv_prefix()));
+                obj.insert("control_argv_prefix".into(), json!(session.control_argv_prefix()));
             }
         }
         serde_json::to_string_pretty(&val).unwrap_or(base_str)

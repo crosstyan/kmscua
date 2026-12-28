@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -390,19 +391,124 @@ async fn serve_plain(server: CuaServer) -> anyhow::Result<()> {
     Ok(())
 }
 
+struct LazyStdioReader {
+    fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd,
+    retry: Option<Pin<Box<tokio::time::Sleep>>>,
+    idle_ms: u64,
+}
+
+impl LazyStdioReader {
+    fn stdin() -> std::io::Result<Self> {
+        Ok(Self {
+            fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd::from_stdio(0)?,
+            retry: None,
+            idle_ms: 1,
+        })
+    }
+}
+
+impl AsyncRead for LazyStdioReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        if let Some(sleep) = this.retry.as_mut() {
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.retry = None;
+        }
+        let mut scratch = [0u8; 8192];
+        let want = buf.remaining().min(scratch.len());
+        loop {
+            match this.fd.read_nonblocking(&mut scratch[..want]) {
+                Ok(n) => {
+                    this.idle_ms = 1;
+                    buf.put_slice(&scratch[..n]);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let delay = Duration::from_millis(this.idle_ms);
+                    this.idle_ms = (this.idle_ms * 2).min(8);
+                    let mut sleep = Box::pin(tokio::time::sleep(delay));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        this.retry = Some(sleep);
+                        return Poll::Pending;
+                    }
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+struct LazyStdioWriter {
+    fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd,
+    retry: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl LazyStdioWriter {
+    fn stdout() -> std::io::Result<Self> {
+        Ok(Self { fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd::from_stdio(1)?, retry: None })
+    }
+}
+
+impl AsyncWrite for LazyStdioWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.as_mut().get_mut();
+        if let Some(sleep) = this.retry.as_mut() {
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.retry = None;
+        }
+        loop {
+            match this.fd.write_nonblocking(buf) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut sleep = Box::pin(tokio::time::sleep(Duration::from_millis(2)));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        this.retry = Some(sleep);
+                        return Poll::Pending;
+                    }
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
 pub async fn serve_stdio_lazy(
     lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
     policy: SessionPolicy,
     max_side: Option<u32>,
 ) -> anyhow::Result<()> {
     let server = CuaServer::new_lazy(lazy, policy, max_side.unwrap_or(MAX_IMAGE_SIDE), true);
-    serve_stdio_lazy_with_server(
-        server,
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        POST_EOF_RESPONSE_DRAIN_BUDGET,
-    )
-    .await
+    let stdin = LazyStdioReader::stdin()?;
+    let stdout = LazyStdioWriter::stdout()?;
+    serve_stdio_lazy_with_server(server, stdin, stdout, POST_EOF_RESPONSE_DRAIN_BUDGET).await
 }
 
 pub(crate) async fn serve_stdio_lazy_with_server<R, W>(

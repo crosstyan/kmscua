@@ -1,6 +1,7 @@
 mod lazy_private;
 mod mcp;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use kmscua_desktop::layout;
 use kmscua_desktop::{
     backend::{TaggedClient, VIRTUAL_SOCKET},
     private_desktop::PrivateDesktop,
+    private_host::{self, StartMode, StartOptions},
     session::SessionPolicy,
     Backend,
 };
@@ -47,7 +49,7 @@ struct Args {
         env = "KMSCUA_PRIVATE",
         conflicts_with_all = ["backend", "private_lazy"],
         value_name = "DIR",
-        help = "Use a private-desktop/start session; alias for --backend sway:<dir>"
+        help = "Use a `cua private start` session; alias for --backend sway:<dir>"
     )]
     private: Option<PathBuf>,
     #[arg(
@@ -84,7 +86,52 @@ struct Args {
 }
 
 #[derive(Subcommand, Debug)]
+enum PrivateCmd {
+    #[command(about = "Start a headless Sway private desktop session")]
+    Start {
+        #[arg(value_name = "SESSION-DIR")]
+        directory: Option<PathBuf>,
+        #[arg(long, default_value = "1280x720", value_name = "WIDTHxHEIGHT")]
+        size: String,
+        #[arg(long, help = "Enable the private wlroots tablet")]
+        tablet: bool,
+        #[arg(long, help = "Enable a private X11 display")]
+        xwayland: bool,
+        #[arg(long, value_name = "SIZE", help = "Optional cgroup v2 MemoryMax cap (e.g. 512M or 4G)")]
+        memory_max: Option<String>,
+        #[arg(long, value_name = "SIZE", help = "Optional cgroup v2 MemorySwapMax cap (0, MiB or GiB)")]
+        memory_swap_max: Option<String>,
+        #[arg(long, value_name = "CUA", help = "Supervise `cua --private DIR mcp` on stdio")]
+        mcp: Option<PathBuf>,
+        #[arg(long, value_name = "PIXELS", help = "Forward --max-side to `cua mcp`")]
+        max_side: Option<u32>,
+        #[arg(long, hide = true)]
+        lazy_session: bool,
+        #[arg(long, hide = true)]
+        exit_on_stdin_eof: bool,
+        #[arg(last = true, allow_hyphen_values = true, value_name = "PROGRAM")]
+        program: Vec<OsString>,
+    },
+    #[command(about = "Run a program inside a private desktop session with sanitized guest environment")]
+    Run {
+        #[arg(value_name = "SESSION-DIR")]
+        directory: PathBuf,
+        #[arg(last = true, required = true, allow_hyphen_values = true, value_name = "PROGRAM")]
+        program: Vec<OsString>,
+    },
+    #[command(about = "Send a control command to a running private desktop session")]
+    Control {
+        #[arg(value_name = "SESSION-DIR")]
+        directory: PathBuf,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "ARGS")]
+        args: Vec<OsString>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Cmd {
+    #[command(subcommand, about = "Start, control, or launch apps inside a private headless Sway desktop")]
+    Private(PrivateCmd),
     #[command(about = "List supported desktop backends, maintenance tiers, and --backend specs")]
     Backends,
     #[command(about = "Check the selected desktop and session helpers")]
@@ -181,6 +228,84 @@ fn format_backends_table() -> String {
         virt = VIRTUAL_SOCKET,
         x11 = x11_note,
     )
+}
+
+fn build_start_options(cmd: PrivateCmd, dangling_double_dash: bool) -> Result<StartOptions> {
+    let PrivateCmd::Start {
+        directory,
+        size,
+        tablet,
+        xwayland,
+        memory_max,
+        memory_swap_max,
+        mcp,
+        max_side,
+        lazy_session,
+        exit_on_stdin_eof,
+        program,
+    } = cmd
+    else {
+        unreachable!("expected PrivateCmd::Start");
+    };
+    ensure!(!(dangling_double_dash && program.is_empty()), "a program is required after --");
+    if lazy_session {
+        ensure!(exit_on_stdin_eof, "--lazy-session requires --exit-on-stdin-eof");
+        ensure!(
+            directory.is_none() && mcp.is_none() && program.is_empty() && max_side.is_none(),
+            "--lazy-session cannot be combined with DIR, --mcp, or -- PROGRAM"
+        );
+    } else {
+        ensure!(directory.is_some(), "the following arguments are required: SESSION-DIR");
+    }
+    ensure!(!(exit_on_stdin_eof && mcp.is_some()), "cannot combine --exit-on-stdin-eof with --mcp");
+    ensure!(!(mcp.is_some() && !program.is_empty()), "cannot combine --mcp with -- PROGRAM");
+    if let Some(ms) = max_side {
+        ensure!(mcp.is_some() && ms > 0, "--max-side requires --mcp and must be > 0");
+    }
+    ensure!(!(memory_swap_max.is_some() && memory_max.is_none()), "--memory-swap-max requires --memory-max");
+    let (_, width, height) = private_host::parse_size(Some(&size))?;
+    let max_parsed = memory_max.as_deref().map(|m| private_host::parse_memory_limit(m, false)).transpose()?;
+    let swap_parsed =
+        memory_swap_max.as_deref().map(|s| private_host::parse_memory_limit(s, true)).transpose()?;
+    let mode = if lazy_session {
+        StartMode::Lazy
+    } else if let Some(cua) = mcp {
+        StartMode::Mcp { cua, max_side }
+    } else if !program.is_empty() {
+        StartMode::Program(program)
+    } else {
+        StartMode::Idle
+    };
+    let opts = StartOptions {
+        directory,
+        width,
+        height,
+        tablet,
+        xwayland,
+        memory_max: max_parsed,
+        memory_swap_max: swap_parsed,
+        exit_on_stdin_eof,
+        mode,
+    };
+    opts.validate()?;
+    Ok(opts)
+}
+
+fn dispatch_private(cmd: PrivateCmd) -> ! {
+    let dangling_dd = std::env::args_os().last().is_some_and(|a| a == "--");
+    let res = match cmd {
+        cmd @ PrivateCmd::Start { .. } => build_start_options(cmd, dangling_dd).and_then(private_host::start),
+        PrivateCmd::Run { directory, program } => private_host::run(&directory, &program),
+        PrivateCmd::Control { directory, args } => private_host::control(&directory, &args),
+    };
+    match res {
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "private desktop: {err:#}");
+            std::process::exit(1);
+        }
+    }
 }
 
 impl Args {
@@ -310,10 +435,16 @@ fn open_backend(selected: &SelectedBackend) -> Result<Arc<dyn Backend>> {
 }
 
 fn main() -> Result<()> {
+    let args = Args::parse();
+    // Dispatch `cua private` BEFORE backend selection, logging, or Tokio (ignoring ambient selectors).
+    if let Cmd::Private(private_cmd) = args.cmd {
+        dispatch_private(private_cmd);
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .target(env_logger::Target::Stderr)
         .init();
-    let args = Args::parse();
+
     if matches!(args.cmd, Cmd::Backends) {
         if args.backend.is_none() && !args.private_lazy && !args.has_lazy_opts() {
             print!("{}", format_backends_table());
@@ -331,8 +462,9 @@ fn main() -> Result<()> {
         };
         let lazy = Arc::new(LazyPrivateBackend::new(lazy_cfg));
         let policy = SessionPolicy::resolve(&*lazy);
-        // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor or signal socketpair)
-        // so `initialize` and `tools/list` create zero sockets, zero children, and zero temp dirs.
+        // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor, blocking stdio pool,
+        // or signal socketpair) so `initialize` and `tools/list` run in a single thread with
+        // zero sockets, zero children, and zero temp dirs.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .thread_keep_alive(Duration::from_millis(200))
@@ -345,7 +477,7 @@ fn main() -> Result<()> {
     let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build();
     let backend = open_backend(&selected)?;
     match &args.cmd {
-        Cmd::Backends => unreachable!(),
+        Cmd::Private(_) | Cmd::Backends => unreachable!(),
         Cmd::Doctor => {
             let policy = SessionPolicy::resolve(&*backend);
             let hand = runtime()?.block_on(policy.detect_handedness(&*backend));
@@ -463,6 +595,79 @@ fn crop_accepts_negative_origins_without_wrapping() {
     for bad in ["2147483648,0,1,1", "0,1,-1,1", "0,0,0,0", "0,0,1", "0,0,1,1,1"] {
         assert!(parse_rect(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn private_subcommands_parse_signed_args_program_and_exclusions() {
+    let p_start = Args::try_parse_from([
+        "cua",
+        "private",
+        "start",
+        "/tmp/s",
+        "--size",
+        "960x720",
+        "--tablet",
+        "--xwayland",
+        "--memory-max",
+        "512M",
+        "--memory-swap-max",
+        "0",
+        "--",
+        "demo",
+        "-f",
+        "--opt=1",
+    ])
+    .unwrap();
+    let Cmd::Private(cmd) = p_start.cmd else { panic!("expected Private") };
+    let opts = build_start_options(cmd, false).unwrap();
+    assert_eq!(opts.directory, Some(PathBuf::from("/tmp/s")));
+    assert_eq!((opts.width, opts.height), (960, 720));
+    assert!(opts.tablet && opts.xwayland);
+    assert_eq!(opts.memory_max, Some(("512M".into(), 512 << 20)));
+    assert_eq!(opts.memory_swap_max, Some(("0".into(), 0)));
+    assert_eq!(opts.mode, StartMode::Program(vec!["demo".into(), "-f".into(), "--opt=1".into()]));
+
+    let p_lazy = Args::try_parse_from([
+        "cua",
+        "private",
+        "start",
+        "--lazy-session",
+        "--exit-on-stdin-eof",
+        "--size",
+        "640x480",
+    ])
+    .unwrap();
+    let Cmd::Private(cmd_l) = p_lazy.cmd else { panic!("expected Private") };
+    assert_eq!(build_start_options(cmd_l, false).unwrap().mode, StartMode::Lazy);
+
+    // Mode exclusions fail cleanly.
+    let bad_lazy = Args::try_parse_from(["cua", "private", "start", "--lazy-session", "/tmp/s"]).unwrap();
+    let Cmd::Private(c_bl) = bad_lazy.cmd else { panic!() };
+    assert!(build_start_options(c_bl, false).is_err());
+
+    let bad_dd = Args::try_parse_from(["cua", "private", "start", "/tmp/s", "--"]).unwrap();
+    let Cmd::Private(c_dd) = bad_dd.cmd else { panic!() };
+    assert!(build_start_options(c_dd, true).is_err());
+
+    // `cua private run` preserves hyphenated args.
+    let p_run =
+        Args::try_parse_from(["cua", "private", "run", "/tmp/s", "--", "env", "-u", "FOO", "demo"]).unwrap();
+    let Cmd::Private(PrivateCmd::Run { directory, program }) = p_run.cmd else { panic!() };
+    assert_eq!(directory, PathBuf::from("/tmp/s"));
+    assert_eq!(program, vec![OsString::from("env"), "-u".into(), "FOO".into(), "demo".into()]);
+
+    // `cua private control` preserves negative coordinates AND `run -- ...`.
+    let p_scroll =
+        Args::try_parse_from(["cua", "private", "control", "/tmp/s", "scroll", "60", "160", "0", "-2"])
+            .unwrap();
+    let Cmd::Private(PrivateCmd::Control { directory, args }) = p_scroll.cmd else { panic!() };
+    assert_eq!(directory, PathBuf::from("/tmp/s"));
+    assert_eq!(args, vec![OsString::from("scroll"), "60".into(), "160".into(), "0".into(), "-2".into()]);
+
+    let p_crun =
+        Args::try_parse_from(["cua", "private", "control", "/tmp/s", "run", "--", "demo", "-x"]).unwrap();
+    let Cmd::Private(PrivateCmd::Control { args, .. }) = p_crun.cmd else { panic!() };
+    assert_eq!(args, vec![OsString::from("run"), "--".into(), "demo".into(), "-x".into()]);
 }
 
 #[test]

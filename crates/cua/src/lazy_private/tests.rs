@@ -1,12 +1,9 @@
 use super::child::{format_stderr_ring, format_sticky_error, StderrRing, MAX_STDERR_TAIL_BYTES};
-use super::paths::{
-    build_controlled_path_with, resolve_helper_dir, validate_dir_components, validate_helper_dir,
-};
 use super::*;
 
 use std::collections::VecDeque;
-use std::ffi::OsStr;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::ffi::OsString;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,14 +34,8 @@ impl Drop for TempDir0700 {
     }
 }
 
-fn populate_helper_dir(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for exe in ["start", "control"] {
-        let p = dir.join(exe);
-        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+fn fixture_cmd(script: &Path) -> Vec<OsString> {
+    vec![OsString::from("/usr/bin/python3"), "-I".into(), "-B".into(), script.as_os_str().to_owned()]
 }
 
 #[test]
@@ -65,79 +56,8 @@ fn size_memory_and_posix_quoting_validation() {
     assert!(parse_memory_cap("0M", true).is_err());
     assert!(LazyPrivateConfig::from_cli(None, false, false, None, Some("0")).is_err());
 
-    assert_eq!(posix_shell_quote("/usr/local/bin/control"), "'/usr/local/bin/control'");
+    assert_eq!(posix_shell_quote("/usr/local/bin/cua"), "'/usr/local/bin/cua'");
     assert_eq!(posix_shell_quote("/tmp/dir with 'quote' $var"), "'/tmp/dir with '\\''quote'\\'' $var'");
-}
-
-#[test]
-fn helper_discovery_enforces_lookup_order_ownership_and_decoupled_entrypoints() {
-    let uid = std::fs::metadata("/proc/self").unwrap().uid();
-    let root = TempDir0700::new("lookup");
-
-    // 1. Installed `<prefix>/bin/cua` -> `<prefix>/lib/kmscua/private-desktop`
-    let prefix = root.path().join("prefix");
-    let bin_cua = prefix.join("bin/cua");
-    std::fs::create_dir_all(bin_cua.parent().unwrap()).unwrap();
-    std::fs::write(&bin_cua, b"").unwrap();
-    let installed_lib = prefix.join("lib/kmscua/private-desktop");
-    populate_helper_dir(&installed_lib);
-    let found = resolve_helper_dir(None, &bin_cua, uid, &|| Ok(())).unwrap();
-    assert_eq!(found.dir, installed_lib);
-
-    // 2. Recognized `<repo>/target/{debug,release}/cua` -> `<repo>/private-desktop`
-    let repo = root.path().join("repo");
-    let target_cua = repo.join("target/debug/cua");
-    std::fs::create_dir_all(target_cua.parent().unwrap()).unwrap();
-    std::fs::write(&target_cua, b"").unwrap();
-    populate_helper_dir(&repo.join("private-desktop"));
-    let found_repo = resolve_helper_dir(None, &target_cua, uid, &|| Ok(())).unwrap();
-    assert_eq!(found_repo.dir, repo.join("private-desktop"));
-
-    // Unrecognized target triple path must fail without override.
-    let custom_cua = repo.join("target/x86_64-unknown-linux-gnu/debug/cua");
-    std::fs::create_dir_all(custom_cua.parent().unwrap()).unwrap();
-    std::fs::write(&custom_cua, b"").unwrap();
-    assert!(resolve_helper_dir(None, &custom_cua, uid, &|| Ok(())).is_err());
-
-    // 3. Explicit override with spaces/quotes succeeds and never falls through on invalid path.
-    let tricky_ov = root.path().join("my 'custom' helper dir");
-    populate_helper_dir(&tricky_ov);
-    let found_ov = resolve_helper_dir(Some(tricky_ov.as_os_str()), &custom_cua, uid, &|| Ok(())).unwrap();
-    assert_eq!(found_ov.dir, tricky_ov);
-
-    for bad in [OsStr::new(""), OsStr::new("relative/dir"), root.path().join("missing").as_os_str()] {
-        assert!(resolve_helper_dir(Some(bad), &target_cua, uid, &|| Ok(())).is_err());
-    }
-
-    // World-writable `start` or symlinked `control` is rejected.
-    std::fs::set_permissions(tricky_ov.join("start"), std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(validate_helper_dir(&tricky_ov, uid, &|| Ok(())).is_err());
-    std::fs::set_permissions(tricky_ov.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    std::fs::remove_file(tricky_ov.join("control")).unwrap();
-    std::os::unix::fs::symlink(tricky_ov.join("start"), tricky_ov.join("control")).unwrap();
-    assert!(validate_helper_dir(&tricky_ov, uid, &|| Ok(())).is_err());
-}
-
-#[test]
-fn controlled_path_and_python_reject_writable_dirs() {
-    let uid = std::fs::metadata("/proc/self").unwrap().uid();
-    let root = TempDir0700::new("path");
-    let writable_dir = root.path().join("writable-bin");
-    std::fs::create_dir_all(&writable_dir).unwrap();
-    std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let safe_dir = root.path().join("safe-bin");
-    std::fs::create_dir_all(&safe_dir).unwrap();
-    std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let raw = std::env::join_paths([Path::new("/tmp"), writable_dir.as_path(), safe_dir.as_path()]).unwrap();
-    let controlled = build_controlled_path_with(uid, Some(&raw)).unwrap();
-    let entries: Vec<&str> = controlled.split(':').collect();
-    assert!(!entries.contains(&"/tmp"), "{controlled}");
-    assert!(!entries.contains(&writable_dir.to_str().unwrap()), "{controlled}");
-    let safe_idx = entries.iter().position(|e| *e == safe_dir.to_str().unwrap()).unwrap();
-    assert!(safe_idx >= 1, "system dirs must precede user PATH: {controlled}");
-    assert!(validate_dir_components(&writable_dir, uid, true, "python3 parent").is_err());
 }
 
 #[test]
@@ -172,9 +92,9 @@ async fn preflight_and_cleanup_overrun_errors_surface_cleanly() {
     let root = TempDir0700::new("cleanup-err");
     let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
 
-    // 1. Clean preflight failure (missing helpers) returns Ok(()) from finish_shutdown().
+    // 1. Clean preflight failure (missing fixture) returns Ok(()) from finish_shutdown().
     let mut cfg_fast = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg_fast.libdir_override = Some(root.path().join("nonexistent-helpers").into_os_string());
+    cfg_fast.launcher_override = Some(vec![root.path().join("nonexistent-launcher").into_os_string()]);
     let backend_fast = LazyPrivateBackend::new(cfg_fast);
     assert_eq!(backend_fast.backend_info(), BackendInfo::SWAY_LAZY);
     let err =
@@ -188,23 +108,15 @@ async fn preflight_and_cleanup_overrun_errors_surface_cleanly() {
     backend_fast.finish_shutdown().await.expect("clean preflight failure has no cleanup error");
 
     // 2. Bad READY JSON + helper holding past shutdown_budget -> sticky Failed + budget error on shutdown.
-    let hang_helpers = root.path().join("hang-helpers");
-    populate_helper_dir(&hang_helpers);
+    let hang_script = root.path().join("hang-start.py");
     std::fs::write(
-        hang_helpers.join("start"),
-        concat!(
-            "#!/usr/bin/env python3\n",
-            "import os, time\n",
-            "os.write(1, b'not-json\\n')\n",
-            "os.close(1)\n",
-            "time.sleep(0.5)\n",
-        ),
+        &hang_script,
+        concat!("import os, time\n", "os.write(1, b'not-json\\n')\n", "os.close(1)\n", "time.sleep(0.5)\n",),
     )
     .unwrap();
-    std::fs::set_permissions(hang_helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg_hang = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg_hang.libdir_override = Some(hang_helpers.into_os_string());
+    cfg_hang.launcher_override = Some(fixture_cmd(&hang_script));
     cfg_hang.launch_timeout = Duration::from_secs(3);
     cfg_hang.shutdown_budget = Duration::from_millis(120);
     let backend_hang = LazyPrivateBackend::new(cfg_hang);
@@ -226,16 +138,14 @@ async fn preflight_and_cleanup_overrun_errors_surface_cleanly() {
 #[tokio::test]
 async fn stderr_collector_bounds_surviving_writer_and_invalid_utf8() {
     let root = TempDir0700::new("stderr-survive");
-    let helpers = root.path().join("helpers");
-    populate_helper_dir(&helpers);
     let stop_file = root.path().join("stop-writer");
     let started_file = root.path().join("writer-started");
+    let script = root.path().join("stderr-start.py");
 
     std::fs::write(
-        helpers.join("start"),
+        &script,
         format!(
             concat!(
-                "#!/usr/bin/env python3\n",
                 "import os, pathlib, subprocess, sys, time\n",
                 "buf = memoryview(b'A' * 40000 + b'\\xff\\xfePARENT_DIAG\\n')\n",
                 "while buf:\n",
@@ -265,10 +175,9 @@ async fn stderr_collector_bounds_surviving_writer_and_invalid_utf8() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg.libdir_override = Some(helpers.into_os_string());
+    cfg.launcher_override = Some(fixture_cmd(&script));
     cfg.launch_timeout = Duration::from_secs(3);
     let backend = LazyPrivateBackend::new(cfg);
     let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
@@ -297,16 +206,14 @@ async fn cancellation_after_protocol_error_or_nonzero_cleanup_stays_sticky_faile
     let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
 
     // Case A: Malformed READY followed by cancel during cleanup exit 3 -> sticky Failed, 1 spawn.
-    let helpers = root.path().join("helpers-proto");
-    populate_helper_dir(&helpers);
     let entered = root.path().join("entered");
     let release = root.path().join("release");
     let spawns = root.path().join("spawns");
+    let script1 = root.path().join("proto-start.py");
     std::fs::write(
-        helpers.join("start"),
+        &script1,
         format!(
             concat!(
-                "#!/usr/bin/env python3\n",
                 "import os, pathlib, sys, time\n",
                 "open({spawns:?}, 'a').write('1\\n')\n",
                 "os.write(1, b'malformed-ready\\n')\n",
@@ -324,10 +231,9 @@ async fn cancellation_after_protocol_error_or_nonzero_cleanup_stays_sticky_faile
         ),
     )
     .unwrap();
-    std::fs::set_permissions(helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg.libdir_override = Some(helpers.into_os_string());
+    cfg.launcher_override = Some(fixture_cmd(&script1));
     let backend = Arc::new(LazyPrivateBackend::new(cfg));
     let cf = Arc::new(AtomicBool::new(false));
     let n = Arc::new(tokio::sync::Notify::new());
@@ -363,21 +269,19 @@ async fn cancellation_after_protocol_error_or_nonzero_cleanup_stays_sticky_faile
     assert!(shut_err.contains("3"), "{shut_err}");
 
     // Case B: Pure pre-READY cancel whose cleanup exits 3 -> sticky Failed + error on shutdown.
-    let helpers2 = root.path().join("helpers-cancel");
-    populate_helper_dir(&helpers2);
     let waiting = root.path().join("waiting");
+    let script2 = root.path().join("cancel-start.py");
     std::fs::write(
-        helpers2.join("start"),
+        &script2,
         format!(
-            "#!/usr/bin/env python3\nimport sys\nopen({:?}, 'w').write('1')\nsys.stdin.read()\nsys.exit(3)\n",
+            "import sys\nopen({:?}, 'w').write('1')\nsys.stdin.read()\nsys.exit(3)\n",
             waiting.display().to_string()
         ),
     )
     .unwrap();
-    std::fs::set_permissions(helpers2.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg2 = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg2.libdir_override = Some(helpers2.into_os_string());
+    cfg2.launcher_override = Some(fixture_cmd(&script2));
     let backend2 = Arc::new(LazyPrivateBackend::new(cfg2));
     let cf2 = Arc::new(AtomicBool::new(false));
     let n2 = Arc::new(tokio::sync::Notify::new());
@@ -410,18 +314,16 @@ async fn cancellation_after_protocol_error_or_nonzero_cleanup_stays_sticky_faile
 #[tokio::test]
 async fn clean_cancel_during_connect_restores_idle_and_post_commit_crash_is_sticky() {
     let root = TempDir0700::new("lifecycle");
-    let helpers = root.path().join("helpers");
-    populate_helper_dir(&helpers);
     let state_dir = root.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let mode_file = state_dir.join("mode");
     std::fs::write(&mode_file, "full_backlog").unwrap();
+    let script = root.path().join("lc-start.py");
 
     std::fs::write(
-        helpers.join("start"),
+        &script,
         format!(
             concat!(
-                "#!/usr/bin/env python3\n",
                 "import json, os, pathlib, select, socket, shutil, sys\n",
                 "ST = pathlib.Path({st:?})\n",
                 "mode = (ST / 'mode').read_text().strip()\n",
@@ -466,10 +368,10 @@ async fn clean_cancel_during_connect_restores_idle_and_post_commit_crash_is_stic
         ),
     )
     .unwrap();
-    std::fs::set_permissions(helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-    cfg.libdir_override = Some(helpers.into_os_string());
+    cfg.launcher_override = Some(fixture_cmd(&script));
     let backend = Arc::new(LazyPrivateBackend::new(cfg));
     let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
 
@@ -539,16 +441,14 @@ async fn clean_cancel_during_connect_restores_idle_and_post_commit_crash_is_stic
 #[tokio::test]
 async fn shutdown_between_readiness_and_commit_surfaces_cleanup_error_while_clean_cancel_retries() {
     let root = TempDir0700::new("s2-race");
-    let helpers = root.path().join("helpers");
-    populate_helper_dir(&helpers);
     let state_dir = root.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
+    let script = root.path().join("s2-start.py");
 
     std::fs::write(
-        helpers.join("start"),
+        &script,
         format!(
             concat!(
-                "#!/usr/bin/env python3\n",
                 "import json, os, pathlib, select, socket, shutil, sys\n",
                 "ST = pathlib.Path({st:?})\n",
                 "rc = int((ST / 'exit_code').read_text().strip())\n",
@@ -586,16 +486,14 @@ async fn shutdown_between_readiness_and_commit_surfaces_cleanup_error_while_clea
         ),
     )
     .unwrap();
-    std::fs::set_permissions(helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let make_backend = || {
         let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
-        cfg.libdir_override = Some(helpers.clone().into_os_string());
+        cfg.launcher_override = Some(fixture_cmd(&script));
         Arc::new(LazyPrivateBackend::new(cfg))
     };
 
-    // 1. Shutdown flips Idle -> Closed between worker readiness and commit (`teardown_launched`
-    //    path): helper exits 3 on lifetime EOF and `finish_shutdown()` MUST surface exit 3.
+    // 1. Shutdown flips Idle -> Closed between worker readiness and commit -> exit 3 surfaces.
     {
         std::fs::write(state_dir.join("exit_code"), "3").unwrap();
         let backend = make_backend();
@@ -625,8 +523,7 @@ async fn shutdown_between_readiness_and_commit_surfaces_cleanup_error_while_clea
         assert!(shut_err.contains("3"), "{shut_err}");
     }
 
-    // 2. Shutdown arrives right inside commit_endpoint returning Ok (post-`spawn_monitor`
-    //    closing transition): monitor tears down helper exiting 3 and `finish_shutdown()` surfaces it.
+    // 2. Shutdown right inside commit_endpoint returning Ok -> exit 3 surfaces.
     {
         std::fs::write(state_dir.join("exit_code"), "3").unwrap();
         let backend = make_backend();
@@ -656,8 +553,7 @@ async fn shutdown_between_readiness_and_commit_surfaces_cleanup_error_while_clea
         assert!(shut_err.contains("3"), "{shut_err}");
     }
 
-    // 3. Clean cancellation (connection stays open, helper exits 0 on EOF) restores Idle and
-    //    allows a subsequent launch on the same backend to commit cleanly.
+    // 3. Clean cancellation restores Idle and permits retry.
     {
         std::fs::write(state_dir.join("exit_code"), "0").unwrap();
         std::fs::write(state_dir.join("pause_info"), "1").unwrap();

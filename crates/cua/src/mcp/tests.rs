@@ -228,7 +228,7 @@ async fn empty_private_desktop_hint_appends_only_on_explicit_private_screenshots
     assert!(shot0.content[0].as_image().is_some());
     assert_eq!(
         shot0.content[1].as_text().unwrap().text,
-        "No app windows on this private desktop yet. Start an app with private-desktop/control DIR run -- PROGRAM."
+        "No app windows on this private desktop yet. Start an app with cua private run DIR -- PROGRAM."
     );
     assert_eq!(priv_mock.probes.load(Ordering::Acquire), 1);
 

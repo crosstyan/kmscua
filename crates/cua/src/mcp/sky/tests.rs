@@ -1499,9 +1499,16 @@ finally:
     std::fs::write(&start_path, fake_start).unwrap();
     std::fs::set_permissions(&start_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+    let exe_display = helper_dir.join("cua").to_str().unwrap().to_owned();
     let make_cfg = |tablet: bool, timeout_ms: u64| {
         let mut c = LazyPrivateConfig::from_cli(Some("320x200"), false, tablet, None, None).unwrap();
-        c.libdir_override = Some(helper_dir.as_os_str().to_owned());
+        c.launcher_override = Some(vec![
+            std::ffi::OsString::from("/usr/bin/python3"),
+            std::ffi::OsString::from("-I"),
+            std::ffi::OsString::from("-B"),
+            start_path.as_os_str().to_owned(),
+        ]);
+        c.exe_display_override = Some(exe_display.clone());
         c.launch_timeout = std::time::Duration::from_millis(timeout_ms);
         c.shutdown_budget = std::time::Duration::from_secs(4);
         c
@@ -1569,14 +1576,16 @@ finally:
     assert!(r_foc.unwrap().content[0].as_text().unwrap().text.contains("LazyWin"));
     assert_eq!(count_spawns(), 3);
 
-    // 3. Doctor JSON (backend/tier/run_argv_prefix) & POSIX-quoted empty-screen hint.
+    // 3. Doctor JSON (backend/tier/run_argv_prefix/control_argv_prefix) & POSIX-quoted empty-screen hint.
     let doc_v: Value = serde_json::from_str(&r_doc.unwrap().content[0].as_text().unwrap().text).unwrap();
     let sdir_str = std::fs::read_to_string(state_dir.join("last_sdir")).unwrap();
     assert_eq!(
         (doc_v["backend"].as_str(), doc_v["tier"].as_u64(), doc_v["private_lazy"].as_bool()),
         (Some("sway:lazy"), Some(1), Some(true))
     );
-    assert_eq!(doc_v["run_argv_prefix"], json!([ctrl_path.to_str().unwrap(), sdir_str, "run", "--"]));
+    assert!(doc_v.get("control_path").is_none());
+    assert_eq!(doc_v["run_argv_prefix"], json!([exe_display, "private", "run", sdir_str, "--"]));
+    assert_eq!(doc_v["control_argv_prefix"], json!([exe_display, "private", "control", sdir_str]));
 
     std::fs::write(state_dir.join("win_mode"), "0").unwrap();
     let shot0 = call_lazy(&srv1, "screenshot", json!({})).await.unwrap();
@@ -1584,8 +1593,8 @@ finally:
     assert_eq!(
         shot0.content[1].as_text().unwrap().text,
         format!(
-            "No app windows yet. Run {} {} run -- PROGRAM in a shell on this host, then take another screenshot.",
-            posix_shell_quote(ctrl_path.to_str().unwrap()),
+            "No app windows yet. Run {} 'private' 'run' {} '--' PROGRAM in a shell on this host, then take another screenshot.",
+            posix_shell_quote(&exe_display),
             posix_shell_quote(&sdir_str),
         )
     );
@@ -1594,13 +1603,17 @@ finally:
         assert_eq!(call_lazy(&srv1, "screenshot", json!({})).await.unwrap().content.len(), 1);
     }
 
-    // 4. Transient doctor focus failure omits run_argv_prefix WITHOUT killing healthy session.
+    // 4. Transient doctor focus failure omits prefixes WITHOUT killing healthy session.
     std::fs::write(state_dir.join("focus_fail_once"), "1").unwrap();
     let doc_t: Value = serde_json::from_str(
         &call_lazy(&srv1, "doctor", json!({})).await.unwrap().content[0].as_text().unwrap().text,
     )
     .unwrap();
-    assert!(doc_t["daemon"].is_null() && doc_t.get("run_argv_prefix").is_none());
+    assert!(
+        doc_t["daemon"].is_null()
+            && doc_t.get("run_argv_prefix").is_none()
+            && doc_t.get("control_argv_prefix").is_none()
+    );
     assert!(call_lazy(&srv1, "screenshot", json!({})).await.is_ok());
     assert_eq!(count_spawns(), 3);
 

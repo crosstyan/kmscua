@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,28 +15,62 @@ use kmscua_desktop::private_desktop::{
     is_echild_os_error, poll_fd_readable, read_bounded_ready_line, set_fd_nonblocking, EmptyReadinessEof,
     ExpectedPrivateSession, PrivateDesktop,
 };
-use serde::Deserialize;
+use kmscua_desktop::private_host::{
+    paths::{build_controlled_path, current_uid, validate_tablet_so, validated_xdg_runtime_dir, VerifiedExe},
+    ReadyRecord,
+};
 
-use super::paths::{resolve_launch_env, LaunchEnv};
 use super::LazyPrivateConfig;
 
 pub(crate) const MAX_READY_BYTES: usize = 4096;
 pub(crate) const MAX_STDERR_TAIL_BYTES: usize = 8192;
 pub(crate) const POLL_SLICE: Duration = Duration::from_millis(25);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadyRecord {
-    v: u32,
-    dir: String,
-    dir_dev: u64,
-    dir_ino: u64,
-    control_dev: u64,
-    control_ino: u64,
-    width: u32,
-    height: u32,
-    tablet: bool,
-    xwayland: bool,
+struct LaunchEnv {
+    exe_str: String,
+    exe_canonical: PathBuf,
+    controlled_path: String,
+    xdg_runtime_dir: Option<String>,
+    tablet_so_override: Option<String>,
+}
+
+fn resolve_self_launch_env(
+    cfg: &LazyPrivateConfig,
+    check_live: &dyn Fn() -> Result<()>,
+) -> Result<LaunchEnv> {
+    check_live()?;
+    let uid = current_uid();
+    let exe = VerifiedExe::verify_current()?;
+    check_live()?;
+    let env_path = std::env::var_os("PATH");
+    let controlled_path = build_controlled_path(uid, env_path.as_deref())?;
+    let xdg_runtime_dir = validated_xdg_runtime_dir(uid);
+    let tablet_so_override = if cfg.tablet {
+        if let Some(raw_ov) = std::env::var_os("KMSCUA_TABLET_SO") {
+            let ov_s = raw_ov.to_str().context("KMSCUA_TABLET_SO is not valid UTF-8")?;
+            ensure!(!ov_s.is_empty() && !ov_s.chars().any(char::is_control), "invalid KMSCUA_TABLET_SO");
+            let p = Path::new(ov_s);
+            ensure!(p.is_absolute(), "KMSCUA_TABLET_SO must be an absolute path: {ov_s}");
+            let validated = validate_tablet_so(p, uid).context("invalid KMSCUA_TABLET_SO override")?;
+            Some(validated.to_str().context("KMSCUA_TABLET_SO is not valid UTF-8")?.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    check_live()?;
+    #[cfg(test)]
+    let exe_str = cfg.exe_display_override.clone().unwrap_or(exe.canonical_str);
+    #[cfg(not(test))]
+    let exe_str = exe.canonical_str;
+    Ok(LaunchEnv {
+        exe_str,
+        exe_canonical: exe.canonical_path,
+        controlled_path,
+        xdg_runtime_dir,
+        tablet_so_override,
+    })
 }
 
 pub(crate) struct StderrRing {
@@ -207,13 +241,26 @@ impl ChildSession {
     fn spawn(env: &LaunchEnv, cfg: &LazyPrivateConfig) -> Result<(Self, UnixStream)> {
         let (ready_parent, ready_child) =
             UnixStream::pair().context("create private readiness socketpair")?;
-        let mut cmd = Command::new(&env.python);
-        cmd.args(["-I", "-B"]).arg(&env.helper.start_path).args([
-            "--lazy-session",
-            "--exit-on-stdin-eof",
-            "--size",
-            &cfg.size,
-        ]);
+
+        #[cfg(test)]
+        let mut cmd = if let Some(ref ov) = cfg.launcher_override {
+            ensure!(!ov.is_empty(), "empty test launcher override");
+            let mut c = Command::new(&ov[0]);
+            c.args(&ov[1..]);
+            c
+        } else {
+            let mut c = Command::new("/proc/self/exe");
+            c.arg0(&env.exe_canonical).args(["private", "start"]);
+            c
+        };
+        #[cfg(not(test))]
+        let mut cmd = {
+            let mut c = Command::new("/proc/self/exe");
+            c.arg0(&env.exe_canonical).args(["private", "start"]);
+            c
+        };
+
+        cmd.args(["--lazy-session", "--exit-on-stdin-eof", "--size", &cfg.size]);
         if cfg.xwayland {
             cmd.arg("--xwayland");
         }
@@ -237,13 +284,16 @@ impl ChildSession {
         if let Some(ref xdg) = env.xdg_runtime_dir {
             cmd.env("XDG_RUNTIME_DIR", xdg);
         }
+        if let Some(ref tablet_so) = env.tablet_so_override {
+            cmd.env("KMSCUA_TABLET_SO", tablet_so);
+        }
         cmd.current_dir("/")
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(OwnedFd::from(ready_child)))
             .stderr(Stdio::piped());
 
-        let res = cmd.spawn().with_context(|| format!("spawn {}", env.helper.start_path.display()));
+        let res = cmd.spawn().with_context(|| format!("spawn {}", env.exe_canonical.display()));
         drop(cmd);
         let mut child = res?;
         let stdin_writer = child.stdin.take();
@@ -342,7 +392,7 @@ impl Drop for ChildSession {
 pub(crate) struct LaunchedDesktop {
     pub(crate) dir: PathBuf,
     pub(crate) dir_str: String,
-    pub(crate) control_str: String,
+    pub(crate) exe_str: String,
     pub(crate) desktop: Arc<PrivateDesktop>,
     pub(crate) child: ChildSession,
 }
@@ -387,7 +437,7 @@ pub(crate) fn launch_and_open(
         Ok(())
     };
 
-    let env = match resolve_launch_env(cfg, &check_live).and_then(|e| check_live().map(|()| e)) {
+    let env = match resolve_self_launch_env(cfg, &check_live).and_then(|e| check_live().map(|()| e)) {
         Ok(e) => e,
         Err(e) if e.downcast_ref::<kmscua::RequestCancelled>().is_some() && is_stopped() => {
             return LaunchOutcome::CancelledClean;
@@ -475,7 +525,7 @@ pub(crate) fn launch_and_open(
         Ok((dir, dir_str, desktop)) => LaunchOutcome::Ready(LaunchedDesktop {
             dir,
             dir_str,
-            control_str: env.helper.control_str,
+            exe_str: env.exe_str,
             desktop: Arc::new(desktop),
             child,
         }),

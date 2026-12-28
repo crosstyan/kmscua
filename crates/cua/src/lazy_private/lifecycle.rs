@@ -37,7 +37,7 @@ pub enum LazyAdmission {
 pub(crate) struct SessionHandle {
     pub(crate) dir: PathBuf,
     pub(crate) dir_str: String,
-    pub(crate) control_str: String,
+    pub(crate) exe_str: String,
     pub(crate) desktop: Arc<PrivateDesktop>,
     alive_flag: Arc<AtomicBool>,
     exit_reason: Arc<Mutex<Option<String>>>,
@@ -46,6 +46,14 @@ pub(crate) struct SessionHandle {
 impl SessionHandle {
     pub(crate) fn is_alive(&self) -> bool {
         self.alive_flag.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn run_argv_prefix(&self) -> [String; 5] {
+        [self.exe_str.clone(), "private".into(), "run".into(), self.dir_str.clone(), "--".into()]
+    }
+
+    pub(crate) fn control_argv_prefix(&self) -> [String; 4] {
+        [self.exe_str.clone(), "private".into(), "control".into(), self.dir_str.clone()]
     }
 
     pub(crate) fn exit_reason_or(&self, fallback: &str) -> String {
@@ -494,10 +502,10 @@ impl LazyPrivateBackend {
         {
             return None;
         }
+        let quoted =
+            session.run_argv_prefix().iter().map(|arg| posix_shell_quote(arg)).collect::<Vec<_>>().join(" ");
         Some(format!(
-            "No app windows yet. Run {} {} run -- PROGRAM in a shell on this host, then take another screenshot.",
-            posix_shell_quote(&session.control_str),
-            posix_shell_quote(&session.dir_str),
+            "No app windows yet. Run {quoted} PROGRAM in a shell on this host, then take another screenshot."
         ))
     }
 
@@ -705,7 +713,7 @@ impl LazyPrivateBackend {
         let handle = SessionHandle {
             dir: launched.dir,
             dir_str: launched.dir_str,
-            control_str: launched.control_str,
+            exe_str: launched.exe_str,
             desktop: launched.desktop,
             alive_flag: Arc::new(AtomicBool::new(true)),
             exit_reason: Arc::new(Mutex::new(None)),
