@@ -333,9 +333,7 @@ impl Backend for TaggedClient {
     }
 
     fn doctor(&self, buttons: Option<Handedness>) -> String {
-        let mut d = crate::doctor(&self.client);
-        d.backend = self.info.id;
-        d.tier = self.info.tier.as_u8();
+        let mut d = crate::doctor_with_info(&self.client, self.info);
         d.buttons = buttons;
         serde_json::to_string_pretty(&d).unwrap_or_default()
     }

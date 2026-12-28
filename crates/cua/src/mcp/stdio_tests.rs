@@ -422,3 +422,50 @@ async fn lazy_transport_custom_method_and_malformed_json_drain_cleanly_at_eof() 
     while tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().is_some() {}
     tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap().unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn lazy_transport_enforces_eof_drain_budget_during_preflight_and_initialize() {
+    // 1. Final unterminated `server/discover` with a large string ID fills the undrained
+    //    duplex writer inside `preflight_initialize`; EOF must arm the drain deadline.
+    {
+        let sv = make_lazy_server();
+        let (mut cw, sr) = tokio::io::duplex(4096);
+        let (sw, _cr) = tokio::io::duplex(24);
+        let srv = tokio::spawn(async move {
+            serve_stdio_lazy_with_server(sv, sr, sw, Duration::from_millis(120)).await
+        });
+        let big_id = "d".repeat(128);
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{big_id}\",\"method\":\"server/discover\",\"params\":{{}}}}"
+        );
+        cw.write_all(req.as_bytes()).await.unwrap();
+        drop(cw);
+        let err = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("undrained preflight reply hung after EOF")
+            .unwrap()
+            .expect_err("preflight drain timeout must fail");
+        assert!(err.to_string().contains("incomplete output"), "{err:#}");
+        drop(_cr);
+    }
+
+    // 2. Final unterminated `initialize` fills the undrained duplex writer during rmcp
+    //    handshake inside `serve(...)`; EOF must still enforce the drain deadline.
+    {
+        let sv = make_lazy_server();
+        let (mut cw, sr) = tokio::io::duplex(4096);
+        let (sw, _cr) = tokio::io::duplex(24);
+        let srv = tokio::spawn(async move {
+            serve_stdio_lazy_with_server(sv, sr, sw, Duration::from_millis(120)).await
+        });
+        cw.write_all(INIT_LINE.trim_end_matches('\n').as_bytes()).await.unwrap();
+        drop(cw);
+        let err = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("undrained initialize reply hung after EOF")
+            .unwrap()
+            .expect_err("initialize drain timeout must fail");
+        assert!(err.to_string().contains("incomplete output"), "{err:#}");
+        drop(_cr);
+    }
+}

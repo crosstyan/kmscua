@@ -29,14 +29,17 @@ On Jetson L4T 5.15.148 with the DRM 5.18 backport, use `packaging/virtual/instal
 Keep the user's `XDG_RUNTIME_DIR`. Use `--backend virtual` (defaults to `/run/kmscua-virtual/cuad/cuad.sock`, reporting `"backend": "virtual", "tier": 2` in `doctor`), or pass `virtual:<socket>` / legacy `KMSCUA_SOCKET`:
 
 ```sh
-unset KMSCUA_PRIVATE DISPLAY XAUTHORITY WAYLAND_SOCKET SWAYSOCK
+unset KMSCUA_PRIVATE KMSCUA_SOCKET DISPLAY XAUTHORITY WAYLAND_SOCKET SWAYSOCK
 export WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0
 weston-terminal &
 cua --backend virtual doctor
 cua --backend virtual status
 cua --backend virtual displays
+cua --backend virtual wake
 cua --backend virtual screenshot -o virtual.png
-codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -- /usr/local/bin/cua --backend virtual mcp
+codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -- \
+  env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET \
+  /usr/local/bin/cua --backend virtual mcp
 ```
 
 **Verify `seat-kmscua` and `Virtual-1` before sending input.** `SessionPolicy` automatically isolates `cua` on non-`seat0` daemons from ambient `seat0` GNOME D-Bus, handedness and AT-SPI. The tested NVIDIA Weston build lacks Xwayland. The vkms cursor plane and pen delivery are unverified here.

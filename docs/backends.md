@@ -42,9 +42,13 @@ codex mcp add studio -- /usr/local/bin/cua --backend sway:lazy mcp
 cua --backend kms doctor
 codex mcp add kmscua -- /usr/local/bin/cua --backend kms mcp
 
-# Tier 2: Virtual KMS (cuad-virtual)
-cua --backend virtual doctor
-codex mcp add virtual -- /usr/local/bin/cua --backend virtual mcp
+# Tier 2: Virtual KMS (cuad-virtual; pass Weston WAYLAND_DISPLAY and clear conflicting seat0 display vars)
+env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET \
+  WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0 cua --backend virtual doctor
+cua --backend virtual wake
+codex mcp add virtual --env WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0 -- \
+  env -u DISPLAY -u XAUTHORITY -u WAYLAND_SOCKET -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET \
+  /usr/local/bin/cua --backend virtual mcp
 
 # Tier 2: Isolated Xvfb session
 xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \

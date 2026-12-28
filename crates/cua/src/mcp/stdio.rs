@@ -422,55 +422,66 @@ where
     let mut shutdown_rx = server.shutdown_rx.clone();
     let state = Arc::new(LazyTransportState::new(&server, lazy.clone()));
 
-    let serve_fut = async {
-        let s_in = state.clone();
-        let watched = EofWatchReader::new(raw_in, move |end, detail| match end {
-            StdinEnd::Eof => {
-                s_in.close_admission();
-                let _ = s_in.eof_tx.send(true);
-            }
-            StdinEnd::Error => {
-                if let Some(msg) = detail {
-                    s_in.record_error(format!("MCP stdin read failed: {msg}"));
+    let result = {
+        let (ct_tx, mut ct_rx) = tokio::sync::oneshot::channel();
+        let serve_fut = async {
+            let s_in = state.clone();
+            let watched = EofWatchReader::new(raw_in, move |end, detail| match end {
+                StdinEnd::Eof => {
+                    s_in.close_admission();
+                    let _ = s_in.eof_tx.send(true);
                 }
-                s_in.close_admission();
-                let _ = s_in.eof_tx.send(true);
-                let _ = s_in.shutdown_tx.send(true);
-            }
-        });
-        let mut stdin = tokio::io::BufReader::new(watched);
-        let mut stdout = ErrorWatchWriter { inner: raw_out, state: state.clone(), err_fired: false };
-        let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {
-            return Ok::<(), anyhow::Error>(());
+                StdinEnd::Error => {
+                    if let Some(msg) = detail {
+                        s_in.record_error(format!("MCP stdin read failed: {msg}"));
+                    }
+                    s_in.close_admission();
+                    let _ = s_in.eof_tx.send(true);
+                    let _ = s_in.shutdown_tx.send(true);
+                }
+            });
+            let mut stdin = tokio::io::BufReader::new(watched);
+            let mut stdout = ErrorWatchWriter { inner: raw_out, state: state.clone(), err_fired: false };
+            let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {
+                return Ok::<(), anyhow::Error>(());
+            };
+            let reader =
+                AtomicLineJsonRpcReader::new(std::io::Cursor::new(first_line.into_bytes()).chain(stdin));
+            let running = server.clone().serve((reader, stdout)).await?;
+            let _ = ct_tx.send(running.cancellation_token());
+            running.waiting().await?;
+            Ok(())
         };
-        let reader = AtomicLineJsonRpcReader::new(std::io::Cursor::new(first_line.into_bytes()).chain(stdin));
-        let running = server.clone().serve((reader, stdout)).await?;
-        let ct = running.cancellation_token();
-        let wait_fut = running.waiting();
-        tokio::pin!(wait_fut);
+        tokio::pin!(serve_fut);
+
         let mut eof_rx = state.eof_rx.clone();
         let eof_expired = async {
             wait_watch_true(&mut eof_rx).await;
             tokio::time::sleep(drain_budget).await;
         };
         tokio::pin!(eof_expired);
+
         tokio::select! {
             biased;
-            r = &mut wait_fut => { r?; }
+            r = &mut serve_fut => r,
             _ = &mut eof_expired => {
-                state.record_error("MCP stdout response drain timed out after stdin EOF (incomplete output)".into());
-                ct.cancel();
-                let _ = tokio::time::timeout(Duration::from_millis(120), &mut wait_fut).await;
+                state.record_error(
+                    "MCP stdout response drain timed out after stdin EOF (incomplete output)".into(),
+                );
+                if let Ok(ct) = ct_rx.try_recv() {
+                    ct.cancel();
+                    let _ = tokio::time::timeout(Duration::from_millis(120), &mut serve_fut).await;
+                }
+                Ok(())
             }
-        }
-        Ok(())
-    };
-    tokio::pin!(serve_fut);
-    let result = tokio::select! {
-        biased;
-        r = &mut serve_fut => r,
-        _ = wait_watch_true(&mut shutdown_rx) => {
-            tokio::time::timeout(Duration::from_millis(120), &mut serve_fut).await.unwrap_or(Ok(()))
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                if let Ok(ct) = ct_rx.try_recv() {
+                    ct.cancel();
+                    tokio::time::timeout(Duration::from_millis(120), &mut serve_fut).await.unwrap_or(Ok(()))
+                } else {
+                    Ok(())
+                }
+            }
         }
     };
 

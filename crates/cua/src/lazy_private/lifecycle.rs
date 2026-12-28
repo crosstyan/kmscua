@@ -196,6 +196,20 @@ impl Drop for LaunchCleanupGuard {
     }
 }
 
+fn record_closed_cleanup_error(st: &mut State, cleanup_error: Option<String>) {
+    match st {
+        State::Idle => {
+            *st = State::Closed { cleanup_error, monitor: None };
+        }
+        State::Closed { cleanup_error: cur, .. } | State::Failed { cleanup_error: cur, .. } => {
+            if cur.is_none() && cleanup_error.is_some() {
+                *cur = cleanup_error;
+            }
+        }
+        State::Running(_) => {}
+    }
+}
+
 fn apply_post_launch_cleanup(
     inner: &LazyPrivateInner,
     dir: Option<PathBuf>,
@@ -206,9 +220,7 @@ fn apply_post_launch_cleanup(
     let cleanup_error = head.as_deref().map(|h| format_cleanup_error(h, &tail));
     let mut st = inner.state.lock().unwrap();
     if inner.closing.load(Ordering::Acquire) {
-        if matches!(&*st, State::Idle) {
-            *st = State::Closed { cleanup_error, monitor: None };
-        }
+        record_closed_cleanup_error(&mut st, cleanup_error);
     } else if let Some(primary) = sticky {
         *st = State::Failed {
             dir,
@@ -234,7 +246,7 @@ fn record_launch_failure(
 ) {
     let mut st = inner.state.lock().unwrap();
     if inner.closing.load(Ordering::Acquire) {
-        *st = State::Closed { cleanup_error, monitor: None };
+        record_closed_cleanup_error(&mut st, cleanup_error);
     } else if matches!(&*st, State::Idle) {
         *st = State::Failed { dir, error, cleanup_error, monitor: None };
     }
@@ -272,12 +284,12 @@ fn update_monitor_state(
         State::Failed { error, cleanup_error: cur_ce, .. } => {
             let base = if primary.is_empty() { error.as_str() } else { primary };
             *error = format_sticky_error(base, None, cleanup_head, tail, reconnect);
-            if cleanup_error.is_some() {
+            if cur_ce.is_none() && cleanup_error.is_some() {
                 *cur_ce = cleanup_error;
             }
         }
         State::Closed { cleanup_error: cur_ce, .. } => {
-            if cleanup_error.is_some() {
+            if cur_ce.is_none() && cleanup_error.is_some() {
                 *cur_ce = cleanup_error;
             }
         }
@@ -713,7 +725,13 @@ impl LazyPrivateBackend {
         if self.inner.closing.load(Ordering::Acquire) {
             handle.alive_flag.store(false, Ordering::SeqCst);
             let _ = stop_tx.send(StopCmd::Shutdown);
-            *st = State::Closed { cleanup_error: None, monitor: Some(monitor) };
+            let prev_err = match &mut *st {
+                State::Closed { cleanup_error, .. } | State::Failed { cleanup_error, .. } => {
+                    cleanup_error.take()
+                }
+                _ => None,
+            };
+            *st = State::Closed { cleanup_error: prev_err, monitor: Some(monitor) };
             return Err(rmcp::ErrorData::internal_error("server shutting down", None));
         }
         *st = State::Running(RunningSession { handle, stop_tx, monitor: Some(monitor) });

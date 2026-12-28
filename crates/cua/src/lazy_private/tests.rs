@@ -535,3 +535,163 @@ async fn clean_cancel_during_connect_restores_idle_and_post_commit_crash_is_stic
     assert!(doc.contains("7") && doc.contains("TERMINAL_CRASH_TAIL"), "{doc}");
     backend.finish_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shutdown_between_readiness_and_commit_surfaces_cleanup_error_while_clean_cancel_retries() {
+    let root = TempDir0700::new("s2-race");
+    let helpers = root.path().join("helpers");
+    populate_helper_dir(&helpers);
+    let state_dir = root.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    std::fs::write(
+        helpers.join("start"),
+        format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import json, os, pathlib, select, socket, shutil, sys\n",
+                "ST = pathlib.Path({st:?})\n",
+                "rc = int((ST / 'exit_code').read_text().strip())\n",
+                "pause_info = (ST / 'pause_info').exists()\n",
+                "sdir = ST / f's-{{os.getpid()}}'\n",
+                "os.mkdir(sdir, 0o700)\n",
+                "cs = socket.socket(socket.AF_UNIX)\n",
+                "cs.bind(str(sdir / 'control.sock'))\n",
+                "os.chmod(sdir / 'control.sock', 0o600)\n",
+                "cs.listen(4)\n",
+                "sd_st, cs_st = os.lstat(sdir), os.lstat(sdir / 'control.sock')\n",
+                "rec = json.dumps({{'v':1,'dir':str(sdir),'dir_dev':sd_st.st_dev,'dir_ino':sd_st.st_ino,",
+                "'control_dev':cs_st.st_dev,'control_ino':cs_st.st_ino,'width':640,'height':480,",
+                "'tablet':False,'xwayland':False}}, separators=(',',':')).encode() + b'\\n'\n",
+                "os.write(1, rec); os.close(1)\n",
+                "cs.setblocking(False)\n",
+                "while True:\n",
+                "    r, _, _ = select.select([cs, 0], [], [], 0.02)\n",
+                "    if 0 in r and not os.read(0, 64):\n",
+                "        break\n",
+                "    if cs in r:\n",
+                "        c, _ = cs.accept()\n",
+                "        data = c.recv(1024)\n",
+                "        if pause_info:\n",
+                "            (ST / 'info_seen').write_text('1')\n",
+                "            sys.stdin.read()\n",
+                "            c.close(); break\n",
+                "        if data and json.loads(data.decode()) == ['info']:\n",
+                "            c.sendall(b'+{{\"backend\":\"sway\",\"width\":640,\"height\":480}}\\n')\n",
+                "        c.close()\n",
+                "cs.close(); shutil.rmtree(sdir, ignore_errors=True)\n",
+                "sys.exit(rc)\n",
+            ),
+            st = state_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(helpers.join("start"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let make_backend = || {
+        let mut cfg = LazyPrivateConfig::from_cli(Some("640x480"), false, false, None, None).unwrap();
+        cfg.libdir_override = Some(helpers.clone().into_os_string());
+        Arc::new(LazyPrivateBackend::new(cfg))
+    };
+
+    // 1. Shutdown flips Idle -> Closed between worker readiness and commit (`teardown_launched`
+    //    path): helper exits 3 on lifetime EOF and `finish_shutdown()` MUST surface exit 3.
+    {
+        std::fs::write(state_dir.join("exit_code"), "3").unwrap();
+        let backend = make_backend();
+        let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let b_cb = backend.clone();
+        let err = backend
+            .ensure_started(
+                "ping",
+                || false,
+                std::future::pending(),
+                &shut_rx,
+                move |_| {
+                    b_cb.begin_shutdown();
+                    anyhow::bail!("commit raced shutdown")
+                },
+            )
+            .await
+            .err()
+            .expect("shutdown during commit must fail ensure_started");
+        assert!(err.message.contains("commit raced shutdown"), "{}", err.message);
+
+        let shut_err = backend
+            .finish_shutdown()
+            .await
+            .expect_err("finish_shutdown must preserve cleanup exit 3 after Closed transition")
+            .to_string();
+        assert!(shut_err.contains("3"), "{shut_err}");
+    }
+
+    // 2. Shutdown arrives right inside commit_endpoint returning Ok (post-`spawn_monitor`
+    //    closing transition): monitor tears down helper exiting 3 and `finish_shutdown()` surfaces it.
+    {
+        std::fs::write(state_dir.join("exit_code"), "3").unwrap();
+        let backend = make_backend();
+        let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let b_cb = backend.clone();
+        let err = backend
+            .ensure_started(
+                "ping",
+                || false,
+                std::future::pending(),
+                &shut_rx,
+                move |d| {
+                    b_cb.begin_shutdown();
+                    Ok(d.socket_pin_id())
+                },
+            )
+            .await
+            .err()
+            .expect("shutdown before Running commit must reject launch");
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+
+        let shut_err = backend
+            .finish_shutdown()
+            .await
+            .expect_err("finish_shutdown must surface exit 3 from monitor shutdown")
+            .to_string();
+        assert!(shut_err.contains("3"), "{shut_err}");
+    }
+
+    // 3. Clean cancellation (connection stays open, helper exits 0 on EOF) restores Idle and
+    //    allows a subsequent launch on the same backend to commit cleanly.
+    {
+        std::fs::write(state_dir.join("exit_code"), "0").unwrap();
+        std::fs::write(state_dir.join("pause_info"), "1").unwrap();
+        let backend = make_backend();
+        let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let cf = Arc::new(AtomicBool::new(false));
+        let n = Arc::new(tokio::sync::Notify::new());
+        let (b1, cf1, n1, srx1) = (backend.clone(), cf.clone(), n.clone(), shut_rx.clone());
+        let t1 = tokio::spawn(async move {
+            b1.ensure_started(
+                "ping",
+                move || cf1.load(Ordering::Acquire),
+                async move { n1.notified().await },
+                &srx1,
+                |d| Ok(d.socket_pin_id()),
+            )
+            .await
+        });
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !state_dir.join("info_seen").is_file() {
+            assert!(Instant::now() < dl, "helper did not receive info before cancel");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cf.store(true, Ordering::Release);
+        n.notify_waiters();
+        assert_eq!(t1.await.unwrap().err().unwrap().message, "request cancelled");
+
+        let _ = std::fs::remove_file(state_dir.join("pause_info"));
+        let _ = std::fs::remove_file(state_dir.join("info_seen"));
+        let adm = backend
+            .ensure_started("ping", || false, std::future::pending(), &shut_rx, |d| Ok(d.socket_pin_id()))
+            .await
+            .expect("clean cancellation must restore Idle and permit retry");
+        assert!(matches!(adm, LazyAdmission::Ready));
+        backend.finish_shutdown().await.expect("clean shutdown should succeed");
+    }
+}

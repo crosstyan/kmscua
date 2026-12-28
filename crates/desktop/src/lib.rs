@@ -527,7 +527,34 @@ pub struct Doctor {
     pub notes: Vec<String>,
 }
 
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_.:-@+".contains(&b)) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn wake_command_for(sock: &std::path::Path, info: BackendInfo) -> String {
+    let path = sock.to_string_lossy();
+    if info.id == BackendInfo::VIRTUAL.id {
+        if path == backend::VIRTUAL_SOCKET {
+            "cua --backend virtual wake".into()
+        } else {
+            format!("cua --backend {} wake", shell_arg(&format!("virtual:{path}")))
+        }
+    } else if path == kmscua::DEFAULT_SOCKET {
+        "cua --backend kms wake".into()
+    } else {
+        format!("cua --backend {} wake", shell_arg(&format!("kms:{path}")))
+    }
+}
+
 pub fn doctor(c: &Client) -> Doctor {
+    doctor_with_info(c, c.backend_info())
+}
+
+pub(crate) fn doctor_with_info(c: &Client, info: BackendInfo) -> Doctor {
     let mut notes = Vec::new();
     let (daemon, daemon_error) = match c.call(&Request::Status).and_then(|r| r.data::<Status>()) {
         Ok(s) => (Some(s), None),
@@ -568,7 +595,10 @@ pub fn doctor(c: &Client) -> Doctor {
             notes.push("cursor plane not readable: screenshots will not show the pointer".into());
         }
         if d.displays.iter().all(|d| !d.active) || d.layout_rev == 0 {
-            notes.push("display unverified or blanked (layout_rev=0): try `cua wake`".into());
+            notes.push(format!(
+                "display unverified or blanked (layout_rev=0): try `{}`",
+                wake_command_for(c.socket_path(), info)
+            ));
         }
         let active = d.displays.iter().filter(|d| d.active).count();
         if active > 1 && d.layout.is_none() {
@@ -579,7 +609,6 @@ pub fn doctor(c: &Client) -> Doctor {
             ));
         }
     }
-    let info = c.backend_info();
     Doctor {
         backend: info.id,
         tier: info.tier.as_u8(),
@@ -615,43 +644,61 @@ fn doctor_flags_zero_layout_rev_when_dpms_blanking_leaves_cached_display_active(
     let sock = dir.path().join("cuad.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let _ = read_json_frame(&mut stream).unwrap();
-        let status = Status {
-            layout_rev: 0,
-            seat: Some("seat0".into()),
-            version: env!("CARGO_PKG_VERSION").into(),
-            build_id: env!("KMSCUA_BUILD_ID").into(),
-            build: env!("KMSCUA_BUILD").into(),
-            uptime_s: 12,
-            gpu_driver: Some("nvidia-drm".into()),
-            displays: vec![DisplayInfo {
-                name: "DP-1".into(),
-                crtc_id: 1,
-                connector_id: 1,
-                x: 0,
-                y: 0,
-                width: 2560,
-                height: 1440,
-                refresh_hz: 60,
-                active: true,
-                primary: true,
-                desktop: Some(Rect { x: 0, y: 0, width: 2560, height: 1440 }),
-                scale: 1.0,
-            }],
-            desktop: Rect { x: 0, y: 0, width: 2560, height: 1440 },
-            layout: None,
-            pointer_device: "kmscua absolute pointer".into(),
-            keyboard_device: "kmscua keyboard".into(),
-            pen_device: String::new(),
-            cursor_supported: true,
-            requests_served: 1,
-        };
-        let header = Header { ok: true, error: None, data: serde_json::to_value(status).unwrap(), bytes: 0 };
-        write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &[]).unwrap();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_json_frame(&mut stream).unwrap();
+            let status = Status {
+                layout_rev: 0,
+                seat: Some("seat0".into()),
+                version: env!("CARGO_PKG_VERSION").into(),
+                build_id: env!("KMSCUA_BUILD_ID").into(),
+                build: env!("KMSCUA_BUILD").into(),
+                uptime_s: 12,
+                gpu_driver: Some("nvidia-drm".into()),
+                displays: vec![DisplayInfo {
+                    name: "DP-1".into(),
+                    crtc_id: 1,
+                    connector_id: 1,
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 60,
+                    active: true,
+                    primary: true,
+                    desktop: Some(Rect { x: 0, y: 0, width: 2560, height: 1440 }),
+                    scale: 1.0,
+                }],
+                desktop: Rect { x: 0, y: 0, width: 2560, height: 1440 },
+                layout: None,
+                pointer_device: "kmscua absolute pointer".into(),
+                keyboard_device: "kmscua keyboard".into(),
+                pen_device: String::new(),
+                cursor_supported: true,
+                requests_served: 1,
+            };
+            let header =
+                Header { ok: true, error: None, data: serde_json::to_value(status).unwrap(), bytes: 0 };
+            write_frame(&mut stream, &serde_json::to_vec(&header).unwrap(), &[]).unwrap();
+        }
     });
 
     let doc = doctor(&Client::new(&sock));
+    let expected_kms = format!("`cua --backend kms:{} wake`", sock.display());
+    assert!(doc.notes.iter().any(|n| n.contains(&expected_kms)), "{:?}", doc.notes);
+    assert!(doc.notes.iter().all(|n| !n.contains("`cua wake`")), "{:?}", doc.notes);
+
+    let vdoc = doctor_with_info(&Client::new(&sock), BackendInfo::VIRTUAL);
+    let expected_virt = format!("`cua --backend virtual:{} wake`", sock.display());
+    assert!(vdoc.notes.iter().any(|n| n.contains(&expected_virt)), "{:?}", vdoc.notes);
     handle.join().unwrap();
-    assert!(doc.notes.iter().any(|n| n.contains("cua wake")), "{:?}", doc.notes);
+
+    assert_eq!(
+        wake_command_for(std::path::Path::new(kmscua::DEFAULT_SOCKET), BackendInfo::KMS),
+        "cua --backend kms wake"
+    );
+    assert_eq!(
+        wake_command_for(std::path::Path::new(backend::VIRTUAL_SOCKET), BackendInfo::VIRTUAL),
+        "cua --backend virtual wake"
+    );
 }

@@ -130,7 +130,7 @@ enum Cmd {
 
 #[derive(Debug, PartialEq, Eq)]
 enum SelectedBackend {
-    AutoCuad,
+    LegacySocket(Option<PathBuf>),
     Kms(PathBuf),
     Virtual(PathBuf),
     SwayAttach(PathBuf),
@@ -140,13 +140,13 @@ enum SelectedBackend {
 
 impl SelectedBackend {
     fn is_cuad(&self) -> bool {
-        matches!(self, Self::AutoCuad | Self::Kms(_) | Self::Virtual(_))
+        matches!(self, Self::LegacySocket(_) | Self::Kms(_) | Self::Virtual(_))
     }
 
     fn cuad_client(&self) -> Option<Client> {
         match self {
-            Self::AutoCuad => Some(Client::from_env()),
-            Self::Kms(p) | Self::Virtual(p) => Some(Client::new(p)),
+            Self::LegacySocket(None) => Some(Client::from_env()),
+            Self::LegacySocket(Some(p)) | Self::Kms(p) | Self::Virtual(p) => Some(Client::new(p)),
             _ => None,
         }
     }
@@ -254,17 +254,17 @@ impl Args {
         } else if let Some(dir) = &self.private {
             SelectedBackend::SwayAttach(dir.clone())
         } else if let Some(sock) = &self.socket {
-            SelectedBackend::Kms(sock.clone())
+            SelectedBackend::LegacySocket(Some(sock.clone()))
         } else {
             #[cfg(feature = "x11")]
             if let Some(display) = &self.x11 {
                 SelectedBackend::X11(display.clone())
             } else {
-                SelectedBackend::AutoCuad
+                SelectedBackend::LegacySocket(None)
             }
             #[cfg(not(feature = "x11"))]
             {
-                SelectedBackend::AutoCuad
+                SelectedBackend::LegacySocket(None)
             }
         };
 
@@ -289,14 +289,9 @@ impl Args {
 
 fn open_backend(selected: &SelectedBackend) -> Result<Arc<dyn Backend>> {
     match selected {
-        SelectedBackend::AutoCuad => Ok(Arc::new(Client::from_env())),
-        SelectedBackend::Kms(sock) => {
-            if kmscua_desktop::backend::is_virtual_socket_path(sock) {
-                Ok(Arc::new(Client::new(sock)))
-            } else {
-                Ok(Arc::new(TaggedClient::kms(Client::new(sock))))
-            }
-        }
+        SelectedBackend::LegacySocket(None) => Ok(Arc::new(Client::from_env())),
+        SelectedBackend::LegacySocket(Some(sock)) => Ok(Arc::new(Client::new(sock))),
+        SelectedBackend::Kms(sock) => Ok(Arc::new(TaggedClient::kms(Client::new(sock)))),
         SelectedBackend::Virtual(sock) => Ok(Arc::new(TaggedClient::virtual_kms(Client::new(sock)))),
         SelectedBackend::SwayAttach(dir) => Ok(Arc::new(PrivateDesktop::open(dir)?)),
         SelectedBackend::X11(display) => {
@@ -621,5 +616,25 @@ fn unified_backend_and_legacy_cli_aliases_resolve_and_validate() {
     ] {
         let parsed = Args::try_parse_from(bad_runtime).unwrap();
         assert!(parsed.resolve_selected_backend().is_err(), "accepted {bad_runtime:?}");
+    }
+}
+
+#[test]
+fn explicit_kms_and_virtual_selectors_preserve_declared_backend_through_open_backend() {
+    use kmscua_desktop::BackendInfo;
+
+    let cases = [
+        (&["cua", "--backend", "kms:/run/kmscua-virtual/cuad/cuad.sock", "doctor"][..], BackendInfo::KMS),
+        (&["cua", "--backend", "virtual:/run/kmscua/cuad.sock", "doctor"][..], BackendInfo::VIRTUAL),
+        (&["cua", "--backend", "kms", "doctor"][..], BackendInfo::KMS),
+        (&["cua", "--backend", "virtual", "doctor"][..], BackendInfo::VIRTUAL),
+        (&["cua", "--socket", "/run/kmscua-virtual/cuad/cuad.sock", "doctor"][..], BackendInfo::VIRTUAL),
+        (&["cua", "--socket", "/run/kmscua/cuad.sock", "doctor"][..], BackendInfo::KMS),
+    ];
+
+    for (argv, expected) in cases {
+        let selected = Args::try_parse_from(argv).unwrap().resolve_selected_backend().unwrap();
+        let backend = open_backend(&selected).unwrap();
+        assert_eq!(backend.backend_info(), expected, "argv={argv:?}");
     }
 }
