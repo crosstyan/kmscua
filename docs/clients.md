@@ -49,4 +49,4 @@ cargo run --locked -p kmscua --example frames
 | Other formats | On `Ok(None)` use [`libdrmtap::RenderContext::convert`](../crates/libdrmtap/src/split.rs) with reusable CPU storage or skip the frame. Geometry and synchronization errors propagate |
 | MCP | PNG or JPEG response, then base64 for MCP |
 | Xvfb | MIT-SHM, in-place channel conversion and cursor |
-| Private Sway | Scoped Wayland screencopy into a shared memory file. Shell and viewer requests use PNG from grim |
+| Private Sway | Scoped Wayland screencopy into a shared memory file; shell (`frame`) and viewer (`preview.sock`) encode PNG in-process via `cua` |

@@ -11,7 +11,7 @@ Run `cua backends` to list all backends, maintenance tiers, and `--backend` spec
 | Use case | Tier | MCP server | Input and focus | Cost and limits |
 |---|---|---|---|---|
 | Isolated desktop on demand (zero idle cost) | **Tier 1** | [`cua --backend sway:lazy mcp`](docs/private-desktop.md) | Headless Sway launched on first tool call, independent pointer, keyboard, optional tablet, read-only viewer | 0 additional processes/sockets while idle; CPU rendering, temporary home, optional Xwayland & cgroup memory cap |
-| Paint or persist across MCP reconnects | **Tier 1** | [`cua --backend sway:DIR mcp`](docs/private-desktop.md) | Attach to a running headless Sway session | Manual lifetime (`private-desktop/start DIR ...`) |
+| Paint or persist across MCP reconnects | **Tier 1** | [`cua --backend sway:DIR mcp`](docs/private-desktop.md) | Attach to a running headless Sway session | Manual lifetime (`cua private start DIR ...`) |
 | Operate an existing desktop | **Tier 1** | `cua --backend kms mcp` | Physical scanout and the user's seat | Root daemon. Pointer, keyboard and focus shared across monitors |
 | LAN-streamable virtual DRM (`kmscast-lan`) or DRM/uinput test off seat0 | **Tier 2** | [`cua --backend virtual mcp`](docs/virtual-desktop.md) | Weston, virtual DRM card (`vkms`), udev seat | Root setup, kernel support, software rendering, shared `$HOME` |
 | Run an X11 app in CI | **Tier 2** | `cua --backend x11 mcp` | Xvfb and XTEST, independent focus | No root, GPU, Wayland or pen. Optional window manager |
@@ -30,18 +30,18 @@ export PATH="$PWD/target/release:$PATH"
 
 ### Private Sway
 
-Requires Python 3.10+, Sway, swaymsg, grim, wtype and dbus-daemon (plus Xwayland and xdotool for `--xwayland`). The demo and viewer use GTK 4 and PyGObject.
+Requires Sway, `wtype` and `dbus-daemon` (plus `Xwayland` and `xdotool` for `--xwayland`). Zero Python runtime and zero `grim` dependency; PNG capture (`frame` and `preview.sock`) and the virtual pointer run in-process inside `cua`. The optional demo and read-only viewer use GTK 4 and PyGObject.
 
-Install `cua` and the `private-desktop` runtime helpers without touching `cuad` or systemd (or omit `--private-only` to install physical `cuad` too), then register `--backend sway:lazy` (or legacy alias `--private-lazy`):
+Install the single self-contained `cua` binary without touching `cuad` or systemd (or omit `--private-only` to install physical `cuad` too), then register `--backend sway:lazy` (or legacy alias `--private-lazy`):
 
 ```sh
 packaging/install.sh --private-only
 codex mcp add studio -- /usr/local/bin/cua --backend sway:lazy mcp
 ```
 
-`initialize` and `tools/list` open zero sockets, spawn zero additional processes, and create zero directories. The first recognized `tools/call` (such as `doctor` or `screenshot`) starts an isolated headless Sway desktop and tears everything down automatically when MCP disconnects (including `SIGKILL` of `cua`). A successful MCP `doctor` call returns `run_argv_prefix` (`["<control>", "<dir>", "run", "--"]`) for launching apps into that session, and an explicit `screenshot` when no windows exist yet appends a POSIX-quoted `<control> <dir> run -- PROGRAM` shell hint. Optional flags before `mcp`: `--size WIDTHxHEIGHT`, `--xwayland`, `--tablet` (requires `install.sh --with-tablet` or `private-desktop/build-tablet`), and `--memory-max SIZE [--memory-swap-max SIZE]`.
+`initialize` and `tools/list` run on one thread, open zero sockets, spawn zero additional processes, and create zero directories. The first recognized `tools/call` (such as `doctor` or `screenshot`) self-launches `cua private start --lazy-session --exit-on-stdin-eof`, bringing up an isolated headless Sway desktop and tearing everything down automatically when MCP disconnects (including `SIGKILL` of `cua`). A successful MCP `doctor` call returns `run_argv_prefix` (`["<cua>", "private", "run", "<dir>", "--"]`) and `control_argv_prefix` (`["<cua>", "private", "control", "<dir>"]`), and an explicit `screenshot` when no windows exist yet appends a POSIX-quoted `<cua> private run <dir> -- PROGRAM` shell hint. Optional flags before `mcp`: `--size WIDTHxHEIGHT`, `--xwayland`, `--tablet` (requires `install.sh --with-tablet`, `private-desktop/build-tablet`, or `KMSCUA_TABLET_SO=/abs/path/to/tablet.so`), and `--memory-max SIZE [--memory-swap-max SIZE]`.
 
-For an eager MCP-owned desktop at a caller-chosen `0700` session directory, run `private-desktop/start "$session" ... --mcp` and remove the empty directory after the client exits:
+For an eager MCP-owned desktop at a caller-chosen `0700` session directory, run `cua private start "$session" ... --mcp` (or the checkout shim `private-desktop/start`) and remove the empty directory after the client exits:
 
 ```sh
 # Shell 1 — allocate a fresh 0700 session directory, print its path, and run a one-shot MCP client:
@@ -49,8 +49,8 @@ session=$(umask 077 && mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cua-s.XXXXXXXX") || e
 [ -n "$session" ] || exit 1
 [ -d "$session" ] || exit 1
 printf 'session=%s\n' "$session" || exit 1
-codex -c "mcp_servers.studio.command=\"$PWD/private-desktop/start\"" \
-  -c "mcp_servers.studio.args=[\"$session\",\"--size\",\"1280x720\",\"--mcp\",\"$PWD/target/release/cua\"]"
+codex -c "mcp_servers.studio.command=\"$PWD/target/release/cua\"" \
+  -c "mcp_servers.studio.args=[\"private\",\"start\",\"$session\",\"--size\",\"1280x720\",\"--mcp\",\"$PWD/target/release/cua\"]"
 rmdir "$session"
 ```
 
@@ -59,17 +59,17 @@ rmdir "$session"
 session=/run/user/1000/cua-s.XXXXXXXX
 [ -n "$session" ] || exit 1
 [ -d "$session" ] || exit 1
-private-desktop/control "$session" wait
-private-desktop/control "$session" run -- private-desktop/demo &
+cua private control "$session" wait
+cua private run "$session" -- private-desktop/demo &
 ```
 
 For a manual desktop whose lifetime is independent of MCP reconnects:
 
 ```sh
 session=$(umask 077 && mktemp -d)
-private-desktop/start "$session" --size 1280x720 -- private-desktop/demo &
+cua private start "$session" --size 1280x720 -- private-desktop/demo &
 studio=$!
-private-desktop/control "$session" wait
+cua private control "$session" wait
 codex mcp add studio -- "$PWD/target/release/cua" --backend "sway:$session" mcp
 ```
 
@@ -203,8 +203,8 @@ git submodule update --init
 cargo test --workspace --all-features --locked
 cargo test --locked -p cua --no-default-features
 cargo build --locked -p cua
-python3 -m unittest discover -s private-desktop/tests
 python3 packaging/test_install.py
+python3 private-desktop/chrome_probe.py --self-test
 KMSCUA_TEST_CUA=target/debug/cua ./private-desktop/smoke
 KMSCUA_TEST_CUA=target/debug/cua ./private-desktop/smoke --chrome
 ```

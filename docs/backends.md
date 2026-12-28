@@ -25,7 +25,7 @@ Legacy flags (`--socket`, `--private`, `--private-lazy`, `--x11`) remain support
 ### Tier 1 — Primary (full CI, live smoke, active feature work)
 
 - **`kms`** ([Physical KMS](../README.md#physical-kms)): Primary host desktop automation over `cuad` + `libdrmtap` + `/dev/uinput`. Supports multi-monitor `cua layout`, `cua wake`, hardware/pointer/stylus input, and `SO_PEERCRED` stream-only LAN viewers (`kmscast-lan`).
-- **`sway` / `sway:lazy`** ([Private Wayland desktop](private-desktop.md)): Primary off-screen isolated desktop. Zero-idle on-demand MCP ownership (`cua --backend sway:lazy mcp`), optional Xwayland, wlroots pressure/tilt tablet, delegated cgroup v2 memory caps, read-only GTK viewer, and `control DIR run -- PROGRAM`.
+- **`sway` / `sway:lazy`** ([Private Wayland desktop](private-desktop.md)): Primary off-screen isolated desktop. Zero-idle single-binary MCP ownership (`cua --backend sway:lazy mcp`, zero Python/grim runtime), optional Xwayland, wlroots pressure/tilt tablet, delegated cgroup v2 memory caps, read-only GTK viewer, and `cua private run DIR -- PROGRAM`.
 
 ### Tier 2 — Supported secondary (kept minimal, regression-tested)
 

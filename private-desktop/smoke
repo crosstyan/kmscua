@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live E2E integration suite for `private-desktop` (offline/unit tests live in `private-desktop/tests/`)."""
+"""Live E2E integration suite for `private-desktop` (offline/unit tests live in `crates/desktop/src/private_host/tests.rs` and `chrome_probe.py --self-test`)."""
 from __future__ import annotations
 
 import argparse
@@ -22,11 +22,57 @@ from itertools import count
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
 
-from pdlib.env import validate_app_env
-from pdlib.procs import scan_session_orphans
+
+def _validate_app_env_json(raw: bytes) -> dict:
+    assert 0 < len(raw) <= 4096, len(raw)
+    data = json.loads(raw.decode("utf-8"))
+    assert isinstance(data, dict) and type(data.get("v")) is int and data["v"] == 1, data
+    req = {"v", "id", "runtime", "home", "wayland", "sway", "dbus", "display", "scope"}
+    assert req <= set(data.keys()), data
+    assert isinstance(data["id"], str) and len(data["id"]) == 32, data
+    for k in ("runtime", "home"):
+        p = Path(data[k])
+        assert p.is_absolute() and p.is_dir(), (k, p)
+    rt = Path(data["runtime"])
+    for k in ("wayland", "sway", "dbus"):
+        assert (rt / data[k]).is_socket(), (k, data[k])
+    if data["scope"] is not None:
+        assert data["scope"] == f"cua-{data['id']}.scope", data
+    return data
+
+
+def _scan_session_orphans(app_id: str, runtime: Path) -> set[int]:
+    uid = os.getuid()
+    want_id = f"KMSCUA_APP_ID={app_id}".encode()
+    want_rt = b"XDG_RUNTIME_DIR=" + os.fsencode(runtime)
+    found: set[int] = set()
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        pdir = Path("/proc") / name
+        try:
+            if os.stat(pdir).st_uid != uid:
+                continue
+            env_b = (pdir / "environ").read_bytes()
+        except OSError:
+            continue
+        entries = set(env_b.split(b"\0"))
+        if want_id in entries and want_rt in entries:
+            found.add(int(name))
+    return found
+
+
+def _count_socket_fds(pid: int) -> int:
+    count_s = 0
+    for ent in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{ent}")
+        except OSError:
+            continue
+        if target.startswith("socket:"):
+            count_s += 1
+    return count_s
 
 
 def _graceful_stop(proc: subprocess.Popen | None, *, close_stdin: bool = False, term: bool = True, timeout: float = 8.0) -> None:
@@ -222,7 +268,7 @@ def _check_cua_private(cua: str, directory: Path, tablet: bool, control) -> None
 
 def check_manual_desktop(directory: Path, base_env: dict[str, str], tablet: bool, xwayland: bool, cua: str | None) -> None:
     def control(*args: str, data: bytes | None = None, fail: bool = False) -> bytes:
-        r = subprocess.run([HERE / "control", directory, *args], input=data, capture_output=True, timeout=10, check=False)
+        r = subprocess.run([HERE / "control", directory, *args], env=base_env, input=data, capture_output=True, timeout=10, check=False)
         if fail:
             assert r.returncode != 0, args
             return r.stderr
@@ -322,9 +368,9 @@ def check_idle_and_control_run(base_env: dict[str, str], xwayland: bool) -> None
         p = subprocess.Popen(cmd, env=base_env)
         detached_pid = None
         try:
-            assert json.loads(subprocess.check_output([HERE / "control", sdir, "wait"], timeout=15)) == {"width": 640, "height": 480, "backend": "sway"}
-            raw_ae = subprocess.check_output([HERE / "control", sdir, "app-env"], timeout=5)
-            ae = validate_app_env(raw_ae)
+            assert json.loads(subprocess.check_output([HERE / "control", sdir, "wait"], env=base_env, timeout=15)) == {"width": 640, "height": 480, "backend": "sway"}
+            raw_ae = subprocess.check_output([HERE / "control", sdir, "app-env"], env=base_env, timeout=5)
+            ae = _validate_app_env_json(raw_ae)
             assert (ae["display"] is not None) == xwayland and ae["scope"] is None
             poisoned = dict(base_env, HTTP_PROXY="http://127.0.0.1:9", XAUTHORITY="/bad", KMSCUA_PRIVATE="/bad", TMUX="/bad", ELECTRON_RUN_AS_NODE="1", XDG_CURRENT_DESKTOP="GNOME")
             tricky = ["space arg", "$UNEXPANDED", "; echo PWNED | cat", "'quotes\"!"]
@@ -508,7 +554,7 @@ def check_lazy_session_live(base_env: dict[str, str], xwayland: bool, tablet: bo
                 rc = p.wait(timeout=10)
                 assert rc == 0, f"lazy exit {rc}: {p.stderr.read().decode(errors='replace') if p.stderr else ''}"
                 assert not Path(f"/proc/{det_pid}").exists()
-                assert scan_session_orphans(ae["id"], rt) == {}
+                assert _scan_session_orphans(ae["id"], rt) == set()
                 assert not sdir.exists() and not rt.exists() and not home.exists()
                 if scope_u is not None:
                     _assert_no_cua_scope(scope_u)
@@ -572,7 +618,7 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
     try:
         for cap_flags in cap_modes:
             for end_mode in ("eof", signal.SIGKILL):
-                env = dict(os.environ, KMSCUA_PRIVATE_LIBDIR=str(HERE))
+                env = dict(os.environ)
                 env.pop("KMSCUA_PRIVATE", None)
                 p = subprocess.Popen(
                     [cua, "--private-lazy", "--size", "640x480", *(["--xwayland"] if xwayland else []), *(["--tablet"] if tablet else []), *cap_flags, "mcp"],
@@ -582,13 +628,19 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
                     assert "result" in _rpc(p, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "lazy", "version": "1"}})
                     _rpc(p, None, "notifications/initialized")
                     assert "tools" in _rpc(p, 2, "tools/list")["result"]
-                    # Zero idle check: no child processes spawned before first tools/call!
+                    # Zero idle check: 1 thread, 0 sockets, 0 child processes before first tools/call!
+                    tasks = os.listdir(f"/proc/{p.pid}/task")
+                    assert len(tasks) == 1, f"idle cua --private-lazy spawned extra threads: {tasks}"
+                    assert _count_socket_fds(p.pid) == 0, "idle cua --private-lazy opened sockets"
                     children = Path(f"/proc/{p.pid}/task/{p.pid}/children").read_text().strip()
                     assert children == "", f"idle cua --private-lazy spawned children: {children}"
 
                     doc = json.loads(_rpc(p, 3, "tools/call", {"name": "doctor", "arguments": {}})["result"]["content"][0]["text"])
-                    sdir, ctrl = Path(doc["private_dir"]), doc["control_path"]
-                    ae = json.loads(subprocess.check_output([ctrl, str(sdir), "app-env"], timeout=5))
+                    sdir = Path(doc["private_dir"])
+                    assert "control_path" not in doc, doc
+                    assert doc["run_argv_prefix"][1:] == ["private", "run", str(sdir), "--"], doc
+                    assert doc["control_argv_prefix"][1:] == ["private", "control", str(sdir)], doc
+                    ae = json.loads(subprocess.check_output([*doc["control_argv_prefix"], "app-env"], timeout=5))
                     rt, home, sway_pid, scope_u = Path(ae["runtime"]), Path(ae["home"]), int(ae["sway"].split(".")[2]), ae["scope"]
                     with tempfile.TemporaryDirectory() as td:
                         pf = Path(td) / "cua-lazy-det.pid"
@@ -602,7 +654,7 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
                             assert time.monotonic() < until
                             time.sleep(0.01)
                         det_pid = int(pf.read_text().strip())
-                    tracked = {sway_pid, det_pid} | set(scan_session_orphans(ae["id"], rt).keys())
+                    tracked = {sway_pid, det_pid} | _scan_session_orphans(ae["id"], rt)
                     if end_mode == "eof":
                         assert p.stdin is not None
                         p.stdin.close()
@@ -622,7 +674,79 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
                     _graceful_stop(p, close_stdin=True, term=True, timeout=8.0)
     finally:
         _graceful_stop(bystander, term=True, timeout=3.0)
-    print("Passed: cua --private-lazy zero-idle, doctor, control run and SIGKILL/EOF teardown")
+    print("Passed: cua --private-lazy zero-idle (1 thread/0 sockets/0 children), doctor, run and SIGKILL/EOF teardown")
+
+
+def check_zero_python_zero_grim_path(cua: str, xwayland: bool, tablet: bool) -> None:
+    """Verify `cua --backend sway:lazy mcp` works with NO `python3` and NO `grim` on `PATH`."""
+    with tempfile.TemporaryDirectory(prefix="cua-nopy-path-") as bin_dir:
+        os.chmod(bin_dir, 0o755)
+        required = ["sway", "wtype", "dbus-daemon", "sh", "printenv"]
+        optional = ["systemd-run", "systemctl", "Xwayland", "xdotool"]
+        for name in required + optional:
+            found = shutil.which(name)
+            if found:
+                os.symlink(found, os.path.join(bin_dir, name))
+            elif name in required:
+                raise RuntimeError(f"missing required runtime binary {name}")
+        assert shutil.which("python3", path=bin_dir) is None
+        assert shutil.which("grim", path=bin_dir) is None
+        # Ensure our isolated PATH directory does not depend on system python3/grim.
+        # Note: build_controlled_path prepends trusted system dirs, so also verify our in-process PNG
+        # and self-launch work cleanly even when the caller PATH itself contains ONLY bin_dir (no python3/grim)
+        # AND when invoked from a spaced installed prefix with zero Python helper tree!
+        with tempfile.TemporaryDirectory(prefix="cua-pfx with space-") as pfx:
+            os.chmod(pfx, 0o755)
+            bin_pfx = Path(pfx) / "bin"
+            bin_pfx.mkdir(mode=0o755)
+            installed_cua = bin_pfx / "cua"
+            shutil.copy2(cua, installed_cua)
+            os.chmod(installed_cua, 0o755)
+            env = {
+                "PATH": bin_dir,
+                "USER": os.environ.get("USER", "user"),
+                "HOME": os.environ.get("HOME", "/tmp"),
+            }
+            for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL", "TZ"):
+                if k in os.environ:
+                    env[k] = os.environ[k]
+            if tablet:
+                tso = HERE / ".deps" / "tablet.so"
+                if tso.is_file():
+                    tab_dir = Path(pfx) / "lib" / "kmscua"
+                    tab_dir.mkdir(parents=True, mode=0o755)
+                    shutil.copy2(tso, tab_dir / "tablet.so")
+                    os.chmod(tab_dir / "tablet.so", 0o644)
+            p = subprocess.Popen(
+                [str(installed_cua), "--backend", "sway:lazy", "--size", "640x480",
+                 *(["--xwayland"] if xwayland else []), *(["--tablet"] if tablet else []), "mcp"],
+                cwd="/tmp", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                assert "result" in _rpc(p, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "nopy", "version": "1"}})
+                _rpc(p, None, "notifications/initialized")
+                assert "tools" in _rpc(p, 2, "tools/list")["result"]
+                assert len(os.listdir(f"/proc/{p.pid}/task")) == 1
+                assert _count_socket_fds(p.pid) == 0
+                doc = json.loads(_rpc(p, 3, "tools/call", {"name": "doctor", "arguments": {}})["result"]["content"][0]["text"])
+                sdir = Path(doc["private_dir"])
+                assert doc["can_screenshot"] is True and doc["can_input"] is True, doc
+                shot = _rpc(p, 4, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+                assert not shot.get("isError") and len(shot["content"]) == 2, shot
+                assert f"'{installed_cua}' 'private' 'run' '{sdir}' '--'" in shot["content"][1]["text"], shot["content"][1]
+                frame_png = base64.b64decode(shot["content"][0]["data"])
+                assert frame_png.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack(">II", frame_png[16:24]) == (640, 480)
+                # Direct in-process control `frame` and `preview.sock` (zero grim!).
+                ctrl_frame = subprocess.check_output([*doc["control_argv_prefix"], "frame"], env=env, timeout=10)
+                assert ctrl_frame.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack(">II", ctrl_frame[16:24]) == (640, 480)
+                _preview(sdir, expected_size=(640, 480))
+                assert p.stdin is not None
+                p.stdin.close()
+                assert p.wait(timeout=10) == 0
+                assert not sdir.exists()
+            finally:
+                _graceful_stop(p, close_stdin=True, term=True, timeout=8.0)
+    print("Passed: zero-python3 / zero-grim PATH & spaced single-binary prefix live check")
 
 
 def check_chrome_pipe_probe(xwayland: bool, cua: str | None) -> None:
@@ -655,6 +779,8 @@ def main() -> None:
     args = parser.parse_args()
 
     cua = _resolve_cua_binary(os.environ.get("KMSCUA_TEST_CUA"))
+    if cua:
+        os.environ["KMSCUA_CUA"] = cua
     base_env = dict(os.environ, WAYLAND_DISPLAY="/invalid/display", DISPLAY=":999", WAYLAND_SOCKET="123", DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus")
     can_auto, can_cap, has_swap_zero = _probe_scope_caps()
 
@@ -670,6 +796,7 @@ def main() -> None:
     if cua:
         check_mcp_owner_mode(cua, base_env, args.xwayland)
         check_cua_private_lazy_live(cua, args.xwayland, args.tablet, can_cap, has_swap_zero)
+        check_zero_python_zero_grim_path(cua, args.xwayland, args.tablet)
     if args.chrome:
         check_chrome_pipe_probe(args.xwayland, cua)
 
