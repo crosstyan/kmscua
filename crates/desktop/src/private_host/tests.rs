@@ -943,6 +943,31 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
     assert!(!sp3.exists() && !rtp3.exists());
     assert!(hp3.join("keep.txt").is_file(), "locked HOME must not be deleted");
     drop(h3_held_lock);
+
+    // 6. Contended session_dir lock still attempts independent nonblocking cleanup of unlocked aux dirs.
+    let s4_held = open_session_dir(&td.path().join("split-s4"), true, true, true).unwrap();
+    let rt4 = open_session_dir(&td.path().join("split-rt4"), true, true, false).unwrap();
+    let h4_held = open_session_dir(&td.path().join("split-h4"), true, true, false).unwrap();
+    let (_cs4, _cp4) = bind_pinned_socket(&s4_held, "control.sock", SocketType::STREAM).unwrap();
+    let (_ps4, _pp4) = bind_pinned_socket(&s4_held, "preview.sock", SocketType::STREAM).unwrap();
+    let (sp4, rtp4, hp4) = (s4_held.path.clone(), rt4.path.clone(), h4_held.path.clone());
+    drop(rt4);
+    let sd4 = open_session_dir(&sp4, false, false, true).unwrap();
+    let mut b4 = BorrowedDirs {
+        control_pin: open_pinned_socket(&sd4, "control.sock").unwrap(),
+        preview_pin: open_pinned_socket(&sd4, "preview.sock").unwrap(),
+        session_dir: sd4,
+        runtime_dir: open_session_dir(&rtp4, false, false, false).unwrap(),
+        home_dir: open_session_dir(&hp4, false, false, false).unwrap(),
+        session_created: true,
+    };
+    let mut tr4 = FsCleanupTracker::new();
+    cleanup_borrowed_if_outer_dead(&mut b4, &mut tr4);
+    assert!(tr4.finish(true, false).is_ok());
+    assert!(sp4.join("control.sock").exists() && hp4.exists());
+    assert!(!rtp4.exists(), "unlocked runtime_dir should still be cleaned when session_dir is held");
+    drop(h4_held);
+    drop(s4_held);
 }
 
 #[test]

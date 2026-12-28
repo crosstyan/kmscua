@@ -404,7 +404,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ErrorWatchWriter<W> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        let p = Pin::new(&mut this.inner).poll_write(cx, buf);
+        // Cap each write submission to 4 KiB (PIPE_BUF) so a slowly draining client reading
+        // a large response through Tokio's blocking stdout refreshes `stdout_progress` on
+        // every drained chunk instead of tripping the stall timeout.
+        let slice = &buf[..buf.len().min(4096)];
+        let p = Pin::new(&mut this.inner).poll_write(cx, slice);
         match &p {
             Poll::Pending => this.state.stdout_blocked.store(true, Ordering::Release),
             Poll::Ready(Ok(n)) => {

@@ -797,29 +797,31 @@ pub fn cleanup_borrowed_if_outer_dead(h: &mut BorrowedDirs, tracker: &mut FsClea
             }
         }
     }
-    if outer_dead {
-        for (label, aux) in [("runtime_dir", &mut h.runtime_dir), ("home_dir", &mut h.home_dir)] {
-            if let Some(afd) = aux.as_fd() {
-                let retry_until = Instant::now() + Duration::from_millis(200);
-                let lock_res = loop {
-                    match flock(afd, FlockOperation::NonBlockingLockExclusive) {
-                        Ok(()) => break Ok(()),
-                        Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < retry_until => {
-                            thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(e) => break Err(e),
+    for (label, aux) in [("runtime_dir", &mut h.runtime_dir), ("home_dir", &mut h.home_dir)] {
+        if let Some(afd) = aux.as_fd() {
+            let retry_until = outer_dead.then(|| Instant::now() + Duration::from_millis(200));
+            let lock_res = loop {
+                match flock(afd, FlockOperation::NonBlockingLockExclusive) {
+                    Ok(()) => break Ok(()),
+                    Err(rustix::io::Errno::WOULDBLOCK)
+                        if retry_until.is_some_and(|dl| Instant::now() < dl) =>
+                    {
+                        thread::sleep(Duration::from_millis(15));
                     }
-                };
-                match lock_res {
-                    Ok(()) => {
-                        aux.locked = true;
-                        match aux.matches_path() {
-                            Ok(true) => tracker.track(label, aux.remove_tree_if_same()),
-                            Ok(false) => tracker.track(label, Ok(false)),
-                            Err(e) => tracker.track(label, Err(e)),
-                        }
+                    Err(e) => break Err(e),
+                }
+            };
+            match lock_res {
+                Ok(()) => {
+                    aux.locked = true;
+                    match aux.matches_path() {
+                        Ok(true) => tracker.track(label, aux.remove_tree_if_same()),
+                        Ok(false) => tracker.track(label, Ok(false)),
+                        Err(e) => tracker.track(label, Err(e)),
                     }
-                    Err(rustix::io::Errno::WOULDBLOCK) => {
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    if outer_dead {
                         // Refuse to delete a locked directory, and surface persistent contention
                         // as a cleanup failure so takeover cannot report success while leaving data.
                         tracker.track(
@@ -827,9 +829,9 @@ pub fn cleanup_borrowed_if_outer_dead(h: &mut BorrowedDirs, tracker: &mut FsClea
                             Err(anyhow!("{label} lock remained held during outer-death takeover")),
                         );
                     }
-                    Err(e) => {
-                        tracker.track(label, Err(std::io::Error::from(e).into()));
-                    }
+                }
+                Err(e) => {
+                    tracker.track(label, Err(std::io::Error::from(e).into()));
                 }
             }
         }

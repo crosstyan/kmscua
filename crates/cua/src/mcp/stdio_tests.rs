@@ -538,15 +538,29 @@ async fn ready_wait_stdio_handles_inherited_nonblocking_pipes_without_mutating_f
     in_w.write_all(format!("{INIT_LINE}{INITIALIZED_LINE}").as_bytes()).unwrap();
     drop(in_w);
 
-    // Keep output pipe full briefly so ReadyWaitWriter hits WouldBlock, then drain filler + reply.
+    // Keep output pipe full briefly so ReadyWaitWriter hits WouldBlock, then drain filler + reply
+    // while keeping `out_w` alive so we can verify both stdin and stdout keep O_NONBLOCK after exit.
     tokio::time::sleep(Duration::from_millis(60)).await;
-    drop(out_w);
-    let out_bytes = tokio::task::spawn_blocking(move || {
-        let mut all = Vec::new();
-        out_r.read_to_end(&mut all).unwrap();
-        all
-    })
+    let out_bytes = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || {
+            let mut all = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = out_r.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&chunk[..n]);
+                if all.len() > filler_bytes && all[filler_bytes..].contains(&b'\n') {
+                    break;
+                }
+            }
+            all
+        }),
+    )
     .await
+    .expect("draining nonblocking output pipe timed out")
     .unwrap();
 
     tokio::time::timeout(Duration::from_secs(2), srv)
@@ -560,4 +574,112 @@ async fn ready_wait_stdio_handles_inherited_nonblocking_pipes_without_mutating_f
     let reply: Value = serde_json::from_str(reply_s).unwrap();
     assert_eq!(reply["id"], 1);
     assert!(is_fd_nonblocking(in_r.as_fd()).unwrap());
+    assert!(is_fd_nonblocking(out_w.as_fd()).unwrap());
+}
+
+#[tokio::test]
+async fn slowly_draining_large_blocking_reply_does_not_trip_full_queue_stall_timeout() {
+    use std::future::Future;
+    use std::io::{Read, Write};
+
+    // Blocking pipe adapter mirroring `tokio::io::stdout()`'s single-`write_all` worker semantics.
+    struct BlockingPipeOut {
+        writer: Option<std::io::PipeWriter>,
+        in_flight: Option<tokio::task::JoinHandle<(std::io::PipeWriter, std::io::Result<usize>)>>,
+    }
+    impl AsyncWrite for BlockingPipeOut {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.as_mut().get_mut();
+            if this.in_flight.is_none() {
+                let Some(mut w) = this.writer.take() else {
+                    return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed")));
+                };
+                let chunk = buf.to_vec();
+                this.in_flight = Some(tokio::task::spawn_blocking(move || {
+                    let res = w.write_all(&chunk).map(|()| chunk.len());
+                    (w, res)
+                }));
+            }
+            let h = this.in_flight.as_mut().unwrap();
+            match Pin::new(h).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok((w, res))) => {
+                    this.in_flight = None;
+                    this.writer = Some(w);
+                    Poll::Ready(res)
+                }
+                Poll::Ready(Err(e)) => {
+                    this.in_flight = None;
+                    Poll::Ready(Err(std::io::Error::other(e)))
+                }
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (mut out_r, out_w) = std::io::pipe().unwrap();
+    let (mut cw, sr) = tokio::io::duplex(256 * 1024);
+    let sv = make_lazy_server();
+    // Drain budget is 120 ms, while slow draining of the ~160 KiB reply spans ~600 ms.
+    let srv = tokio::spawn(async move {
+        serve_stdio_lazy_with_server(
+            sv,
+            sr,
+            BlockingPipeOut { writer: Some(out_w), in_flight: None },
+            Duration::from_millis(120),
+        )
+        .await
+    });
+
+    // Request 0 has a 160 KiB ID (> 64 KiB Linux pipe buffer); requests 1..=9 fill the 8-slot pump.
+    let big_id = "x".repeat(160 * 1024);
+    let first = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":\"{big_id}\",\"method\":\"server/discover\",\"params\":{{}}}}\n"
+    );
+    cw.write_all(first.as_bytes()).await.unwrap();
+    for i in 1..10usize {
+        let prefix =
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":\"slow-{i}\",\"method\":\"server/discover\",\"params\":{{");
+        let suffix = "}}\n";
+        let pad = " ".repeat(8192 - prefix.len() - suffix.len());
+        cw.write_all(format!("{prefix}{pad}{suffix}").as_bytes()).await.unwrap();
+    }
+    drop(cw);
+
+    // Drain 8 KiB every 25 ms (~500+ ms total, well past the 120 ms stall budget).
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            std::thread::sleep(Duration::from_millis(25));
+            let n = out_r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        all
+    });
+
+    let out_bytes =
+        tokio::time::timeout(Duration::from_secs(5), reader).await.expect("slow reader timed out").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("slowly draining server timed out")
+        .unwrap()
+        .expect("slowly draining large blocking reply must NOT trip stall timeout");
+
+    let text = String::from_utf8(out_bytes).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 10, "expected all 10 discover replies");
+    assert_eq!(serde_json::from_str::<Value>(lines[0]).unwrap()["id"], big_id);
 }
