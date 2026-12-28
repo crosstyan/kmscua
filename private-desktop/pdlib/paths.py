@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_UNIX_PATH = 107
-MAX_XDG_RUNTIME_BASE = MAX_UNIX_PATH - len("/cua-12345678/sway-ipc.4294967295.4194304.sock")
+MAX_XDG_RUNTIME_BASE = MAX_UNIX_PATH - len(f"/cua-{'0' * 16}/sway-ipc.4294967295.4194304.sock")
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 O_PATH = getattr(os, "O_PATH", 0o10000000)
 PEERCRED_STRUCT = struct.Struct("3i")

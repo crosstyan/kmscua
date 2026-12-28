@@ -28,6 +28,8 @@ from pdlib.env import (
 )
 from pdlib.paths import (
     MAX_UNIX_PATH,
+    MAX_XDG_RUNTIME_BASE,
+    _usable_xdg_runtime_base,
     allocate_lazy_session_dir,
     allocate_runtime_and_home,
     bind_pinned_socket,
@@ -69,14 +71,16 @@ class PathsAndEnvTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def test_bootstrap_isolation_and_mode_checks(self) -> None:
+    def test_bootstrap_isolation_shadow_re_and_fifo_nonblock(self) -> None:
         copy_dir = self.tmp / "helper"
         _stage_helper_copy(copy_dir)
-        # Shadow stdlib module in helper_dir must NEVER be imported (helper_dir stays off sys.path).
-        (copy_dir / "json.py").write_text("raise RuntimeError('SHADOWED')\n")
-        r = subprocess.run([sys.executable, str(copy_dir / "control")], capture_output=True, text=True, timeout=5, check=False)
+        # B4: Sibling `re.py` and `json.py` must NEVER be imported on direct invocation (even without `-I`!).
+        (copy_dir / "re.py").write_text("raise RuntimeError('SHADOWED_RE')\n")
+        (copy_dir / "json.py").write_text("raise RuntimeError('SHADOWED_JSON')\n")
+        r = subprocess.run([sys.executable, "-B", str(copy_dir / "control")], capture_output=True, text=True, timeout=5, check=False)
         self.assertIn("usage: control", r.stderr)
-        self.assertNotIn("SHADOWED", r.stderr)
+        self.assertNotIn("SHADOWED_RE", r.stderr)
+        self.assertNotIn("SHADOWED_JSON", r.stderr)
 
         # Writable helper_dir must be refused.
         os.chmod(copy_dir, 0o777)
@@ -87,12 +91,55 @@ class PathsAndEnvTests(unittest.TestCase):
         finally:
             os.chmod(copy_dir, 0o755)
 
+        # B5: FIFO at later module (`pointer.py`) fails promptly via O_NONBLOCK without hanging!
+        (copy_dir / "pointer.py").unlink()
+        os.mkfifo(copy_dir / "pointer.py", 0o644)
+        r_fifo_mod = subprocess.run([sys.executable, "-I", "-B", str(copy_dir / "start"), "--help"], capture_output=True, text=True, timeout=3, check=False)
+        self.assertNotEqual(r_fifo_mod.returncode, 0)
+        self.assertIn("untrusted", r_fifo_mod.stderr)
+
+        # B5: FIFO at `pdlib/bootstrap.py` fails promptly via O_NONBLOCK without hanging!
+        (copy_dir / "pdlib" / "bootstrap.py").unlink()
+        os.mkfifo(copy_dir / "pdlib" / "bootstrap.py", 0o644)
+        r_fifo_boot = subprocess.run([sys.executable, "-I", "-B", str(copy_dir / "control")], capture_output=True, text=True, timeout=3, check=False)
+        self.assertNotEqual(r_fifo_boot.returncode, 0)
+        self.assertIn("untrusted", r_fifo_boot.stderr)
+
         # Symlinked pdlib/bootstrap.py must be refused (O_NOFOLLOW).
+        (copy_dir / "pdlib" / "bootstrap.py").unlink()
         real_b = copy_dir / "pdlib" / "real_boot.py"
-        shutil.move(copy_dir / "pdlib" / "bootstrap.py", real_b)
+        shutil.copy2(PD_DIR / "pdlib" / "bootstrap.py", real_b)
         (copy_dir / "pdlib" / "bootstrap.py").symlink_to(real_b)
         r_sym = subprocess.run([sys.executable, str(copy_dir / "control")], capture_output=True, text=True, timeout=5, check=False)
         self.assertNotEqual(r_sym.returncode, 0)
+
+    def test_xdg_runtime_base_53_vs_54_byte_fallback(self) -> None:
+        self.assertEqual(MAX_XDG_RUNTIME_BASE, 53)
+        pad53 = 53 - len(str(self.tmp)) - 1
+        pad54 = 54 - len(str(self.tmp)) - 1
+        self.assertGreater(pad53, 0)
+        d53 = self.tmp / ("x" * pad53)
+        d54 = self.tmp / ("y" * pad54)
+        d53.mkdir(mode=0o700)
+        d54.mkdir(mode=0o700)
+        self.assertEqual(len(os.fsencode(d53)), 53)
+        self.assertEqual(len(os.fsencode(d54)), 54)
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(d53)}):
+            self.assertEqual(_usable_xdg_runtime_base(), d53)
+            rt, home = allocate_runtime_and_home()
+            try:
+                self.assertEqual(rt.path.parent, d53)
+            finally:
+                rt.remove_tree_if_same()
+                home.remove_tree_if_same()
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(d54)}):
+            self.assertIsNone(_usable_xdg_runtime_base())
+            rt2, home2 = allocate_runtime_and_home()
+            try:
+                self.assertEqual(rt2.path.parent, Path("/tmp"))
+            finally:
+                rt2.remove_tree_if_same()
+                home2.remove_tree_if_same()
 
     def test_unix_path_107_byte_multibyte_boundary(self) -> None:
         # 107 ASCII bytes passes; 108 fails.

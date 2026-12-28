@@ -25,7 +25,7 @@ def _boot(modules, *, site=False):
     if stat.S_ISLNK(ps.st_mode) or not stat.S_ISDIR(ps.st_mode) or (ps.st_mode & 0o022) or (ps.st_uid != 0 if req_root else ps.st_uid not in (0, uid)):
         raise RuntimeError(f"untrusted pdlib dir: {pdir}")
     bp = os.path.join(pdir, "bootstrap.py")
-    fd = os.open(bp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(bp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         ms = os.fstat(fd)
         if not stat.S_ISREG(ms.st_mode) or (ms.st_mode & 0o022) or (ms.st_uid != 0 if req_root else ms.st_uid not in (0, uid)):

@@ -1,5 +1,6 @@
 import array
 import errno
+import fcntl
 import json
 import os
 import secrets
@@ -344,7 +345,8 @@ def receive_relay_handles(relay_sock: socket.socket, *, token: str, unit: str, l
             st = os.fstat(s_obj.fileno())
             if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid or s_obj.getsockname() != str(p_obj.path) or [p_obj.dev, p_obj.ino] != ack.get(key):
                 raise RuntimeError(f"transferred socket identity mismatch ({key})")
-        return session_dir, runtime_dir, home_dir, control_sock, control_pin, preview_sock, preview_pin
+        session_created = bool(ack.get("session_created", False))
+        return session_dir, runtime_dir, home_dir, control_sock, control_pin, preview_sock, preview_pin, session_created
     except BaseException:
         for fd in rec_fds:
             _close_quiet(fd)
@@ -354,6 +356,49 @@ def receive_relay_handles(relay_sock: socket.socket, *, token: str, unit: str, l
             except OSError:
                 pass
         raise
+
+
+def cleanup_borrowed_if_outer_dead(
+    session_dir: OwnedDir,
+    runtime_dir: OwnedDir,
+    home_dir: OwnedDir,
+    control_pin: PinnedSocket,
+    preview_pin: PinnedSocket,
+    *,
+    session_created: bool,
+) -> None:
+    """If outer scope supervisor died abruptly (e.g. SIGKILL) and released its exclusive
+    directory locks, take over those locks, revalidate identities, and clean up matching
+    sockets/runtime/home (preserving caller-created session directories)."""
+    try:
+        try:
+            fcntl.flock(session_dir.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # Outer supervisor is still alive and owns filesystem cleanup.
+            return
+        session_dir.locked = True
+        if session_dir.matches_path():
+            control_pin.unlink_if_same()
+            preview_pin.unlink_if_same()
+            if session_created:
+                session_dir.created = True
+                session_dir.remove_empty_if_created()
+        for aux_dir in (runtime_dir, home_dir):
+            if aux_dir.fd < 0:
+                continue
+            try:
+                fcntl.flock(aux_dir.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            aux_dir.locked = True
+            if aux_dir.matches_path():
+                aux_dir.remove_tree_if_same()
+    finally:
+        for obj in (preview_pin, control_pin, home_dir, runtime_dir, session_dir):
+            try:
+                obj.close()
+            except OSError:
+                pass
 
 
 def connect_pinned_seqpacket_relay(relay_path: Path, expected_id: list[int] | tuple[int, int]) -> socket.socket:
@@ -475,7 +520,7 @@ def supervise_scoped_launch(
             resources.callback(_close_listener)
             boot_meta: dict[str, object] = {
                 "mode": "relay", "id": app_id, "unit": unit, "max_bytes": max_bytes, "swap_bytes": swap_bytes,
-                "token": token, "arm_eof": use_stdin, "send_ready": lazy_session,
+                "token": token, "arm_eof": True, "send_ready": lazy_session,
             }
             if use_stdin:
                 outer_relay, inner_relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -487,6 +532,7 @@ def supervise_scoped_launch(
             else:
                 relay_listener, relay_pin = bind_pinned_socket(runtime_dir, f".relay-{token}.sock", sock_type=socket.SOCK_SEQPACKET)
                 resources.callback(fs_tracker.track, "relay.sock", relay_pin.unlink_if_same)
+                relay_listener.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
                 relay_listener.listen(1)
                 relay_listener.setblocking(False)
                 boot_meta["relay_path"] = str(relay_pin.path)
@@ -522,8 +568,8 @@ def supervise_scoped_launch(
                 nonlocal shutdown_dl, forwarded_sigs
                 if latch.stopping() and shutdown_dl is None:
                     shutdown_dl = time.monotonic() + budget_s
-                    if use_stdin:
-                        _close_outer()
+                    _close_listener()
+                    _close_outer()
                 if latch.signal_count > forwarded_sigs:
                     forwarded_sigs = latch.signal_count
                     if child.poll() is None:
@@ -587,8 +633,6 @@ def supervise_scoped_launch(
                         conn.setblocking(False)
                         outer_relay, outer_open = conn, True
                         _close_listener()
-                        if relay_pin is not None:
-                            relay_pin.unlink_if_same()
                         continue
                     assert outer_relay is not None
                     try:
@@ -613,9 +657,12 @@ def supervise_scoped_launch(
                     inner_rel, _, _ = verify_scope_limits(unit, max_bytes, swap_bytes, pid=creds[0], sys_env=sys_env)
                     if not (session_dir.matches_path() and control_pin.matches() and preview_pin.matches() and runtime_dir.matches_path() and home_dir.matches_path()):
                         raise RuntimeError("session paths changed before scoped relay transfer")
+                    if relay_pin is not None:
+                        relay_pin.unlink_if_same()
                     verified_unit, verified_cg_dir = unit, sys_env.cgroup_root / inner_rel.lstrip("/")
                     ack_body = json.dumps(
                         {"type": "ack", "dir": str(session_dir.path), "dir_id": [session_dir.dev, session_dir.ino],
+                         "session_created": bool(session_dir.created),
                          "control_id": [control_pin.dev, control_pin.ino], "preview_id": [preview_pin.dev, preview_pin.ino],
                          "runtime": str(runtime_dir.path), "runtime_id": [runtime_dir.dev, runtime_dir.ino],
                          "home": str(home_dir.path), "home_id": [home_dir.dev, home_dir.ino]},
@@ -639,8 +686,6 @@ def supervise_scoped_launch(
                         continue
                     control_sock.close()
                     preview_sock.close()
-                    if not use_stdin:
-                        _close_outer()
                     break
 
                 # Phase 2 (lazy only): Receive, validate, and forward single READY line.

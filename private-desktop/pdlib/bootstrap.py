@@ -1,11 +1,18 @@
 import os
-import re
 import stat
 import sys
 import types
 
-_MOD_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _MAX_MODULE_BYTES = 2 << 20
+
+
+def _is_valid_mod_name(name: str) -> bool:
+    return (
+        bool(name)
+        and name.isascii()
+        and (name[0].islower() or name[0] == "_")
+        and all(c.islower() or c.isdigit() or c == "_" for c in name)
+    )
 
 
 def _trusted_sys_entry(entry: str, *, helper_dir: str, uid: int, base_prefixes: tuple[str, ...], allow_site: bool) -> str | None:
@@ -34,8 +41,8 @@ def _trusted_sys_entry(entry: str, *, helper_dir: str, uid: int, base_prefixes: 
 
 
 def load_source_module(path: str, full_name: str, *, package: str, require_root: bool, uid: int) -> types.ModuleType:
-    """Load an exact `.py` file by `O_NOFOLLOW` FD without adding helper dirs to `sys.path`."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    """Load an exact `.py` file by `O_NOFOLLOW | O_NONBLOCK` FD without touching `sys.path`."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022):
@@ -93,7 +100,7 @@ def bootstrap(
     sys.modules["pdlib.bootstrap"] = pkg.bootstrap = sys.modules[__name__]
 
     for name in modules:
-        if not _MOD_NAME_RE.fullmatch(name):
+        if not _is_valid_mod_name(name):
             raise ValueError(f"invalid pdlib module name: {name!r}")
         setattr(pkg, name, load_source_module(os.path.join(pdlib_dir, f"{name}.py"), f"pdlib.{name}", package="pdlib", require_root=require_root, uid=uid))
 
@@ -103,7 +110,7 @@ def bootstrap(
             alias.connect_unix_interruptible = sys.modules["pdlib.server"].connect_unix_interruptible
             sys.modules["session"] = alias
         for name in load_legacy:
-            if not _MOD_NAME_RE.fullmatch(name):
+            if not _is_valid_mod_name(name):
                 raise ValueError(f"invalid helper module name: {name!r}")
             load_source_module(os.path.join(helper_dir, f"{name}.py"), name, package="", require_root=require_root, uid=uid)
     return helper_dir

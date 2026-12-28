@@ -24,6 +24,7 @@ from pdlib.scope import (
     SCM_RIGHTS,
     SO_PASSCRED,
     build_ready_line,
+    cleanup_borrowed_if_outer_dead,
     cleanup_verified_scope,
     connect_pinned_seqpacket_relay,
     join_verified_scope,
@@ -146,23 +147,32 @@ class ScopeAndServerTests(unittest.TestCase):
             self.assertEqual(got[0].path, sdir.path)
             ready = build_ready_line(session_dir=sdir, control_dev=cp.dev, control_ino=cp.ino, width=640, height=480, tablet=False, xwayland=True)
             self.assertEqual(validate_inner_ready_line(ready, session_dir=sdir, control_pin=cp, width=640, height=480, tablet=False, xwayland=True), ready)
-            for obj in got:
+            for obj in got[:7]:
                 obj.close()
 
-            # Path-based listening SEQPACKET relay (required on systemd 249 / Ubuntu 22.04 where FDs >= 3 are closed).
+            # B1: Production path-relay ordering — outer accepts & closes listener (WITHOUT unlinking),
+            # inner pauses right after connect() before require_match(), then sends hello, and ONLY
+            # AFTER hello passes does outer unlink `.relay-*.sock` and send ack!
             rl, rpin = bind_pinned_socket(rt, ".relay-test.sock", sock_type=socket.SOCK_SEQPACKET)
+            rl.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
             rl.listen(1)
+            accepted_and_closed = threading.Event()
             try:
                 def path_responder() -> None:
                     conn, _ = rl.accept()
+                    rl.close()
+                    accepted_and_closed.set()
                     with conn:
                         conn.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
                         msg, anc, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(12))
                         self.assertEqual(json.loads(msg)["token"], "tok_path_1234567")
                         self.assertTrue(any(cl == socket.SOL_SOCKET and ct == SCM_CREDENTIALS for cl, ct, _ in anc))
+                        # Deferred unlink happens here (after authenticated hello, before ack!).
+                        self.assertTrue(rpin.unlink_if_same())
                         ack = json.dumps(
                             {
                                 "type": "ack", "dir": str(sdir.path), "dir_id": [sdir.dev, sdir.ino],
+                                "session_created": False,
                                 "control_id": [cp.dev, cp.ino], "preview_id": [pp.dev, pp.ino],
                                 "runtime": str(rt.path), "runtime_id": [rt.dev, rt.ino],
                                 "home": str(home.path), "home_id": [home.dev, home.ino],
@@ -172,16 +182,23 @@ class ScopeAndServerTests(unittest.TestCase):
 
                 tp = threading.Thread(target=path_responder, daemon=True)
                 tp.start()
-                inner_path_sock = connect_pinned_seqpacket_relay(rpin.path, [rpin.dev, rpin.ino])
+                orig_req = type(rpin).require_match
+
+                def paused_require_match(self_pin, *a, **k):
+                    self.assertTrue(accepted_and_closed.wait(timeout=2.0))
+                    return orig_req(self_pin, *a, **k)
+
+                with mock.patch.object(type(rpin), "require_match", paused_require_match):
+                    inner_path_sock = connect_pinned_seqpacket_relay(rpin.path, [rpin.dev, rpin.ino])
                 try:
                     got_p = receive_relay_handles(inner_path_sock, token="tok_path_1234567", unit="cua-p.scope", latch=latch)
                 finally:
                     inner_path_sock.close()
                 tp.join(timeout=2.0)
                 self.assertEqual(got_p[0].path, sdir.path)
-                for obj in got_p:
+                self.assertFalse(got_p[7])
+                for obj in got_p[:7]:
                     obj.close()
-                self.assertTrue(rpin.unlink_if_same())
                 self.assertFalse(rpin.path.exists())
             finally:
                 rl.close()
@@ -287,6 +304,43 @@ class ScopeAndServerTests(unittest.TestCase):
         self.assertEqual(count_sway_windows(tree), 2)
         with self.assertRaises(RuntimeError):
             count_sway_windows({"type": "root", "nodes": [{"type": "output", "pid": 1, "nodes": []}]})
+
+    def test_cleanup_borrowed_if_outer_dead_respects_lock_and_created_flag(self) -> None:
+        from pdlib.paths import open_pinned_socket
+
+        # Case 1: Outer still holds lock -> inner does NOT remove anything.
+        s1 = open_session_dir(self.tmp / "s1", create=True, lock=True)
+        rt1 = open_session_dir(self.tmp / "rt1", create=True, lock=True, check_sockets=False)
+        h1 = open_session_dir(self.tmp / "h1", create=True, lock=True, check_sockets=False)
+        cs1, cp1 = bind_pinned_socket(s1, "control.sock")
+        ps1, pp1 = bind_pinned_socket(s1, "preview.sock")
+        try:
+            b_s1 = open_session_dir(s1.path, create=False, lock=False)
+            b_rt1 = open_session_dir(rt1.path, create=False, lock=False, check_sockets=False)
+            b_h1 = open_session_dir(h1.path, create=False, lock=False, check_sockets=False)
+            b_cp1 = open_pinned_socket(b_s1, "control.sock")
+            b_pp1 = open_pinned_socket(b_s1, "preview.sock")
+            cleanup_borrowed_if_outer_dead(b_s1, b_rt1, b_h1, b_cp1, b_pp1, session_created=True)
+            self.assertTrue((s1.path / "control.sock").exists() and rt1.path.exists() and h1.path.exists())
+        finally:
+            cp1.close()
+            pp1.close()
+            cs1.close()
+            ps1.close()
+            s1.close()
+            rt1.close()
+            h1.close()
+
+        # Case 2: Outer died (locks released) + session_created=False -> sockets/rt/home removed, caller DIR preserved!
+        b_s2 = open_session_dir(s1.path, create=False, lock=False)
+        b_rt2 = open_session_dir(rt1.path, create=False, lock=False, check_sockets=False)
+        b_h2 = open_session_dir(h1.path, create=False, lock=False, check_sockets=False)
+        b_cp2 = open_pinned_socket(b_s2, "control.sock")
+        b_pp2 = open_pinned_socket(b_s2, "preview.sock")
+        cleanup_borrowed_if_outer_dead(b_s2, b_rt2, b_h2, b_cp2, b_pp2, session_created=False)
+        self.assertTrue(s1.path.is_dir())
+        self.assertFalse((s1.path / "control.sock").exists() or (s1.path / "preview.sock").exists())
+        self.assertFalse(rt1.path.exists() or h1.path.exists())
 
 
 if __name__ == "__main__":

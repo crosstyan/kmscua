@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from importlib.util import find_spec
 from itertools import count
 from pathlib import Path
@@ -27,6 +27,40 @@ if str(HERE) not in sys.path:
 
 from pdlib.env import validate_app_env
 from pdlib.procs import scan_session_orphans
+
+
+def _graceful_stop(proc: subprocess.Popen | None, *, close_stdin: bool = False, term: bool = True, timeout: float = 8.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    if close_stdin and proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if term:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _resolve_cua_binary(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    resolved = shutil.which(raw) if "/" not in raw else os.path.abspath(raw)
+    assert resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK), f"KMSCUA_TEST_CUA not executable: {raw!r}"
+    return resolved
 
 
 def _preview(directory: Path, expected_size: tuple[int, int] = (960, 720)) -> bytes:
@@ -125,8 +159,7 @@ def _mcp_session(cua: str, directory: Path, tablet: bool):
             srv.stdin.close()
             assert srv.wait(timeout=5) == 0
         finally:
-            if srv.poll() is None:
-                srv.kill()
+            _graceful_stop(srv, close_stdin=True, term=True, timeout=5.0)
 
 
 def _check_tablet(directory: Path, control, title, guard: list[str]) -> None:
@@ -262,8 +295,7 @@ def check_manual_desktop(directory: Path, base_env: dict[str, str], tablet: bool
         else:
             assert b"--tablet" in control("pen", "{}", fail=True)
     finally:
-        p.terminate()
-        p.wait(timeout=6)
+        _graceful_stop(p, term=True, timeout=6.0)
     assert not (directory / "control.sock").exists() and not (directory / "preview.sock").exists()
     assert not runtime.exists() and not home.exists() and not Path(f"/proc/{pid}").exists()
     control("info", fail=True)
@@ -280,8 +312,7 @@ def check_manual_desktop(directory: Path, base_env: dict[str, str], tablet: bool
                 call("computer_batch", actions=[{"action": "pen_click", "x": 90, "y": 100, "pressure": 0.8, "eraser": True}])
                 title("Eraser (180, 200, 0.8, 0, 0) 0.8 (180, 200, 0.0, 0, 0)")
         finally:
-            probe.terminate()
-            probe.wait(timeout=6)
+            _graceful_stop(probe, term=True, timeout=6.0)
         print("Passed: scaled MCP pen pressure, tilt, release and eraser in Qt")
 
 
@@ -320,8 +351,7 @@ def check_idle_and_control_run(base_env: dict[str, str], xwayland: bool) -> None
             detached_pid = int(pid_file.read_text().strip())
             assert Path(f"/proc/{detached_pid}").exists()
         finally:
-            p.terminate()
-            p.wait(timeout=6)
+            _graceful_stop(p, term=True, timeout=6.0)
         assert detached_pid is not None and not Path(f"/proc/{detached_pid}").exists()
     print("Passed: idle mode, app-env v1, sanitized `control run` and detached orphan teardown")
 
@@ -359,14 +389,13 @@ def check_memory_scope_live(base_env: dict[str, str], has_swap_zero: bool) -> No
                 time.sleep(0.01)
             det_pid = int(pid_file.read_text().strip())
         finally:
-            p.terminate()
-            p.wait(timeout=8)
+            _graceful_stop(p, term=True, timeout=8.0)
         assert det_pid is not None and not Path(f"/proc/{det_pid}").exists()
         assert cg_dir is not None and not cg_dir.exists()
         assert scope_unit is not None
         _assert_no_cua_scope(scope_unit)
 
-    # Also verify foreground `-- PROGRAM` under `--memory-max` (path-based SEQPACKET relay, no FDs >= 3 passed!)
+    # Foreground `-- PROGRAM` under `--memory-max` (path-based SEQPACKET relay, zero FDs >= 3 passed).
     with tempfile.TemporaryDirectory() as sdir2:
         prog_out = subprocess.check_output(
             [HERE / "start", sdir2, "--size", "640x480", "--memory-max", "512M", "--",
@@ -377,7 +406,41 @@ def check_memory_scope_live(base_env: dict[str, str], has_swap_zero: bool) -> No
         assert prog_out[1].strip().endswith(f"/{prog_unit}"), prog_out
         assert prog_out[2].strip() == "0", f"relay socket lingered in runtime_dir: {prog_out}"
         _assert_no_cua_scope(prog_unit)
-    print("Passed: live --memory-max unified SEQPACKET scope (idle + -- PROGRAM), control run join and zero leftover scope")
+
+    # S1: Abrupt SIGKILL of ONLY outer manual `--memory-max` supervisor wakes inner via path relay
+    # and cleans sockets/runtime/home (preserving pre-existing DIR so it can be reused cleanly).
+    with tempfile.TemporaryDirectory() as parent_s1:
+        existing_dir = Path(parent_s1) / "reuse-dir"
+        existing_dir.mkdir(mode=0o700)
+        auto_dir = Path(parent_s1) / "auto-dir"
+        for target_dir, auto_created, prog in (
+            (existing_dir, False, None),
+            (auto_dir, True, [sys.executable, "-c", "import time; time.sleep(30)"]),
+        ):
+            cmd_s1 = [HERE / "start", target_dir, "--size", "640x480", "--memory-max", "512M", *(["--", *prog] if prog else [])]
+            p_s1 = subprocess.Popen(cmd_s1, env=base_env)
+            try:
+                subprocess.check_output([HERE / "control", target_dir, "wait"], timeout=15)
+                ae1 = json.loads(subprocess.check_output([HERE / "control", target_dir, "app-env"], timeout=5))
+                rt1, home1, sway1, unit1 = Path(ae1["runtime"]), Path(ae1["home"]), int(ae1["sway"].split(".")[2]), ae1["scope"]
+                os.kill(p_s1.pid, signal.SIGKILL)
+                p_s1.wait(timeout=5)
+                until = time.monotonic() + 8.0
+                while (Path(f"/proc/{sway1}").exists() or rt1.exists() or home1.exists() or (target_dir / "control.sock").exists() or (auto_created and target_dir.exists())) and time.monotonic() < until:
+                    time.sleep(0.05)
+                assert not Path(f"/proc/{sway1}").exists(), "inner Sway survived outer SIGKILL"
+                assert not rt1.exists() and not home1.exists() and not (target_dir / "control.sock").exists()
+                if auto_created:
+                    assert not target_dir.exists(), "auto-created DIR lingered after outer SIGKILL"
+                else:
+                    assert target_dir.is_dir() and list(target_dir.iterdir()) == []
+                if unit1:
+                    _assert_no_cua_scope(unit1)
+            finally:
+                _graceful_stop(p_s1, term=True, timeout=6.0)
+        # Confirm caller-created directory can immediately be reused!
+        subprocess.check_output([HERE / "start", existing_dir, "--size", "640x480", "--", "true"], env=base_env, timeout=15)
+    print("Passed: live --memory-max unified SEQPACKET scope (idle, -- PROGRAM, outer SIGKILL & dir reuse)")
 
 
 def check_lazy_session_live(base_env: dict[str, str], xwayland: bool, tablet: bool, can_auto: bool, can_cap: bool, has_swap_zero: bool) -> None:
@@ -452,12 +515,8 @@ def check_lazy_session_live(base_env: dict[str, str], xwayland: bool, tablet: bo
             finally:
                 if w_pipe >= 0:
                     os.close(w_pipe)
-                if holder is not None and holder.poll() is None:
-                    holder.kill()
-                    holder.wait()
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
+                _graceful_stop(holder, term=True, timeout=3.0)
+                _graceful_stop(p, term=True, timeout=8.0)
     print("Passed: --lazy-session READY v1, register-run, EOF/SIGKILL teardown and zero lingering scopes")
 
 
@@ -470,10 +529,11 @@ def check_mcp_owner_mode(cua: str, base_env: dict[str, str], xwayland: bool) -> 
 
         s1, s2 = Path(parent) / "mcp-1", Path(parent) / "mcp-2"
         s2.mkdir(mode=0o700)
-        p1 = subprocess.Popen([HERE / "start", s1, "--size", "640x480", *(["--xwayland"] if xwayland else []), "--mcp", cua_abs, "--max-side", "320"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=base_env)
-        p2 = subprocess.Popen([HERE / "start", s2, "--size", "640x480", "--mcp", cua_abs], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=base_env)
-        guest = None
-        try:
+        with ExitStack() as stack:
+            p1 = subprocess.Popen([HERE / "start", s1, "--size", "640x480", *(["--xwayland"] if xwayland else []), "--mcp", cua_abs, "--max-side", "320"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=base_env)
+            stack.callback(_graceful_stop, p1, close_stdin=True, term=True, timeout=8.0)
+            p2 = subprocess.Popen([HERE / "start", s2, "--size", "640x480", "--mcp", cua_abs], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=base_env)
+            stack.callback(_graceful_stop, p2, close_stdin=True, term=True, timeout=8.0)
             assert _rpc(p1, 1, "server/discover")["error"]["code"] == -32601
             assert "result" in _rpc(p1, 2, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "s1", "version": "1"}})
             _rpc(p1, None, "notifications/initialized")
@@ -486,6 +546,7 @@ def check_mcp_owner_mode(cua: str, base_env: dict[str, str], xwayland: bool) -> 
 
             run_cmd = [HERE / "control", s1, "run", "--", *(["env", "GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb"] if xwayland else []), HERE / "demo"]
             guest = subprocess.Popen(run_cmd, env=base_env)
+            stack.callback(_graceful_stop, guest, term=True, timeout=5.0)
             until = time.monotonic() + 5.0
             while "Private notes" not in _rpc(p1, 4, "tools/call", {"name": "get_focused", "arguments": {}})["result"]["content"][0]["text"]:
                 assert time.monotonic() < until
@@ -500,11 +561,6 @@ def check_mcp_owner_mode(cua: str, base_env: dict[str, str], xwayland: bool) -> 
             assert p1.wait(timeout=8) == 0 and p1.stdout.read() == "" and not s1.exists()
             p2.terminate()
             assert p2.wait(timeout=8) == 143 and s2.is_dir() and list(s2.iterdir()) == []
-        finally:
-            for proc in (p1, p2, guest):
-                if proc is not None and proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
     print("Passed: --mcp owner mode (EOF cleanup, simultaneous sessions, windows count and empty hint)")
 
 
@@ -563,12 +619,9 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
                         _assert_no_cua_scope(scope_u)
                     assert bystander.poll() is None
                 finally:
-                    if p.poll() is None:
-                        p.kill()
-                        p.wait()
+                    _graceful_stop(p, close_stdin=True, term=True, timeout=8.0)
     finally:
-        bystander.kill()
-        bystander.wait()
+        _graceful_stop(bystander, term=True, timeout=3.0)
     print("Passed: cua --private-lazy zero-idle, doctor, control run and SIGKILL/EOF teardown")
 
 
@@ -582,10 +635,14 @@ def check_chrome_pipe_probe(xwayland: bool, cua: str | None) -> None:
     with tempfile.TemporaryDirectory() as sdir:
         cmd = [HERE / "start", sdir, "--size", "960x720", *(["--xwayland"] if xwayland else []), "--", sys.executable, HERE / "chrome_probe.py", "--session", sdir, "--browser", os.path.abspath(browser)]
         if cua:
-            cmd.extend(["--cua", str(Path(cua).resolve())])
-        proc = subprocess.run(cmd, env=launch_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40, check=False)
-        assert proc.returncode == 0, f"chrome_probe failed ({proc.returncode}):\nstdout={proc.stdout}\nstderr={proc.stderr}"
-        summary = json.loads(proc.stdout.strip().splitlines()[-1])
+            cmd.extend(["--cua", cua])
+        p = subprocess.Popen(cmd, env=launch_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out_text, err_text = p.communicate(timeout=40)
+            assert p.returncode == 0, f"chrome_probe failed ({p.returncode}):\nstdout={out_text}\nstderr={err_text}"
+        finally:
+            _graceful_stop(p, term=True, timeout=8.0)
+        summary = json.loads(out_text.strip().splitlines()[-1])
         assert summary["ok"] is True and summary["clicked"]["isTrusted"] is True and summary["clicked"]["count"] == 1, summary
     print("Passed: zero-port Chrome CDP-pipe 2x rAF pacing and real private-desktop isTrusted click")
 
@@ -597,7 +654,7 @@ def main() -> None:
     parser.add_argument("--chrome", action="store_true", help="run the opt-in zero-port Chrome CDP-pipe probe")
     args = parser.parse_args()
 
-    cua = os.environ.get("KMSCUA_TEST_CUA")
+    cua = _resolve_cua_binary(os.environ.get("KMSCUA_TEST_CUA"))
     base_env = dict(os.environ, WAYLAND_DISPLAY="/invalid/display", DISPLAY=":999", WAYLAND_SOCKET="123", DBUS_SESSION_BUS_ADDRESS="unix:path=/invalid/bus")
     can_auto, can_cap, has_swap_zero = _probe_scope_caps()
 

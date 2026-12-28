@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -111,6 +112,56 @@ class InstallShTests(unittest.TestCase):
         # Verify installed `control` executable boots cleanly from installed prefix!
         ctrl_out = subprocess.run([str(helper_dir / "control")], capture_output=True, text=True, timeout=5, check=False)
         self.assertIn("usage: control", ctrl_out.stderr)
+
+    def test_atomic_exchange_under_concurrent_reader_and_parallel_installs(self) -> None:
+        pfx = self.tmp / "concurrent-pfx"
+        r0 = self._run_install("--private-only", "--prefix", str(pfx), extra_env={"KMSCUA_PREBUILT_CUA": str(self.fake_cua)})
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+
+        helper_dir = pfx / "lib" / "kmscua" / "private-desktop"
+        stop_ev = threading.Event()
+        missing: list[str] = []
+
+        def reader() -> None:
+            while not stop_ev.is_set():
+                if not (helper_dir / "start").is_file() or not (helper_dir / "pdlib" / "bootstrap.py").is_file():
+                    missing.append("missing-helper-during-swap")
+                    break
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        try:
+            # Launch two concurrent reinstalls against the same prefix!
+            env = dict(os.environ, KMSCUA_PREBUILT_CUA=str(self.fake_cua))
+            env.pop("SUDO_USER", None)
+            p1 = subprocess.Popen([str(INSTALL_SH), "--private-only", "--prefix", str(pfx)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen([str(INSTALL_SH), "--private-only", "--prefix", str(pfx)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out1, err1 = p1.communicate(timeout=20)
+            out2, err2 = p2.communicate(timeout=20)
+            self.assertEqual(p1.returncode, 0, err1)
+            self.assertEqual(p2.returncode, 0, err2)
+        finally:
+            stop_ev.set()
+            t.join(timeout=2.0)
+        self.assertEqual(missing, [], "reader observed missing helper during atomic directory exchange!")
+        self.assertFalse((helper_dir / "private-desktop").exists(), "nested helper dir after concurrent install!")
+        self.assertEqual([p.name for p in (pfx / "lib" / "kmscua").iterdir()], ["private-desktop"])
+
+        # Also exercise the renameat2 fallback directly (as used on Ubuntu 22.04 / coreutils 8.32).
+        a, b = self.tmp / "ex-a", self.tmp / "ex-b"
+        a.mkdir()
+        b.mkdir()
+        (a / "tag").write_text("A")
+        (b / "tag").write_text("B")
+        res_r2 = subprocess.run(
+            ["python3", "-I", "-B", "-c",
+             "import ctypes, os, sys; l=ctypes.CDLL(None,use_errno=True); l.renameat2.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]; l.renameat2.restype=ctypes.c_int; assert l.renameat2(-100,os.fsencode(sys.argv[1]),-100,os.fsencode(sys.argv[2]),2)==0",
+             str(a), str(b)],
+            check=False,
+        )
+        self.assertEqual(res_r2.returncode, 0)
+        self.assertEqual((a / "tag").read_text(), "B")
+        self.assertEqual((b / "tag").read_text(), "A")
 
     def test_with_tablet_builds_and_cleans_tempdir(self) -> None:
         has_wlr = subprocess.run(["pkg-config", "--exists", "wlroots-0.20", "wayland-server"], check=False).returncode == 0

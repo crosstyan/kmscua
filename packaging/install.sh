@@ -3,8 +3,8 @@ set -eu
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 prefix="/usr/local"
-prefix_explicit=0 private_only=0 with_tablet=0 moved_old_lib=0
-user="" tablet_tmp="" lib_stage="" bin_stage="" unit_stage="" dropin_stage="" libdir=""
+prefix_explicit=0 private_only=0 with_tablet=0
+user="" tablet_tmp="" lib_stage="" bin_stage="" unit_stage="" dropin_stage=""
 
 die()  { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 die2() { printf 'install.sh: %s\n' "$*" >&2; exit 2; }
@@ -24,9 +24,6 @@ EOF
 shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 cleanup() {
-    if [ "$moved_old_lib" -eq 1 ] && [ -n "$libdir" ] && [ ! -e "$libdir" ] && [ -d "$lib_stage/old" ]; then
-        mv "$lib_stage/old" "$libdir" || true
-    fi
     for _d in "$tablet_tmp" "$lib_stage" "$bin_stage" "$unit_stage" "$dropin_stage"; do
         [ -n "$_d" ] && [ -d "$_d" ] && rm -rf -- "$_d" || true
     done
@@ -119,6 +116,22 @@ check_systemd() {
     done
 }
 
+exchange_dir() {
+    if mv --help 2>&1 | grep -q -- '--exchange'; then
+        mv -T --exchange "$1" "$2"
+    else
+        python3 -I -B -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameat2.restype = ctypes.c_int
+if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2) != 0:
+    err = ctypes.get_errno()
+    raise OSError(err, os.strerror(err))
+' "$1" "$2"
+    fi
+}
+
 publish_install() {
     _pfx="$1" _ponly="$2" _wt="$3" _ttmp="$4" _cua="$5" _cuad="$6" _usr="$7" _priv="$8"
     umask 022
@@ -128,8 +141,13 @@ publish_install() {
     check_dests "$_pfx" "$_priv" "$_eff_uid" "$_ponly"
     if [ "$_ponly" -eq 0 ]; then check_user "$_usr"; check_systemd; fi
 
-    _bindir="$_pfx/bin" _kmscua_lib="$_pfx/lib/kmscua" libdir="$_pfx/lib/kmscua/private-desktop"
+    _bindir="$_pfx/bin" _kmscua_lib="$_pfx/lib/kmscua" _libdir="$_pfx/lib/kmscua/private-desktop"
     mkdir -p "$_bindir" "$_kmscua_lib"
+    check_dests "$_pfx" "$_priv" "$_eff_uid" "$_ponly"
+
+    # Serialize publication per prefix via flock on the kmscua lib directory inode.
+    exec 9<"$_kmscua_lib"
+    flock 9
     check_dests "$_pfx" "$_priv" "$_eff_uid" "$_ponly"
 
     lib_stage="$(umask 077 && mktemp -d "$_kmscua_lib/.private-desktop.stage.XXXXXXXXXX")"
@@ -149,18 +167,17 @@ publish_install() {
     install -m 0755 "$_cua" "$bin_stage/cua"
     [ "$_ponly" -eq 1 ] || install -m 0755 "$_cuad" "$bin_stage/cuad"
 
-    if [ -e "$libdir" ] || [ -L "$libdir" ]; then
-        [ ! -L "$libdir" ] && [ -d "$libdir" ] || die "existing helper target is not a directory: $libdir"
-        mv "$libdir" "$lib_stage/old"
-        moved_old_lib=1
+    if [ -e "$_libdir" ] || [ -L "$_libdir" ]; then
+        [ ! -L "$_libdir" ] && [ -d "$_libdir" ] || die "existing helper target is not a directory: $_libdir"
+        exchange_dir "$_slib" "$_libdir"
+    else
+        mv -T "$_slib" "$_libdir"
     fi
-    mv "$_slib" "$libdir"
-    moved_old_lib=0
     mv -f "$bin_stage/cua" "$_bindir/cua"
     [ "$_ponly" -eq 0 ] || return 0
 
     mv -f "$bin_stage/cuad" "$_bindir/cuad"
-    getent group kmscua >/dev/null 2>&1 || groupadd --system kmscua
+    getent group kmscua >/dev/null 2>&1 || groupadd --system kmscua 9<&-
     mkdir -p /etc/systemd/system/cuad.service.d
     check_systemd
 
@@ -173,12 +190,12 @@ publish_install() {
     chmod 0644 "$dropin_stage/owner.conf"
     mv -f "$dropin_stage/owner.conf" /etc/systemd/system/cuad.service.d/owner.conf
 
-    systemctl daemon-reload
-    systemctl enable --now cuad.service
+    systemctl daemon-reload 9<&-
+    systemctl enable --now cuad.service 9<&-
     _kmscua_gid="$(getent group kmscua | cut -d: -f3)"
     case " $(id -G "$_usr") " in
         *" $_kmscua_gid "*) ;;
-        *) usermod -aG kmscua "$_usr" ;;
+        *) usermod -aG kmscua "$_usr" 9<&- ;;
     esac
 }
 
