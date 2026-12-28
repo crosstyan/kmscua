@@ -238,17 +238,28 @@ fn open_child_dir_for_rmtree(
     name: &OsStr,
     expected_id: (u64, u64),
 ) -> Result<Option<OwnedFd>> {
+    let uid = current_uid();
     match openat(
         dir_fd,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(cfd) => Ok(Some(cfd)),
+        Ok(cfd) => {
+            let cst = fstat(&cfd).map_err(std::io::Error::from)?;
+            ensure!(
+                FileType::from_raw_mode(cst.st_mode) == FileType::Directory
+                    && cst.st_uid == uid
+                    && (cst.st_dev as u64, cst.st_ino as u64) == expected_id,
+                "child directory replaced before recursive cleanup"
+            );
+            Ok(Some(cfd))
+        }
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(rustix::io::Errno::ACCESS) => {
             // Unprivileged owner with a guest-created mode-000 subdir: pin via O_PATH,
-            // verify ownership and (dev, ino), restore 0700 via pinned handle, then reopen.
+            // verify ownership and (dev, ino), restore 0700 exclusively via the pinned
+            // handle (never a pathname chmodat lookup), then reopen and re-verify.
             let pin = match openat(
                 dir_fd,
                 name,
@@ -260,7 +271,6 @@ fn open_child_dir_for_rmtree(
                 Err(e) => return Err(std::io::Error::from(e).into()),
             };
             let pst = fstat(&pin).map_err(std::io::Error::from)?;
-            let uid = current_uid();
             ensure!(
                 FileType::from_raw_mode(pst.st_mode) == FileType::Directory
                     && pst.st_uid == uid
@@ -270,16 +280,8 @@ fn open_child_dir_for_rmtree(
             let proc_fd = CString::new(format!("/proc/self/fd/{}", pin.as_raw_fd())).unwrap();
             let rc = unsafe { libc::chmod(proc_fd.as_ptr(), 0o700) };
             if rc != 0 {
-                let st_again =
-                    statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
-                ensure!(
-                    FileType::from_raw_mode(st_again.st_mode) == FileType::Directory
-                        && st_again.st_uid == uid
-                        && (st_again.st_dev as u64, st_again.st_ino as u64) == expected_id,
-                    "child directory replaced before chmod fallback"
-                );
-                chmodat(dir_fd, name, Mode::from_raw_mode(0o700), AtFlags::empty())
-                    .map_err(std::io::Error::from)?;
+                return Err(std::io::Error::last_os_error())
+                    .context("chmod on pinned mode-000 child directory failed");
             }
             let cfd = match openat(
                 dir_fd,

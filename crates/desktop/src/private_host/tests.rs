@@ -910,6 +910,39 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
     assert!(sp.is_dir());
     assert!(!sp.join("control.sock").exists() && !sp.join("preview.sock").exists());
     assert!(!rtp.exists() && !hp.exists());
+
+    // 5. Split-lock outer-death takeover: session_dir lock released while HOME lock remains
+    //    held on a separate open file description -> refuses to delete locked HOME AND tracks error.
+    let s3 = open_session_dir(&td.path().join("split-s"), true, true, true).unwrap();
+    let rt3 = open_session_dir(&td.path().join("split-rt"), true, true, false).unwrap();
+    let h3_held_lock = open_session_dir(&td.path().join("split-home"), true, true, false).unwrap();
+    fs::write(h3_held_lock.path.join("keep.txt"), "held").unwrap();
+    let (_cs3, _cp3) = bind_pinned_socket(&s3, "control.sock", SocketType::STREAM).unwrap();
+    let (_ps3, _pp3) = bind_pinned_socket(&s3, "preview.sock", SocketType::STREAM).unwrap();
+    let (sp3, rtp3, hp3) = (s3.path.clone(), rt3.path.clone(), h3_held_lock.path.clone());
+    drop(_cp3);
+    drop(_pp3);
+    drop(_cs3);
+    drop(_ps3);
+    drop(s3);
+    drop(rt3);
+    // Notice `h3_held_lock` stays open & locked on its separate open file description!
+    let sd3 = open_session_dir(&sp3, false, false, true).unwrap();
+    let mut b3 = BorrowedDirs {
+        control_pin: open_pinned_socket(&sd3, "control.sock").unwrap(),
+        preview_pin: open_pinned_socket(&sd3, "preview.sock").unwrap(),
+        session_dir: sd3,
+        runtime_dir: open_session_dir(&rtp3, false, false, false).unwrap(),
+        home_dir: open_session_dir(&hp3, false, false, false).unwrap(),
+        session_created: true,
+    };
+    let mut tr3 = FsCleanupTracker::new();
+    cleanup_borrowed_if_outer_dead(&mut b3, &mut tr3);
+    let err3 = tr3.finish(true, false).expect_err("contended HOME lock during takeover must fail");
+    assert!(err3.to_string().contains("home_dir"), "{err3:#}");
+    assert!(!sp3.exists() && !rtp3.exists());
+    assert!(hp3.join("keep.txt").is_file(), "locked HOME must not be deleted");
+    drop(h3_held_lock);
 }
 
 #[test]

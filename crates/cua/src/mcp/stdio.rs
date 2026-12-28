@@ -1,11 +1,17 @@
 use std::collections::VecDeque;
+use std::future::Future;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use kmscua_desktop::{session::SessionPolicy, Backend};
+use kmscua_desktop::{
+    private_desktop::{is_fd_nonblocking, ReadyWaitCancel, ReadyWaitFd},
+    session::SessionPolicy,
+    Backend,
+};
 use rmcp::{ErrorData, ServiceExt};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -335,6 +341,8 @@ struct LazyTransportState {
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     eof_tx: tokio::sync::watch::Sender<bool>,
     eof_rx: tokio::sync::watch::Receiver<bool>,
+    stdout_blocked: AtomicBool,
+    stdout_progress: AtomicU64,
     lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
     backend: Arc<dyn Backend>,
     first_error: Mutex<Option<String>>,
@@ -348,6 +356,8 @@ impl LazyTransportState {
             shutdown_tx: server.shutdown_tx.clone(),
             eof_tx,
             eof_rx,
+            stdout_blocked: AtomicBool::new(false),
+            stdout_progress: AtomicU64::new(0),
             backend: lazy.clone(),
             lazy,
             first_error: Mutex::new(None),
@@ -395,12 +405,30 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ErrorWatchWriter<W> {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.as_mut().get_mut();
         let p = Pin::new(&mut this.inner).poll_write(cx, buf);
+        match &p {
+            Poll::Pending => this.state.stdout_blocked.store(true, Ordering::Release),
+            Poll::Ready(Ok(n)) => {
+                this.state.stdout_blocked.store(false, Ordering::Release);
+                if *n > 0 {
+                    this.state.stdout_progress.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            Poll::Ready(Err(_)) => this.state.stdout_blocked.store(false, Ordering::Release),
+        }
         this.observe(&p);
         p
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.as_mut().get_mut();
         let p = Pin::new(&mut this.inner).poll_flush(cx);
+        match &p {
+            Poll::Pending => this.state.stdout_blocked.store(true, Ordering::Release),
+            Poll::Ready(Ok(())) => {
+                this.state.stdout_blocked.store(false, Ordering::Release);
+                this.state.stdout_progress.fetch_add(1, Ordering::AcqRel);
+            }
+            Poll::Ready(Err(_)) => this.state.stdout_blocked.store(false, Ordering::Release),
+        }
         this.observe(&p);
         p
     }
@@ -452,19 +480,221 @@ async fn serve_plain(server: CuaServer) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `AsyncRead` wrapper for an inherited `O_NONBLOCK` stdin descriptor that waits for kernel
+/// readiness on `WouldBlock` without mutating shared `F_SETFL` flags.
+pub(super) struct ReadyWaitReader {
+    fd: Option<ReadyWaitFd>,
+    in_flight: Option<tokio::task::JoinHandle<(ReadyWaitFd, std::io::Result<Vec<u8>>)>>,
+    cancel: ReadyWaitCancel,
+}
+
+impl ReadyWaitReader {
+    pub(super) fn from_borrowed(fd: BorrowedFd<'_>) -> std::io::Result<Self> {
+        let (rw, cancel) = ReadyWaitFd::dup_borrowed(fd)?;
+        Ok(Self { fd: Some(rw), in_flight: None, cancel })
+    }
+}
+
+impl Drop for ReadyWaitReader {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl AsyncRead for ReadyWaitReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        if this.in_flight.is_none() {
+            let Some(fd) = this.fd.take() else {
+                return Poll::Ready(Ok(()));
+            };
+            let want = buf.remaining().min(8192);
+            this.in_flight = Some(tokio::task::spawn_blocking(move || {
+                let mut tmp = vec![0u8; want];
+                let res = fd.read_waiting(&mut tmp).map(|n| {
+                    tmp.truncate(n);
+                    tmp
+                });
+                (fd, res)
+            }));
+        }
+        let handle = this.in_flight.as_mut().expect("in_flight set");
+        match Pin::new(handle).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(join_res) => {
+                this.in_flight = None;
+                match join_res {
+                    Ok((fd, Ok(bytes))) => {
+                        this.fd = Some(fd);
+                        buf.put_slice(&bytes);
+                        Poll::Ready(Ok(()))
+                    }
+                    Ok((fd, Err(e))) => {
+                        this.fd = Some(fd);
+                        Poll::Ready(Err(e))
+                    }
+                    Err(e) => Poll::Ready(Err(std::io::Error::other(e))),
+                }
+            }
+        }
+    }
+}
+
+/// `AsyncWrite` wrapper for an inherited `O_NONBLOCK` stdout descriptor that waits for kernel
+/// writability on `WouldBlock` without mutating shared `F_SETFL` flags and reports exact partial
+/// write counts so callers advance offsets cleanly.
+pub(super) struct ReadyWaitWriter {
+    fd: Option<ReadyWaitFd>,
+    in_flight: Option<tokio::task::JoinHandle<(ReadyWaitFd, std::io::Result<usize>)>>,
+    cancel: ReadyWaitCancel,
+}
+
+impl ReadyWaitWriter {
+    pub(super) fn from_borrowed(fd: BorrowedFd<'_>) -> std::io::Result<Self> {
+        let (rw, cancel) = ReadyWaitFd::dup_borrowed(fd)?;
+        Ok(Self { fd: Some(rw), in_flight: None, cancel })
+    }
+}
+
+impl Drop for ReadyWaitWriter {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl AsyncWrite for ReadyWaitWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.as_mut().get_mut();
+        if this.in_flight.is_none() {
+            let Some(fd) = this.fd.take() else {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdout writer closed",
+                )));
+            };
+            let chunk = buf[..buf.len().min(65536)].to_vec();
+            this.in_flight = Some(tokio::task::spawn_blocking(move || {
+                let res = fd.write_waiting(&chunk);
+                (fd, res)
+            }));
+        }
+        let handle = this.in_flight.as_mut().expect("in_flight set");
+        match Pin::new(handle).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(join_res) => {
+                this.in_flight = None;
+                match join_res {
+                    Ok((fd, res)) => {
+                        this.fd = Some(fd);
+                        Poll::Ready(res)
+                    }
+                    Err(e) => Poll::Ready(Err(std::io::Error::other(e))),
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if let Some(handle) = this.in_flight.as_mut() {
+            match Pin::new(handle).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(join_res) => {
+                    this.in_flight = None;
+                    match join_res {
+                        Ok((fd, Ok(_))) => this.fd = Some(fd),
+                        Ok((fd, Err(e))) => {
+                            this.fd = Some(fd);
+                            return Poll::Ready(Err(e));
+                        }
+                        Err(e) => return Poll::Ready(Err(std::io::Error::other(e))),
+                    }
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+enum LazyStdioIn {
+    Blocking(tokio::io::Stdin),
+    NonBlocking(ReadyWaitReader),
+}
+
+impl AsyncRead for LazyStdioIn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Blocking(inner) => Pin::new(inner).poll_read(cx, buf),
+            Self::NonBlocking(inner) => Pin::new(inner).poll_read(cx, buf),
+        }
+    }
+}
+
+enum LazyStdioOut {
+    Blocking(tokio::io::Stdout),
+    NonBlocking(ReadyWaitWriter),
+}
+
+impl AsyncWrite for LazyStdioOut {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Blocking(inner) => Pin::new(inner).poll_write(cx, buf),
+            Self::NonBlocking(inner) => Pin::new(inner).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Blocking(inner) => Pin::new(inner).poll_flush(cx),
+            Self::NonBlocking(inner) => Pin::new(inner).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Blocking(inner) => Pin::new(inner).poll_shutdown(cx),
+            Self::NonBlocking(inner) => Pin::new(inner).poll_shutdown(cx),
+        }
+    }
+}
+
 pub async fn serve_stdio_lazy(
     lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
     policy: SessionPolicy,
     max_side: Option<u32>,
 ) -> anyhow::Result<()> {
     let server = CuaServer::new_lazy(lazy, policy, max_side.unwrap_or(MAX_IMAGE_SIDE), true);
-    serve_stdio_lazy_with_server(
-        server,
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        POST_EOF_RESPONSE_DRAIN_BUDGET,
-    )
-    .await
+    let stdin = if is_fd_nonblocking(std::io::stdin().as_fd()).unwrap_or(false) {
+        LazyStdioIn::NonBlocking(ReadyWaitReader::from_borrowed(std::io::stdin().as_fd())?)
+    } else {
+        LazyStdioIn::Blocking(tokio::io::stdin())
+    };
+    let stdout = if is_fd_nonblocking(std::io::stdout().as_fd()).unwrap_or(false) {
+        LazyStdioOut::NonBlocking(ReadyWaitWriter::from_borrowed(std::io::stdout().as_fd())?)
+    } else {
+        LazyStdioOut::Blocking(tokio::io::stdout())
+    };
+    serve_stdio_lazy_with_server(server, stdin, stdout, POST_EOF_RESPONSE_DRAIN_BUDGET).await
 }
 
 pub(crate) async fn serve_stdio_lazy_with_server<R, W>(
@@ -496,8 +726,57 @@ where
                     break;
                 }
                 Ok(n) => {
-                    if stdin_tx.send(Ok(scratch[..n].to_vec())).await.is_err() {
-                        break;
+                    let mut pending = Some(Ok(scratch[..n].to_vec()));
+                    let mut stall_start: Option<tokio::time::Instant> = None;
+                    let mut stall_prog = 0u64;
+                    let check_step =
+                        (drain_budget / 4).clamp(Duration::from_millis(10), Duration::from_millis(50));
+                    while let Some(item) = pending.take() {
+                        match stdin_tx.try_send(item) {
+                            Ok(()) => break,
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+                                match tokio::time::timeout(check_step, stdin_tx.reserve()).await {
+                                    Ok(Ok(permit)) => {
+                                        permit.send(item);
+                                        break;
+                                    }
+                                    Ok(Err(_)) => return,
+                                    Err(_) => {
+                                        let blocked = pump_state.stdout_blocked.load(Ordering::Acquire);
+                                        let prog = pump_state.stdout_progress.load(Ordering::Acquire);
+                                        if blocked {
+                                            match stall_start {
+                                                Some(since)
+                                                    if prog == stall_prog
+                                                        && since.elapsed() >= drain_budget =>
+                                                {
+                                                    pump_state.record_error(
+                                                        "MCP stdout response drain timed out with full input queue (incomplete output)".into(),
+                                                    );
+                                                    pump_state.close_admission();
+                                                    let _ = pump_state.eof_tx.send(true);
+                                                    let _ = pump_state.shutdown_tx.send(true);
+                                                    return;
+                                                }
+                                                Some(_) if prog != stall_prog => {
+                                                    stall_start = Some(tokio::time::Instant::now());
+                                                    stall_prog = prog;
+                                                }
+                                                None => {
+                                                    stall_start = Some(tokio::time::Instant::now());
+                                                    stall_prog = prog;
+                                                }
+                                                _ => {}
+                                            }
+                                        } else {
+                                            stall_start = None;
+                                        }
+                                        pending = Some(item);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Err(e) => {

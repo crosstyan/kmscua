@@ -9,7 +9,8 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 
 use super::stdio::{
-    preflight_initialize, read_preflight_line_bounded, serve_stdio_lazy_with_server, EofWatchReader, StdinEnd,
+    preflight_initialize, read_preflight_line_bounded, serve_stdio_lazy_with_server, EofWatchReader,
+    ReadyWaitReader, ReadyWaitWriter, StdinEnd,
 };
 use super::CuaServer;
 use crate::lazy_private::{LazyPrivateBackend, LazyPrivateConfig};
@@ -468,4 +469,95 @@ async fn lazy_transport_enforces_eof_drain_budget_during_preflight_and_initializ
         assert!(err.to_string().contains("incomplete output"), "{err:#}");
         drop(_cr);
     }
+
+    // 3. Full input queue behind a blocked preflight reply: 10 x 8,192 B newline-terminated
+    //    `server/discover` requests exhaust the 8-slot pump channel on a 128 KiB duplex while
+    //    stdout is undrained (24 B); bounded no-progress timeout must fail with incomplete output.
+    {
+        let sv = make_lazy_server();
+        let (mut cw, sr) = tokio::io::duplex(128 * 1024);
+        let (sw, _cr) = tokio::io::duplex(24);
+        let srv = tokio::spawn(async move {
+            serve_stdio_lazy_with_server(sv, sr, sw, Duration::from_millis(120)).await
+        });
+        for i in 0..10usize {
+            let prefix = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":\"disc-{i}\",\"method\":\"server/discover\",\"params\":{{"
+            );
+            let suffix = "}}\n";
+            let pad = " ".repeat(8192 - prefix.len() - suffix.len());
+            let line = format!("{prefix}{pad}{suffix}");
+            assert_eq!(line.len(), 8192);
+            cw.write_all(line.as_bytes()).await.unwrap();
+        }
+        drop(cw);
+        let err = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("full-queue blocked preflight reply hung after EOF")
+            .unwrap()
+            .expect_err("full-queue blocked preflight must fail");
+        assert!(err.to_string().contains("incomplete output"), "{err:#}");
+        drop(_cr);
+    }
+}
+
+#[tokio::test]
+async fn ready_wait_stdio_handles_inherited_nonblocking_pipes_without_mutating_flags() {
+    use kmscua_desktop::private_desktop::{is_fd_nonblocking, set_fd_nonblocking};
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+
+    let (in_r, mut in_w) = std::io::pipe().unwrap();
+    let (mut out_r, mut out_w) = std::io::pipe().unwrap();
+    set_fd_nonblocking(in_r.as_fd()).unwrap();
+    set_fd_nonblocking(out_w.as_fd()).unwrap();
+    assert!(is_fd_nonblocking(in_r.as_fd()).unwrap());
+    assert!(is_fd_nonblocking(out_w.as_fd()).unwrap());
+
+    // Fill the nonblocking output pipe to capacity so ReadyWaitWriter must wait on EAGAIN.
+    let mut filler_bytes = 0usize;
+    let fill_chunk = [b' '; 4096];
+    loop {
+        match out_w.write(&fill_chunk) {
+            Ok(0) => break,
+            Ok(n) => filler_bytes += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("fill output pipe failed: {e}"),
+        }
+    }
+    assert!(filler_bytes > 0);
+
+    let rdr = ReadyWaitReader::from_borrowed(in_r.as_fd()).unwrap();
+    let wtr = ReadyWaitWriter::from_borrowed(out_w.as_fd()).unwrap();
+    let sv = make_lazy_server();
+    let srv =
+        tokio::spawn(async move { serve_stdio_lazy_with_server(sv, rdr, wtr, Duration::from_secs(2)).await });
+
+    // Delay first request while nonblocking stdin is empty (must NOT disconnect on WouldBlock).
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    in_w.write_all(format!("{INIT_LINE}{INITIALIZED_LINE}").as_bytes()).unwrap();
+    drop(in_w);
+
+    // Keep output pipe full briefly so ReadyWaitWriter hits WouldBlock, then drain filler + reply.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    drop(out_w);
+    let out_bytes = tokio::task::spawn_blocking(move || {
+        let mut all = Vec::new();
+        out_r.read_to_end(&mut all).unwrap();
+        all
+    })
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("inherited nonblocking stdio hung")
+        .unwrap()
+        .expect("inherited nonblocking stdio should succeed cleanly");
+
+    assert!(out_bytes.len() > filler_bytes);
+    let reply_s = std::str::from_utf8(&out_bytes[filler_bytes..]).unwrap().trim();
+    let reply: Value = serde_json::from_str(reply_s).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert!(is_fd_nonblocking(in_r.as_fd()).unwrap());
 }

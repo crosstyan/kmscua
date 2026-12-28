@@ -98,6 +98,111 @@ pub fn set_fd_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()
     fcntl_setfl(fd, fl | OFlags::NONBLOCK).map_err(std::io::Error::from)
 }
 
+/// Returns `true` if `fd` currently has `O_NONBLOCK` set (without mutating its flags).
+pub fn is_fd_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<bool> {
+    use rustix::fs::{fcntl_getfl, OFlags};
+    Ok(fcntl_getfl(fd).map_err(std::io::Error::from)?.contains(OFlags::NONBLOCK))
+}
+
+/// Cancellation handle that wakes an in-flight `ReadyWaitFd` readiness poll.
+pub struct ReadyWaitCancel {
+    stop: std::os::fd::OwnedFd,
+}
+
+impl ReadyWaitCancel {
+    pub fn cancel(&self) {
+        use std::os::fd::AsRawFd;
+        let val: u64 = 1;
+        let _ = unsafe { libc::write(self.stop.as_raw_fd(), (&val as *const u64).cast(), 8) };
+    }
+}
+
+/// Safe duplicated descriptor wrapper for pre-existing `O_NONBLOCK` stdio endpoints.
+/// Waits for readiness via `poll()` on `WouldBlock` without mutating shared `F_SETFL` flags.
+pub struct ReadyWaitFd {
+    fd: std::os::fd::OwnedFd,
+    stop: std::os::fd::OwnedFd,
+}
+
+impl ReadyWaitFd {
+    pub fn dup_borrowed(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<(Self, ReadyWaitCancel)> {
+        use rustix::event::{eventfd, EventfdFlags};
+        let dup = rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(std::io::Error::from)?;
+        let stop =
+            eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+        let cancel_stop = rustix::io::fcntl_dupfd_cloexec(&stop, 0).map_err(std::io::Error::from)?;
+        Ok((Self { fd: dup, stop }, ReadyWaitCancel { stop: cancel_stop }))
+    }
+
+    pub fn read_waiting(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use rustix::event::{poll, PollFd, PollFlags};
+        use std::os::fd::AsRawFd;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != ErrorKind::WouldBlock {
+                return Err(err);
+            }
+            let mut pfds = [
+                PollFd::new(&self.stop, PollFlags::IN),
+                PollFd::new(&self.fd, PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::RDHUP),
+            ];
+            match poll(&mut pfds, None) {
+                Ok(_) => {
+                    if !pfds[0].revents().is_empty() {
+                        return Err(std::io::Error::new(ErrorKind::Interrupted, "cancelled"));
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(std::io::Error::from(e)),
+            }
+        }
+    }
+
+    pub fn write_waiting(&self, buf: &[u8]) -> std::io::Result<usize> {
+        use rustix::event::{poll, PollFd, PollFlags};
+        use std::os::fd::AsRawFd;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = unsafe { libc::write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != ErrorKind::WouldBlock {
+                return Err(err);
+            }
+            let mut pfds = [
+                PollFd::new(&self.stop, PollFlags::IN),
+                PollFd::new(&self.fd, PollFlags::OUT | PollFlags::HUP | PollFlags::ERR),
+            ];
+            match poll(&mut pfds, None) {
+                Ok(_) => {
+                    if !pfds[0].revents().is_empty() {
+                        return Err(std::io::Error::new(ErrorKind::Interrupted, "cancelled"));
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(std::io::Error::from(e)),
+            }
+        }
+    }
+}
+
 /// Poll `fd` for readability up to `timeout`; returns `Ok(true)` if readable/HUP/ERR,
 /// `Ok(false)` on timeout or `EINTR`.
 pub fn poll_fd_readable(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> std::io::Result<bool> {
