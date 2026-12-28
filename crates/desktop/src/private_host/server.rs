@@ -317,15 +317,13 @@ pub fn run_interruptible(
         sc.check_live()?;
     }
     let deadline = Instant::now() + timeout;
-    let prog = match argv[0].to_str() {
-        Some(s) if !s.contains('/') => {
-            if let Some(p) = env.get(OsStr::new("PATH")).and_then(|pe| which_in_path(s, pe)) {
-                p.into_os_string()
-            } else {
-                argv[0].clone()
-            }
-        }
-        _ => argv[0].clone(),
+    let prog = if !argv[0].as_bytes().contains(&b'/') {
+        env.get(OsStr::new("PATH"))
+            .and_then(|pe| which_in_path(&argv[0], pe))
+            .map(PathBuf::into_os_string)
+            .unwrap_or_else(|| argv[0].clone())
+    } else {
+        argv[0].clone()
     };
     let mut cmd = Command::new(&prog);
     cmd.args(&argv[1..])

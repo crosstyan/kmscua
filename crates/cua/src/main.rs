@@ -1,7 +1,7 @@
 mod lazy_private;
 mod mcp;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,10 +46,9 @@ struct Args {
     x11: Option<String>,
     #[arg(
         long,
-        env = "KMSCUA_PRIVATE",
-        conflicts_with_all = ["backend", "private_lazy"],
+        conflicts_with_all = ["backend", "socket", "private_lazy"],
         value_name = "DIR",
-        help = "Use a `cua private start` session; alias for --backend sway:<dir>"
+        help = "Use a `cua private start` session (or KMSCUA_PRIVATE); alias for --backend sway:<dir>"
     )]
     private: Option<PathBuf>,
     #[arg(
@@ -317,6 +316,26 @@ impl Args {
             || self.memory_swap_max.is_some()
     }
 
+    fn has_explicit_selector(&self) -> bool {
+        #[cfg(feature = "x11")]
+        if self.x11.is_some() {
+            return true;
+        }
+        self.backend.is_some() || self.socket.is_some() || self.private.is_some() || self.private_lazy
+    }
+
+    fn validate_private_outer_args(&self) -> Result<()> {
+        if self.has_lazy_opts() {
+            bail!(
+                "--size, --xwayland, --tablet, --memory-max, and --memory-swap-max belong after `cua private start`, not before `private`"
+            );
+        }
+        if self.has_explicit_selector() {
+            bail!("backend selector flags cannot be combined with `cua private`");
+        }
+        Ok(())
+    }
+
     fn parse_backend_spec(&self, spec: &str) -> Result<SelectedBackend> {
         if spec == "kms" {
             return Ok(SelectedBackend::Kms(PathBuf::from(kmscua::DEFAULT_SOCKET)));
@@ -362,8 +381,31 @@ impl Args {
     }
 
     fn resolve_selected_backend(&self) -> Result<SelectedBackend> {
+        let env_private = std::env::var_os("KMSCUA_PRIVATE");
+        self.resolve_selected_backend_with_env(env_private.as_deref())
+    }
+
+    fn resolve_selected_backend_with_env(&self, env_private: Option<&OsStr>) -> Result<SelectedBackend> {
         if let Cmd::Mcp { max_side: Some(0) } = &self.cmd {
             bail!("--max-side must be > 0");
+        }
+        let has_explicit_other = {
+            #[cfg(feature = "x11")]
+            let x11_set = self.x11.is_some();
+            #[cfg(not(feature = "x11"))]
+            let x11_set = false;
+            self.backend.is_some() || self.private_lazy || self.socket.is_some() || x11_set
+        };
+        if self.private.is_none() {
+            if let Some(raw_env) = env_private {
+                if has_explicit_other {
+                    if !raw_env.is_empty() {
+                        bail!("KMSCUA_PRIVATE cannot be combined with explicit backend selector flags");
+                    }
+                } else if raw_env.is_empty() {
+                    bail!("KMSCUA_PRIVATE is set to an empty path");
+                }
+            }
         }
         let selected = if let Some(spec) = &self.backend {
             self.parse_backend_spec(spec)?
@@ -384,11 +426,15 @@ impl Args {
             #[cfg(feature = "x11")]
             if let Some(display) = &self.x11 {
                 SelectedBackend::X11(display.clone())
+            } else if let Some(raw_env) = env_private {
+                SelectedBackend::SwayAttach(PathBuf::from(raw_env))
             } else {
                 SelectedBackend::LegacySocket(None)
             }
             #[cfg(not(feature = "x11"))]
-            {
+            if let Some(raw_env) = env_private {
+                SelectedBackend::SwayAttach(PathBuf::from(raw_env))
+            } else {
                 SelectedBackend::LegacySocket(None)
             }
         };
@@ -436,8 +482,17 @@ fn open_backend(selected: &SelectedBackend) -> Result<Arc<dyn Backend>> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    // Dispatch `cua private` BEFORE backend selection, logging, or Tokio (ignoring ambient selectors).
-    if let Cmd::Private(private_cmd) = args.cmd {
+    // Dispatch `cua private` BEFORE backend selection, logging, or Tokio (ignoring ambient env
+    // selectors, while rejecting misplaced outer CLI flags like `cua --memory-max ... private start`).
+    if matches!(args.cmd, Cmd::Private(_)) {
+        if let Err(err) = args.validate_private_outer_args() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "cua: {err:#}");
+            std::process::exit(2);
+        }
+        let Cmd::Private(private_cmd) = args.cmd else {
+            unreachable!();
+        };
         dispatch_private(private_cmd);
     }
 
@@ -462,9 +517,10 @@ fn main() -> Result<()> {
         };
         let lazy = Arc::new(LazyPrivateBackend::new(lazy_cfg));
         let policy = SessionPolicy::resolve(&*lazy);
-        // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor, blocking stdio pool,
-        // or signal socketpair) so `initialize` and `tools/list` run in a single thread with
-        // zero sockets, zero children, and zero temp dirs.
+        // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor or signal socketpair)
+        // with standard blocking stdio so `initialize` and `tools/list` never mutate caller
+        // `O_NONBLOCK` flags, never busy-poll, and settle cleanly to `["cua", "tokio-rt-worker"]`
+        // with zero sockets, zero children, and zero temp dirs.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .thread_keep_alive(Duration::from_millis(200))
@@ -668,6 +724,44 @@ fn private_subcommands_parse_signed_args_program_and_exclusions() {
         Args::try_parse_from(["cua", "private", "control", "/tmp/s", "run", "--", "demo", "-x"]).unwrap();
     let Cmd::Private(PrivateCmd::Control { args, .. }) = p_crun.cmd else { panic!() };
     assert_eq!(args, vec![OsString::from("run"), "--".into(), "demo".into(), "-x".into()]);
+
+    // Outer lazy or selector flags placed before `private` are rejected rather than silently dropped.
+    for misplaced in [
+        &["cua", "--memory-max", "512M", "private", "start", "/tmp/s"][..],
+        &["cua", "--size", "640x480", "private", "start", "/tmp/s"][..],
+        &["cua", "--tablet", "private", "start", "/tmp/s"][..],
+        &["cua", "--xwayland", "private", "start", "/tmp/s"][..],
+        &["cua", "--memory-max", "512M", "--memory-swap-max", "0", "private", "start", "/tmp/s"][..],
+        &["cua", "--backend", "kms", "private", "control", "/tmp/s", "info"][..],
+    ] {
+        let parsed = Args::try_parse_from(misplaced).unwrap();
+        assert!(parsed.validate_private_outer_args().is_err(), "accepted {misplaced:?}");
+    }
+
+    // Deferred KMSCUA_PRIVATE env handling: empty env does not block parsing `cua private`,
+    // empty env errors on default attach, and non-empty env selects SwayAttach or conflicts.
+    assert_eq!(
+        Args::try_parse_from(["cua", "doctor"])
+            .unwrap()
+            .resolve_selected_backend_with_env(Some(OsStr::new("/tmp/pdir")))
+            .unwrap(),
+        SelectedBackend::SwayAttach(PathBuf::from("/tmp/pdir"))
+    );
+    assert!(Args::try_parse_from(["cua", "doctor"])
+        .unwrap()
+        .resolve_selected_backend_with_env(Some(OsStr::new("")))
+        .is_err());
+    assert!(Args::try_parse_from(["cua", "--backend", "kms", "doctor"])
+        .unwrap()
+        .resolve_selected_backend_with_env(Some(OsStr::new("/tmp/pdir")))
+        .is_err());
+    assert_eq!(
+        Args::try_parse_from(["cua", "--private", "/tmp/explicit", "doctor"])
+            .unwrap()
+            .resolve_selected_backend_with_env(Some(OsStr::new("/tmp/pdir")))
+            .unwrap(),
+        SelectedBackend::SwayAttach(PathBuf::from("/tmp/explicit"))
+    );
 }
 
 #[test]

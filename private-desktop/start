@@ -3,11 +3,14 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 if [ -n "${KMSCUA_CUA:-}" ]; then
     cua="$KMSCUA_CUA"
+elif command -v cua >/dev/null 2>&1; then
+    cua=$(command -v cua)
 elif [ -x "$here/../target/release/cua" ]; then
     cua="$here/../target/release/cua"
 elif [ -x "$here/../target/debug/cua" ]; then
     cua="$here/../target/debug/cua"
 else
-    cua="cua"
+    printf 'private-desktop: cua binary not found (install cua or set KMSCUA_CUA)\n' >&2
+    exit 127
 fi
 exec "$cua" private start "$@"

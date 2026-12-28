@@ -37,9 +37,9 @@ use paths::{
 };
 use pointer::Pointer;
 use procs::{
-    configure_child_pre_exec, is_aborted, parse_stat, read_bounded, require_working_pidfd,
-    stop_managed_groups, sweep_session_orphans, EofMonitor, ManagedGroup, RegisteredRuns, StopControl,
-    SysEnv,
+    configure_child_pre_exec, is_aborted, mark_inherited_fds_cloexec, parse_stat, read_bounded,
+    require_working_pidfd, stop_managed_groups, sweep_session_orphans, EofMonitor, ManagedGroup,
+    RegisteredRuns, StopControl, SysEnv,
 };
 use scope::{
     build_ready_line, can_use_auto_lazy_scope, cleanup_borrowed_if_outer_dead,
@@ -203,20 +203,20 @@ fn spawn_group(
     argv: &[OsString],
     env: &EnvMap,
     saved_mask: Option<libc::sigset_t>,
-    pass_fd_to_3: Option<i32>,
+    pass_fd_inplace: Option<i32>,
 ) -> Result<ManagedGroup> {
     ensure!(!argv.is_empty(), "empty child argv");
-    let prog = match argv[0].to_str() {
-        Some(s) if !s.contains('/') => env
-            .get(OsStr::new("PATH"))
-            .and_then(|pe| which_in_path(s, pe))
+    let prog = if !argv[0].as_bytes().contains(&b'/') {
+        env.get(OsStr::new("PATH"))
+            .and_then(|pe| which_in_path(&argv[0], pe))
             .map(PathBuf::into_os_string)
-            .unwrap_or_else(|| argv[0].clone()),
-        _ => argv[0].clone(),
+            .unwrap_or_else(|| argv[0].clone())
+    } else {
+        argv[0].clone()
     };
     let mut cmd = Command::new(&prog);
     cmd.args(&argv[1..]).env_clear().envs(env.iter()).stdin(Stdio::null());
-    configure_child_pre_exec(&mut cmd, saved_mask, true, pass_fd_to_3.map(|fd| (fd, 3)));
+    configure_child_pre_exec(&mut cmd, saved_mask, true, pass_fd_inplace.map(|fd| (fd, fd)));
     let child = cmd.spawn().with_context(|| format!("spawn {}", Path::new(&argv[0]).display()))?;
     Ok(ManagedGroup::from_pid(child.id() as i32))
 }
@@ -224,20 +224,15 @@ fn spawn_group(
 /// Run the headless Sway private desktop supervisor (`cua private start ...`).
 pub fn start(opts: StartOptions) -> Result<i32> {
     opts.validate()?;
+    mark_inherited_fds_cloexec(3)?;
     let stop_guard = StopControl::install_for_start()?;
     let stop = stop_guard.control.clone();
     let sys = SysEnv::default();
     let uid = current_uid();
     let lazy_session = matches!(opts.mode, StartMode::Lazy);
 
-    // Pop internal scope bootstrap env BEFORE spawning any worker threads or children.
+    // Read internal scope bootstrap env without process-wide mutation; all child envs exclude it.
     let raw_scope_boot = std::env::var(SCOPE_BOOT_ENV).ok();
-    if raw_scope_boot.is_some() {
-        // SAFETY: Called on main thread before spawning any worker threads.
-        unsafe {
-            std::env::remove_var(SCOPE_BOOT_ENV);
-        }
-    }
     let scope_boot: Option<ScopeBoot> = raw_scope_boot
         .as_deref()
         .map(serde_json::from_str)
@@ -594,14 +589,11 @@ pub fn start(opts: StartOptions) -> Result<i32> {
                         .map_err(std::io::Error::from)
                         .context("create tablet socketpair")?;
                 let mut sway_env = env.clone();
+                let child_fd = child_ch.as_raw_fd();
                 sway_env.insert("LD_PRELOAD".into(), preload_path.into_os_string());
-                sway_env.insert("KMSCUA_TABLET_FD".into(), "3".into());
-                sway_grp = Some(spawn_group(
-                    &full_sway_argv,
-                    &sway_env,
-                    stop.saved_child_mask(),
-                    Some(child_ch.as_raw_fd()),
-                )?);
+                sway_env.insert("KMSCUA_TABLET_FD".into(), child_fd.to_string().into());
+                sway_grp =
+                    Some(spawn_group(&full_sway_argv, &sway_env, stop.saved_child_mask(), Some(child_fd))?);
                 drop(child_ch);
                 if stop.is_stopping() {
                     return Ok(stop.stop_exit_code());
@@ -816,6 +808,7 @@ pub fn start(opts: StartOptions) -> Result<i32> {
                         .stderr(Stdio::inherit());
                     configure_child_pre_exec(&mut cmd, stop.saved_child_mask(), true, None);
                     let child = cmd.spawn().with_context(|| format!("spawn {}", cua.display()))?;
+                    drop(cmd);
                     app_grp = Some(ManagedGroup::from_pid(child.id() as i32));
                 }
                 StartMode::Program(prog_argv) => {
@@ -957,7 +950,7 @@ pub fn start(opts: StartOptions) -> Result<i32> {
     drop(inner_relay_sock);
     match &mut resources {
         SessionResources::Borrowed(h) => {
-            cleanup_borrowed_if_outer_dead(h);
+            cleanup_borrowed_if_outer_dead(h, &mut fs_tracker);
         }
         SessionResources::Owned { session_dir, runtime_dir, home_dir, control_pin, preview_pin } => {
             fs_tracker.track("home_dir", home_dir.remove_tree_if_same());
@@ -1107,14 +1100,14 @@ pub fn run(dir: &Path, argv: &[OsString]) -> Result<i32> {
         guest_env
     };
 
-    // Resolve bare program names explicitly against guest PATH before `CommandExt::exec`.
+    // Resolve bare program names explicitly against guest PATH before `CommandExt::exec`
+    // while preserving raw Unix bytes (non-UTF-8 executable names).
     let prog = &argv[0];
     let resolved_prog = if !prog.as_bytes().contains(&b'/') {
-        let prog_s = prog.to_str().context("program name is not valid UTF-8")?;
         let gpath = guest_env.get(OsStr::new("PATH")).map(OsString::as_os_str).unwrap_or_default();
-        which_in_path(prog_s, gpath)
+        which_in_path(prog, gpath)
             .map(PathBuf::into_os_string)
-            .with_context(|| format!("program not found in guest PATH: {prog_s}"))?
+            .with_context(|| format!("program not found in guest PATH: {}", Path::new(prog).display()))?
     } else {
         prog.clone()
     };

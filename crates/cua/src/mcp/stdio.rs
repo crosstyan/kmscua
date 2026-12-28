@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -120,23 +119,27 @@ impl CuaServer {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StdinEnd {
     Eof,
     Error,
 }
 
+#[cfg(test)]
 pub(super) struct EofWatchReader<R, F> {
     inner: R,
     on_eof: Option<F>,
 }
 
+#[cfg(test)]
 impl<R, F> EofWatchReader<R, F> {
     pub(super) fn new(inner: R, on_eof: F) -> Self {
         Self { inner, on_eof: Some(on_eof) }
     }
 }
 
+#[cfg(test)]
 impl<R, F> AsyncRead for EofWatchReader<R, F>
 where
     R: AsyncRead + Unpin,
@@ -167,6 +170,64 @@ where
             _ => {}
         }
         poll
+    }
+}
+
+/// Bounded channel-backed `AsyncRead` fed by an independent stdin reader task so EOF and read
+/// errors are detected immediately even while preflight or serve is blocked writing to stdout.
+struct BoundedStdinReader {
+    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    current: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl BoundedStdinReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>) -> Self {
+        Self { rx, current: Vec::new(), pos: 0, done: false }
+    }
+}
+
+impl AsyncRead for BoundedStdinReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.as_mut().get_mut();
+        loop {
+            if this.pos < this.current.len() {
+                let take = (this.current.len() - this.pos).min(buf.remaining());
+                buf.put_slice(&this.current[this.pos..this.pos + take]);
+                this.pos += take;
+                if this.pos == this.current.len() {
+                    this.current.clear();
+                    this.pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if this.done {
+                return Poll::Ready(Ok(()));
+            }
+            match this.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    this.current = chunk;
+                    this.pos = 0;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.done = true;
+                    return Poll::Ready(Err(e));
+                }
+            }
+        }
     }
 }
 
@@ -391,129 +452,24 @@ async fn serve_plain(server: CuaServer) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct LazyStdioReader {
-    fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd,
-    retry: Option<Pin<Box<tokio::time::Sleep>>>,
-    idle_ms: u64,
-}
-
-impl LazyStdioReader {
-    fn stdin() -> std::io::Result<Self> {
-        Ok(Self {
-            fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd::from_stdio(0)?,
-            retry: None,
-            idle_ms: 1,
-        })
-    }
-}
-
-impl AsyncRead for LazyStdioReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let this = self.as_mut().get_mut();
-        if let Some(sleep) = this.retry.as_mut() {
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            this.retry = None;
-        }
-        let mut scratch = [0u8; 8192];
-        let want = buf.remaining().min(scratch.len());
-        loop {
-            match this.fd.read_nonblocking(&mut scratch[..want]) {
-                Ok(n) => {
-                    this.idle_ms = 1;
-                    buf.put_slice(&scratch[..n]);
-                    return Poll::Ready(Ok(()));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let delay = Duration::from_millis(this.idle_ms);
-                    this.idle_ms = (this.idle_ms * 2).min(8);
-                    let mut sleep = Box::pin(tokio::time::sleep(delay));
-                    if sleep.as_mut().poll(cx).is_pending() {
-                        this.retry = Some(sleep);
-                        return Poll::Pending;
-                    }
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-    }
-}
-
-struct LazyStdioWriter {
-    fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd,
-    retry: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl LazyStdioWriter {
-    fn stdout() -> std::io::Result<Self> {
-        Ok(Self { fd: kmscua_desktop::private_desktop::RestoringNonBlockingFd::from_stdio(1)?, retry: None })
-    }
-}
-
-impl AsyncWrite for LazyStdioWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let this = self.as_mut().get_mut();
-        if let Some(sleep) = this.retry.as_mut() {
-            if sleep.as_mut().poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            this.retry = None;
-        }
-        loop {
-            match this.fd.write_nonblocking(buf) {
-                Ok(n) => return Poll::Ready(Ok(n)),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let mut sleep = Box::pin(tokio::time::sleep(Duration::from_millis(2)));
-                    if sleep.as_mut().poll(cx).is_pending() {
-                        this.retry = Some(sleep);
-                        return Poll::Pending;
-                    }
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 pub async fn serve_stdio_lazy(
     lazy: Arc<crate::lazy_private::LazyPrivateBackend>,
     policy: SessionPolicy,
     max_side: Option<u32>,
 ) -> anyhow::Result<()> {
     let server = CuaServer::new_lazy(lazy, policy, max_side.unwrap_or(MAX_IMAGE_SIDE), true);
-    let stdin = LazyStdioReader::stdin()?;
-    let stdout = LazyStdioWriter::stdout()?;
-    serve_stdio_lazy_with_server(server, stdin, stdout, POST_EOF_RESPONSE_DRAIN_BUDGET).await
+    serve_stdio_lazy_with_server(
+        server,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        POST_EOF_RESPONSE_DRAIN_BUDGET,
+    )
+    .await
 }
 
 pub(crate) async fn serve_stdio_lazy_with_server<R, W>(
     server: CuaServer,
-    raw_in: R,
+    mut raw_in: R,
     raw_out: W,
     drain_budget: Duration,
 ) -> anyhow::Result<()>
@@ -528,25 +484,38 @@ where
     let mut shutdown_rx = server.shutdown_rx.clone();
     let state = Arc::new(LazyTransportState::new(&server, lazy.clone()));
 
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+    let pump_state = state.clone();
+    let pump_task = tokio::spawn(async move {
+        let mut scratch = vec![0u8; 8192];
+        loop {
+            match raw_in.read(&mut scratch).await {
+                Ok(0) => {
+                    pump_state.close_admission();
+                    let _ = pump_state.eof_tx.send(true);
+                    break;
+                }
+                Ok(n) => {
+                    if stdin_tx.send(Ok(scratch[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    pump_state.record_error(format!("MCP stdin read failed: {e}"));
+                    pump_state.close_admission();
+                    let _ = pump_state.eof_tx.send(true);
+                    let _ = pump_state.shutdown_tx.send(true);
+                    let _ = stdin_tx.try_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
     let result = {
         let (ct_tx, mut ct_rx) = tokio::sync::oneshot::channel();
         let serve_fut = async {
-            let s_in = state.clone();
-            let watched = EofWatchReader::new(raw_in, move |end, detail| match end {
-                StdinEnd::Eof => {
-                    s_in.close_admission();
-                    let _ = s_in.eof_tx.send(true);
-                }
-                StdinEnd::Error => {
-                    if let Some(msg) = detail {
-                        s_in.record_error(format!("MCP stdin read failed: {msg}"));
-                    }
-                    s_in.close_admission();
-                    let _ = s_in.eof_tx.send(true);
-                    let _ = s_in.shutdown_tx.send(true);
-                }
-            });
-            let mut stdin = tokio::io::BufReader::new(watched);
+            let mut stdin = tokio::io::BufReader::new(BoundedStdinReader::new(stdin_rx));
             let mut stdout = ErrorWatchWriter { inner: raw_out, state: state.clone(), err_fired: false };
             let Some(first_line) = preflight_initialize(&mut stdin, &mut stdout).await? else {
                 return Ok::<(), anyhow::Error>(());
@@ -590,6 +559,8 @@ where
             }
         }
     };
+
+    pump_task.abort();
 
     shutdown_signaled.store(true, Ordering::Release);
     let _ = shutdown_tx.send(true);

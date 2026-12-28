@@ -54,7 +54,7 @@ impl Frame {
 pub(crate) fn flush_with_stop<D: 'static>(
     queue: &mut EventQueue<D>,
     deadline: Instant,
-    stop_fd: Option<BorrowedFd<'_>>,
+    stop_fds: &[BorrowedFd<'_>],
     stop_check: &dyn Fn() -> bool,
 ) -> Result<()> {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
@@ -71,14 +71,12 @@ pub(crate) fn flush_with_stop<D: 'static>(
                 ensure!(!left.is_zero(), "Wayland flush timed out");
                 let conn_fd = queue.as_fd();
                 let ts = Timespec::try_from(left)?;
-                let ready = if let Some(sfd) = stop_fd {
-                    let mut fds = [PollFd::new(&conn_fd, PollFlags::OUT), PollFd::new(&sfd, PollFlags::IN)];
-                    poll(&mut fds, Some(&ts))
-                } else {
-                    let mut fds = [PollFd::new(&conn_fd, PollFlags::OUT)];
-                    poll(&mut fds, Some(&ts))
-                };
-                match ready {
+                let mut fds = Vec::with_capacity(1 + stop_fds.len());
+                fds.push(PollFd::new(&conn_fd, PollFlags::OUT));
+                for &sfd in stop_fds {
+                    fds.push(PollFd::from_borrowed_fd(sfd, PollFlags::IN));
+                }
+                match poll(&mut fds, Some(&ts)) {
                     Ok(0) => bail!("Wayland flush timed out"),
                     Ok(_) => continue,
                     Err(rustix::io::Errno::INTR) => continue,
@@ -97,14 +95,14 @@ pub(crate) fn dispatch<D: 'static>(
     deadline: Instant,
     done: impl Fn(&D) -> bool,
 ) -> Result<()> {
-    dispatch_with_stop(queue, state, deadline, None, &|| false, done)
+    dispatch_with_stop(queue, state, deadline, &[], &|| false, done)
 }
 
 pub(crate) fn dispatch_with_stop<D: 'static>(
     queue: &mut EventQueue<D>,
     state: &mut D,
     deadline: Instant,
-    stop_fd: Option<BorrowedFd<'_>>,
+    stop_fds: &[BorrowedFd<'_>],
     stop_check: &dyn Fn() -> bool,
     done: impl Fn(&D) -> bool,
 ) -> Result<()> {
@@ -117,7 +115,7 @@ pub(crate) fn dispatch_with_stop<D: 'static>(
         if done(state) {
             return Ok(());
         }
-        flush_with_stop(queue, deadline, stop_fd, stop_check)?;
+        flush_with_stop(queue, deadline, stop_fds, stop_check)?;
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
@@ -128,17 +126,13 @@ pub(crate) fn dispatch_with_stop<D: 'static>(
         }
         let fd = guard.connection_fd();
         let ts = Timespec::try_from(left)?;
-        let (poll_res, conn_readable) = if let Some(sfd) = stop_fd {
-            let mut fds = [PollFd::new(&fd, PollFlags::IN), PollFd::new(&sfd, PollFlags::IN)];
-            let r = poll(&mut fds, Some(&ts));
-            let c_in = !fds[0].revents().is_empty();
-            (r, c_in)
-        } else {
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            let r = poll(&mut fds, Some(&ts));
-            let c_in = !fds[0].revents().is_empty();
-            (r, c_in)
-        };
+        let mut fds = Vec::with_capacity(1 + stop_fds.len());
+        fds.push(PollFd::new(&fd, PollFlags::IN));
+        for &sfd in stop_fds {
+            fds.push(PollFd::from_borrowed_fd(sfd, PollFlags::IN));
+        }
+        let poll_res = poll(&mut fds, Some(&ts));
+        let conn_readable = !fds[0].revents().is_empty();
         if stop_check() {
             drop(guard);
             bail!("Wayland operation cancelled: stopping");
@@ -240,7 +234,7 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1, ()> for Capture {
 }
 
 pub(crate) fn capture(stream: UnixStream, r: Rect, cursor: bool, deadline: Instant) -> Result<Frame> {
-    capture_with_stop(stream, r, cursor, deadline, None, &|| false)
+    capture_with_stop(stream, r, cursor, deadline, &[], &|| false)
 }
 
 pub(crate) fn capture_with_stop(
@@ -248,7 +242,7 @@ pub(crate) fn capture_with_stop(
     r: Rect,
     cursor: bool,
     deadline: Instant,
-    stop_fd: Option<BorrowedFd<'_>>,
+    stop_fds: &[BorrowedFd<'_>],
     stop_check: &dyn Fn() -> bool,
 ) -> Result<Frame> {
     let conn = Connection::from_socket(stream)?;
@@ -256,7 +250,7 @@ pub(crate) fn capture_with_stop(
     let qh = queue.handle();
     let mut state = Capture::default();
     conn.display().get_registry(&qh, ());
-    dispatch_with_stop(&mut queue, &mut state, deadline, stop_fd, stop_check, |s| {
+    dispatch_with_stop(&mut queue, &mut state, deadline, stop_fds, stop_check, |s| {
         s.output.is_some() && s.manager.is_some() && s.shm.is_some()
     })?;
     let manager = state.manager.take().context("no screencopy manager")?;
@@ -272,7 +266,7 @@ pub(crate) fn capture_with_stop(
         &qh,
         (),
     );
-    dispatch_with_stop(&mut queue, &mut state, deadline, stop_fd, stop_check, |s| {
+    dispatch_with_stop(&mut queue, &mut state, deadline, stop_fds, stop_check, |s| {
         !matches!(s.phase, Phase::Requested)
     })?;
     let Phase::Offered(format, w, h, stride) = state.phase else { bail!("no private SHM frame") };
@@ -289,7 +283,7 @@ pub(crate) fn capture_with_stop(
     let pool = shm.create_pool(fd.as_fd(), size as i32, &qh, ());
     let buffer = pool.create_buffer(0, w as i32, h as i32, stride as i32, format, &qh, ());
     frame.copy(&buffer);
-    dispatch_with_stop(&mut queue, &mut state, deadline, stop_fd, stop_check, |s| {
+    dispatch_with_stop(&mut queue, &mut state, deadline, stop_fds, stop_check, |s| {
         !matches!(s.phase, Phase::Offered(..))
     })?;
     ensure!(matches!(state.phase, Phase::Ready), "private capture failed");

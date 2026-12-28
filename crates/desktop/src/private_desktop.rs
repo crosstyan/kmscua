@@ -98,60 +98,6 @@ pub fn set_fd_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()
     fcntl_setfl(fd, fl | OFlags::NONBLOCK).map_err(std::io::Error::from)
 }
 
-/// Nonblocking duplicate of a stdio descriptor (`0` or `1`) that restores its original
-/// `O_NONBLOCK` state on drop, enabling timer-backed async stdio with zero blocking threads.
-pub struct RestoringNonBlockingFd {
-    fd: std::os::fd::OwnedFd,
-    was_nonblocking: bool,
-}
-
-impl RestoringNonBlockingFd {
-    pub fn from_stdio(raw_fd: i32) -> std::io::Result<Self> {
-        use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-        // SAFETY: Caller passes standard descriptor 0 or 1.
-        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
-        let fd = rustix::io::fcntl_dupfd_cloexec(borrowed, 0).map_err(std::io::Error::from)?;
-        let fl = fcntl_getfl(&fd).map_err(std::io::Error::from)?;
-        let was_nonblocking = fl.contains(OFlags::NONBLOCK);
-        if !was_nonblocking {
-            fcntl_setfl(&fd, fl | OFlags::NONBLOCK).map_err(std::io::Error::from)?;
-        }
-        Ok(Self { fd, was_nonblocking })
-    }
-
-    pub fn read_nonblocking(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
-    }
-
-    pub fn write_nonblocking(&self, buf: &[u8]) -> std::io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        let n = unsafe { libc::write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
-    }
-}
-
-impl Drop for RestoringNonBlockingFd {
-    fn drop(&mut self) {
-        if !self.was_nonblocking {
-            use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-            if let Ok(mut fl) = fcntl_getfl(&self.fd) {
-                fl.remove(OFlags::NONBLOCK);
-                let _ = fcntl_setfl(&self.fd, fl);
-            }
-        }
-    }
-}
-
 /// Poll `fd` for readability up to `timeout`; returns `Ok(true)` if readable/HUP/ERR,
 /// `Ok(false)` on timeout or `EINTR`.
 pub fn poll_fd_readable(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> std::io::Result<bool> {

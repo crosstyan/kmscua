@@ -252,8 +252,12 @@ pub fn build_guest_env(
     Ok(env)
 }
 
-pub fn which_in_path(tool: &str, path_env: &OsStr) -> Option<PathBuf> {
-    if tool.contains('/') {
+pub fn which_in_path(tool: impl AsRef<OsStr>, path_env: &OsStr) -> Option<PathBuf> {
+    let tool = tool.as_ref();
+    if tool.is_empty() {
+        return None;
+    }
+    if tool.as_bytes().contains(&b'/') {
         let p = PathBuf::from(tool);
         return is_executable_file(&p).then_some(p);
     }
@@ -742,10 +746,10 @@ pub fn capture_png(
     let rect = Rect { x: 0, y: 0, width, height };
     let frame = match stop {
         Some(sc) => {
-            let wake = sc.wake_fd();
-            capture_with_stop(stream, rect, cursor, deadline, Some(wake), &|| sc.is_stopping())?
+            let stop_fds = sc.poll_stop_fds();
+            capture_with_stop(stream, rect, cursor, deadline, &stop_fds, &|| sc.is_stopping())?
         }
-        None => capture_with_stop(stream, rect, cursor, deadline, None, &|| false)?,
+        None => capture_with_stop(stream, rect, cursor, deadline, &[], &|| false)?,
     };
     frame.into_png(t0, max_bytes)
 }

@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -233,6 +233,77 @@ fn open_parent_dir_nofollow(parent: &Path) -> Result<OwnedFd> {
     Ok(fd)
 }
 
+fn open_child_dir_for_rmtree(
+    dir_fd: BorrowedFd<'_>,
+    name: &OsStr,
+    expected_id: (u64, u64),
+) -> Result<Option<OwnedFd>> {
+    match openat(
+        dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(cfd) => Ok(Some(cfd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(rustix::io::Errno::ACCESS) => {
+            // Unprivileged owner with a guest-created mode-000 subdir: pin via O_PATH,
+            // verify ownership and (dev, ino), restore 0700 via pinned handle, then reopen.
+            let pin = match openat(
+                dir_fd,
+                name,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            };
+            let pst = fstat(&pin).map_err(std::io::Error::from)?;
+            let uid = current_uid();
+            ensure!(
+                FileType::from_raw_mode(pst.st_mode) == FileType::Directory
+                    && pst.st_uid == uid
+                    && (pst.st_dev as u64, pst.st_ino as u64) == expected_id,
+                "child directory identity mismatch while restoring permissions"
+            );
+            let proc_fd = CString::new(format!("/proc/self/fd/{}", pin.as_raw_fd())).unwrap();
+            let rc = unsafe { libc::chmod(proc_fd.as_ptr(), 0o700) };
+            if rc != 0 {
+                let st_again =
+                    statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+                ensure!(
+                    FileType::from_raw_mode(st_again.st_mode) == FileType::Directory
+                        && st_again.st_uid == uid
+                        && (st_again.st_dev as u64, st_again.st_ino as u64) == expected_id,
+                    "child directory replaced before chmod fallback"
+                );
+                chmodat(dir_fd, name, Mode::from_raw_mode(0o700), AtFlags::empty())
+                    .map_err(std::io::Error::from)?;
+            }
+            let cfd = match openat(
+                dir_fd,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            };
+            let cst = fstat(&cfd).map_err(std::io::Error::from)?;
+            ensure!(
+                FileType::from_raw_mode(cst.st_mode) == FileType::Directory
+                    && cst.st_uid == uid
+                    && (cst.st_dev as u64, cst.st_ino as u64) == expected_id,
+                "child directory replaced during reopen"
+            );
+            Ok(Some(cfd))
+        }
+        Err(e) => Err(std::io::Error::from(e).into()),
+    }
+}
+
 fn rmtree_fd(dir_fd: BorrowedFd<'_>) -> Result<()> {
     let _ = fchmod(dir_fd, Mode::from_raw_mode(0o700));
     let dup_fd = rustix::io::fcntl_dupfd_cloexec(dir_fd, 0).map_err(std::io::Error::from)?;
@@ -249,36 +320,42 @@ fn rmtree_fd(dir_fd: BorrowedFd<'_>) -> Result<()> {
     drop(dir);
     drop(dup_fd);
 
+    let mut first_err: Option<anyhow::Error> = None;
     for name in names {
-        let st = match statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(s) => s,
-            Err(rustix::io::Errno::NOENT) => continue,
-            Err(e) => return Err(std::io::Error::from(e).into()),
-        };
-        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
-            match openat(
-                dir_fd,
-                &name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(cfd) => {
-                    rmtree_fd(cfd.as_fd())?;
+        let res: Result<()> = (|| {
+            let st = match statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(s) => s,
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(e) => return Err(std::io::Error::from(e).into()),
+            };
+            if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                if let Some(cfd) =
+                    open_child_dir_for_rmtree(dir_fd, &name, (st.st_dev as u64, st.st_ino as u64))?
+                {
+                    let sub_res = rmtree_fd(cfd.as_fd());
                     drop(cfd);
+                    sub_res?;
                     match unlinkat(dir_fd, &name, AtFlags::REMOVEDIR) {
                         Ok(()) | Err(rustix::io::Errno::NOENT) => {}
                         Err(e) => return Err(std::io::Error::from(e).into()),
                     }
                 }
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => return Err(std::io::Error::from(e).into()),
+            } else {
+                match unlinkat(dir_fd, &name, AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => return Err(std::io::Error::from(e).into()),
+                }
             }
-        } else {
-            match unlinkat(dir_fd, &name, AtFlags::empty()) {
-                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => return Err(std::io::Error::from(e).into()),
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if first_err.is_none() {
+                first_err = Some(err);
             }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -791,16 +868,26 @@ pub fn bind_pinned_socket(
 
     let mut bound_id: Option<(u64, u64)> = None;
     let pin_res: Result<PinnedSocket> = (|| {
+        // Record the newly bound socket's no-follow identity immediately using 0 extra FDs,
+        // so an EMFILE on O_PATH pinning still unlinks the owned socket cleanly.
+        let bst = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+        ensure!(
+            FileType::from_raw_mode(bst.st_mode) == FileType::Socket && bst.st_uid == uid,
+            "bound entry is not an owned Unix socket: {}",
+            full_path.display()
+        );
+        let id = (bst.st_dev as u64, bst.st_ino as u64);
+        bound_id = Some(id);
         let pin_fd = openat(dir_fd, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
             .map_err(std::io::Error::from)?;
         let st = fstat(&pin_fd).map_err(std::io::Error::from)?;
         ensure!(
-            FileType::from_raw_mode(st.st_mode) == FileType::Socket && st.st_uid == uid,
-            "bound entry is not an owned Unix socket: {}",
+            FileType::from_raw_mode(st.st_mode) == FileType::Socket
+                && st.st_uid == uid
+                && (st.st_dev as u64, st.st_ino as u64) == id,
+            "bound socket replaced before pin: {}",
             full_path.display()
         );
-        let id = (st.st_dev as u64, st.st_ino as u64);
-        bound_id = Some(id);
         chmod_pinned_socket_0600(dir_fd, name, pin_fd.as_fd())?;
         let cur = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
         ensure!(
@@ -1009,8 +1096,12 @@ pub fn resolve_tablet_so(exe: &VerifiedExe, override_env: Option<&OsStr>, uid: u
 
 fn validate_deps_parent(deps_parent: &Path, my_uid: u32) -> Result<Option<bool>> {
     let helper_root = deps_parent.parent().context("missing .deps helper root")?;
+    let hst = match fs::symlink_metadata(helper_root) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     validate_ancestors(helper_root, my_uid, false, false, true)?;
-    let hst = fs::symlink_metadata(helper_root)?;
     let mut req_root = is_system_install_path(helper_root) || (my_uid != 0 && hst.uid() == 0);
     check_owner_uid(hst.uid(), helper_root, my_uid, req_root)?;
     let pst = match fs::symlink_metadata(deps_parent) {
@@ -1168,21 +1259,4 @@ pub fn validated_xdg_runtime_dir(uid: u32) -> Option<String> {
     validate_ancestors(p, uid, false, false, true).ok()?;
     let meta = fs::symlink_metadata(p).ok()?;
     (meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0).then_some(text)
-}
-
-/// Helper to create a `File` from a raw descriptor when only an `OwnedFd` is needed in std.
-#[allow(dead_code)]
-pub(crate) fn dup_cloexec(fd: BorrowedFd<'_>) -> Result<OwnedFd> {
-    rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(std::io::Error::from).context("dup fd with CLOEXEC")
-}
-
-#[allow(dead_code)]
-pub(crate) fn owned_fd_from_raw(raw: i32) -> OwnedFd {
-    // SAFETY: Caller transfers exclusive ownership of a valid open file descriptor.
-    unsafe { OwnedFd::from_raw_fd(raw) }
-}
-
-#[allow(dead_code)]
-pub(crate) fn file_from_owned(fd: OwnedFd) -> File {
-    File::from(fd)
 }

@@ -17,7 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags, Timespec};
 use rustix::fs::{open, Mode, OFlags};
 
-use super::paths::{current_uid, diag, peer_cred, random_hex, set_cloexec, set_nonblocking};
+use super::paths::{current_uid, diag, peer_cred, random_hex, set_cloexec};
 use super::server::{recv_until_eof_or_limit, sendall_bounded};
 
 const SO_PEERPIDFD: libc::c_int = 77;
@@ -159,6 +159,15 @@ impl StopControl {
         self.0.sig_fd.as_ref().map(AsFd::as_fd)
     }
 
+    pub fn poll_stop_fds(&self) -> Vec<BorrowedFd<'_>> {
+        let mut fds = Vec::with_capacity(2);
+        fds.push(self.wake_fd());
+        if let Some(sfd) = self.sig_fd() {
+            fds.push(sfd);
+        }
+        fds
+    }
+
     pub fn saved_child_mask(&self) -> Option<libc::sigset_t> {
         self.0.saved_child_mask
     }
@@ -290,7 +299,53 @@ pub fn poll_with_stop(
     Ok(all[..fds.len()].iter().map(|p| p.revents()).collect())
 }
 
-/// Watches a lifetime pipe/socket FD and triggers `stop.record_eof()` on EOF/HUP/ERR/readable bytes.
+/// Mark all currently open file descriptors `>= min_fd` as `FD_CLOEXEC` so supervisor children
+/// (Sway, dbus-daemon, helpers, guests, scoped systemd-run) never inherit unrelated host descriptors.
+pub fn mark_inherited_fds_cloexec(min_fd: u32) -> Result<()> {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    let rc = unsafe {
+        libc::syscall(libc::SYS_close_range, min_fd as libc::c_uint, libc::c_uint::MAX, CLOSE_RANGE_CLOEXEC)
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EPERM)) {
+        return Err(err).context("close_range(CLOSE_RANGE_CLOEXEC) failed");
+    }
+    let mut fds = Vec::new();
+    for entry in fs::read_dir("/proc/self/fd").context("read /proc/self/fd for CLOEXEC sweep")? {
+        let entry = entry?;
+        if let Some(fd_num) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
+            if fd_num >= min_fd && fd_num <= i32::MAX as u32 {
+                fds.push(fd_num as i32);
+            }
+        }
+    }
+    for raw in fds {
+        let fl = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        if fl < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(e).with_context(|| format!("fcntl(F_GETFD) on fd {raw}"));
+        }
+        if (fl & libc::FD_CLOEXEC) == 0
+            && unsafe { libc::fcntl(raw, libc::F_SETFD, fl | libc::FD_CLOEXEC) } < 0
+        {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(e).with_context(|| format!("fcntl(F_SETFD, FD_CLOEXEC) on fd {raw}"));
+        }
+    }
+    Ok(())
+}
+
+/// Watches a lifetime pipe/socket FD via `poll()` without mutating `O_NONBLOCK` or reading bytes,
+/// triggering `stop.record_eof()` on EOF/HUP/ERR/readable bytes.
 pub struct EofMonitor {
     stop_fd: OwnedFd,
     handle: Option<JoinHandle<()>>,
@@ -299,7 +354,6 @@ pub struct EofMonitor {
 impl EofMonitor {
     pub fn spawn(watch_fd: OwnedFd, stop: StopControl) -> Result<Self> {
         set_cloexec(watch_fd.as_fd(), true)?;
-        set_nonblocking(watch_fd.as_fd(), true)?;
         let stop_fd = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
             .map_err(std::io::Error::from)
             .context("create eof monitor stop eventfd")?;
@@ -307,13 +361,15 @@ impl EofMonitor {
         let handle = thread::Builder::new()
             .name("kmscua-eof".into())
             .spawn(move || {
-                let hup = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL | PollFlags::RDHUP;
-                let mut buf = [0u8; 64];
+                let events = PollFlags::IN
+                    | PollFlags::PRI
+                    | PollFlags::HUP
+                    | PollFlags::ERR
+                    | PollFlags::NVAL
+                    | PollFlags::RDHUP;
                 loop {
-                    let mut pfds = [
-                        PollFd::new(&stop_fd_thread, PollFlags::IN),
-                        PollFd::new(&watch_fd, PollFlags::IN | PollFlags::PRI | hup),
-                    ];
+                    let mut pfds =
+                        [PollFd::new(&stop_fd_thread, PollFlags::IN), PollFd::new(&watch_fd, events)];
                     match poll(&mut pfds, None) {
                         Ok(_) => {}
                         Err(rustix::io::Errno::INTR) => continue,
@@ -325,23 +381,10 @@ impl EofMonitor {
                     if !pfds[0].revents().is_empty() {
                         return;
                     }
-                    let rev = pfds[1].revents();
-                    if rev.is_empty() {
-                        continue;
+                    if !pfds[1].revents().is_empty() {
+                        stop.record_eof();
+                        return;
                     }
-                    let rc = unsafe { libc::read(watch_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                    if rc < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == ErrorKind::WouldBlock {
-                            if rev.intersects(hup) {
-                                stop.record_eof();
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                    stop.record_eof();
-                    return;
                 }
             })
             .context("spawn eof monitor thread")?;

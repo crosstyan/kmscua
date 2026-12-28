@@ -160,6 +160,7 @@ pub fn cleanup_verified_scope(
         if let Some(unit) = verified_unit {
             let mut cmd = Command::new(systemctl);
             cmd.args(["--user", "--no-ask-password", "stop", unit])
+                .env_remove(SCOPE_BOOT_ENV)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
@@ -368,7 +369,7 @@ pub fn write_ready_and_close(ready_fd: OwnedFd, line: &[u8]) -> Result<bool> {
 }
 
 fn current_env_map() -> EnvMap {
-    std::env::vars_os().collect()
+    std::env::vars_os().filter(|(k, _)| k != OsStr::new(SCOPE_BOOT_ENV)).collect()
 }
 
 pub fn probe_scoped_manager(sys: &SysEnv, stop: &StopControl) -> Result<(PathBuf, PathBuf, bool)> {
@@ -499,7 +500,7 @@ fn send_seqpacket_with_fds(
     set_nonblocking(fd, true)?;
     let fds_bytes_len = std::mem::size_of_val(send_fds);
     let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes_len as u32) } as usize;
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut cmsg_buf = vec![0usize; cmsg_space.div_ceil(std::mem::size_of::<usize>())];
 
     loop {
         stop.check_live()?;
@@ -510,6 +511,7 @@ fn send_seqpacket_with_fds(
         if rev[0].is_empty() {
             continue;
         }
+        cmsg_buf.fill(0);
         let mut iov = libc::iovec { iov_base: payload.as_ptr() as *mut libc::c_void, iov_len: payload.len() };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
@@ -528,7 +530,6 @@ fn send_seqpacket_with_fds(
                 libc::CMSG_DATA(cmsg),
                 fds_bytes_len,
             );
-            msg.msg_controllen = (*cmsg).cmsg_len;
         }
 
         let n = unsafe { libc::sendmsg(fd.as_raw_fd(), &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
@@ -553,7 +554,7 @@ fn recv_seqpacket_with_fds(
     let mut payload_buf = vec![0u8; 8192];
     let max_fds_bytes = (std::mem::size_of::<libc::c_int>() * 4) as u32;
     let cmsg_space = unsafe { libc::CMSG_SPACE(max_fds_bytes) } as usize;
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut cmsg_buf = vec![0usize; cmsg_space.div_ceil(std::mem::size_of::<usize>())];
 
     loop {
         stop.check_live()?;
@@ -564,6 +565,7 @@ fn recv_seqpacket_with_fds(
         if rev[0].is_empty() {
             continue;
         }
+        cmsg_buf.fill(0);
         let mut iov = libc::iovec { iov_base: payload_buf.as_mut_ptr().cast(), iov_len: payload_buf.len() };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
@@ -622,7 +624,7 @@ fn recv_seqpacket_with_creds(
 ) -> std::io::Result<Option<(Vec<u8>, Option<libc::ucred>, libc::c_int)>> {
     let mut payload_buf = vec![0u8; 4096];
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) } as usize;
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut cmsg_buf = vec![0usize; cmsg_space.div_ceil(std::mem::size_of::<usize>())];
     let mut iov = libc::iovec { iov_base: payload_buf.as_mut_ptr().cast(), iov_len: payload_buf.len() };
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -763,27 +765,58 @@ pub fn receive_relay_handles(
 
 /// If outer scope supervisor died abruptly (e.g. SIGKILL) and released its exclusive
 /// directory locks, reacquire those locks, revalidate identities, and clean up matching
-/// sockets/runtime/home (preserving caller-created session directories).
-pub fn cleanup_borrowed_if_outer_dead(h: &mut BorrowedDirs) {
+/// sockets/runtime/home (preserving caller-created session directories), tracking any
+/// post-takeover failures through `tracker` while continuing independent cleanup.
+pub fn cleanup_borrowed_if_outer_dead(h: &mut BorrowedDirs, tracker: &mut FsCleanupTracker) {
+    let mut outer_dead = false;
     if let Some(sfd) = h.session_dir.as_fd() {
-        if flock(sfd, FlockOperation::NonBlockingLockExclusive).is_ok() {
-            h.session_dir.locked = true;
-            if h.session_dir.matches_path().unwrap_or(false) {
-                let _ = h.control_pin.unlink_if_same();
-                let _ = h.preview_pin.unlink_if_same();
-                if h.session_created {
-                    h.session_dir.created = true;
-                    let _ = h.session_dir.remove_empty_if_created();
-                }
-            }
-            for aux in [&mut h.runtime_dir, &mut h.home_dir] {
-                if let Some(afd) = aux.as_fd() {
-                    if flock(afd, FlockOperation::NonBlockingLockExclusive).is_ok() {
-                        aux.locked = true;
-                        if aux.matches_path().unwrap_or(false) {
-                            let _ = aux.remove_tree_if_same();
+        match flock(sfd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                outer_dead = true;
+                h.session_dir.locked = true;
+                match h.session_dir.matches_path() {
+                    Ok(true) => {
+                        tracker.track("control.sock", h.control_pin.unlink_if_same());
+                        tracker.track("preview.sock", h.preview_pin.unlink_if_same());
+                        if h.session_created {
+                            h.session_dir.created = true;
+                            tracker.track("session_dir", h.session_dir.remove_empty_if_created());
                         }
                     }
+                    Ok(false) => {
+                        tracker.track("session_dir", Ok(false));
+                    }
+                    Err(e) => {
+                        tracker.track("session_dir", Err(e));
+                    }
+                }
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(e) => {
+                tracker.track("session_dir_lock", Err(std::io::Error::from(e).into()));
+            }
+        }
+    }
+    for (label, aux) in [("runtime_dir", &mut h.runtime_dir), ("home_dir", &mut h.home_dir)] {
+        if let Some(afd) = aux.as_fd() {
+            match flock(afd, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    aux.locked = true;
+                    match aux.matches_path() {
+                        Ok(true) => tracker.track(label, aux.remove_tree_if_same()),
+                        Ok(false) => tracker.track(label, Ok(false)),
+                        Err(e) => tracker.track(label, Err(e)),
+                    }
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    if outer_dead {
+                        diag(&format!(
+                            "private desktop: {label} lock still held during outer-death takeover"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    tracker.track(label, Err(std::io::Error::from(e).into()));
                 }
             }
         }
@@ -1007,6 +1040,8 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
         }
         configure_child_pre_exec(&mut cmd, p.stop.saved_child_mask(), false, None);
         let mut child = cmd.spawn().context("spawn systemd-run scope")?;
+        // Drop `cmd` immediately so outer does not retain the inner socketpair FD in `cmd.stdin`.
+        drop(cmd);
 
         let mut verified_unit: Option<String> = None;
         let mut verified_cg_dir: Option<PathBuf> = None;
@@ -1117,7 +1152,12 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
             }
         };
 
-        let loop_res: Result<i32> = (|| -> Result<i32> {
+        enum LoopOutcome {
+            Exited(i32),
+            StopBudgetExpired(i32),
+        }
+
+        let loop_res: Result<LoopOutcome> = (|| -> Result<LoopOutcome> {
             // Phase 1: Accept (if path relay), verify hello + SCM_CREDENTIALS + exe + cgroup limits, transfer sockets.
             let ack_dl = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1131,10 +1171,10 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
                     &mut outer_relay,
                     &mut child,
                 )? {
-                    WaitEv::StopTimeout(rc) => return Ok(rc),
+                    WaitEv::StopTimeout(rc) => return Ok(LoopOutcome::StopBudgetExpired(rc)),
                     WaitEv::Exit(st) => {
                         if p.stop.is_stopping() || !p.lazy_session {
-                            return Ok(child_rc(st));
+                            return Ok(LoopOutcome::Exited(child_rc(st)));
                         }
                         bail!("scoped inner launcher exited ({st}) before relay verification");
                     }
@@ -1167,7 +1207,7 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
                         };
                         if msg.is_empty() {
                             if p.stop.is_stopping() {
-                                return Ok(p.stop.stop_exit_code());
+                                return Ok(LoopOutcome::StopBudgetExpired(p.stop.stop_exit_code()));
                             }
                             bail!("scoped relay closed before verification");
                         }
@@ -1279,10 +1319,10 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
                         &mut outer_relay,
                         &mut child,
                     )? {
-                        WaitEv::StopTimeout(rc) => return Ok(rc),
+                        WaitEv::StopTimeout(rc) => return Ok(LoopOutcome::StopBudgetExpired(rc)),
                         WaitEv::Exit(st) => {
                             if p.stop.is_stopping() {
-                                return Ok(child_rc(st));
+                                return Ok(LoopOutcome::Exited(child_rc(st)));
                             }
                             bail!("scoped inner launcher exited ({st}) before readiness");
                         }
@@ -1306,7 +1346,7 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
                             }
                             if n == 0 {
                                 if p.stop.is_stopping() {
-                                    return Ok(p.stop.stop_exit_code());
+                                    return Ok(LoopOutcome::StopBudgetExpired(p.stop.stop_exit_code()));
                                 }
                                 bail!("scoped relay closed before readiness");
                             }
@@ -1351,8 +1391,8 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
                     &mut outer_relay,
                     &mut child,
                 )? {
-                    WaitEv::StopTimeout(rc) => return Ok(rc),
-                    WaitEv::Exit(st) => return Ok(child_rc(st)),
+                    WaitEv::StopTimeout(rc) => return Ok(LoopOutcome::StopBudgetExpired(rc)),
+                    WaitEv::Exit(st) => return Ok(LoopOutcome::Exited(child_rc(st))),
                     WaitEv::Accept => continue,
                     WaitEv::Relay => {
                         let n = {
@@ -1403,33 +1443,38 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
             }
         })();
 
-        // Teardown scoped child and cgroup scope cleanly.
+        // Teardown scoped child and cgroup scope cleanly, preserving any late child exit
+        // status during the grace period and failing loudly if forced termination was needed.
         drop(p.ready_fd.take());
         drop(relay_listener.take());
         drop(outer_relay.take());
         let cleanup_dl = Instant::now() + Duration::from_millis(4500);
         let mut cleanup_ok = true;
-        if matches!(child.try_wait(), Ok(None)) {
+        let mut late_exit = child.try_wait().ok().flatten();
+        if late_exit.is_none() {
             let wait_s =
                 if shutdown_dl.is_some() { Duration::from_millis(800) } else { Duration::from_millis(1500) };
             let end = Instant::now() + wait_s;
             while Instant::now() < end {
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Ok(Some(st)) = child.try_wait() {
+                    late_exit = Some(st);
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        if let Some(ref cg_dir) = verified_cg_dir {
-            if matches!(child.try_wait(), Ok(None)) {
+        let mut forced_kill = false;
+        if late_exit.is_none() {
+            forced_kill = true;
+            if let Some(ref cg_dir) = verified_cg_dir {
                 let kk = cg_dir.join("cgroup.kill");
                 if kk.is_file() {
                     let _ = fs::write(&kk, "1\n");
                 }
             }
-        }
-        if !terminate_child_bounded(&mut child, Duration::from_millis(200), Duration::from_millis(1500)) {
-            cleanup_ok = false;
+            if !terminate_child_bounded(&mut child, Duration::from_millis(200), Duration::from_millis(1500)) {
+                cleanup_ok = false;
+            }
         }
         if !cleanup_verified_scope(
             verified_unit.as_deref(),
@@ -1442,11 +1487,25 @@ pub fn supervise_scoped_launch(mut p: ScopedLaunchParams<'_>) -> Result<i32> {
         }
 
         match loop_res {
-            Ok(rc) => {
+            Ok(outcome) => {
                 if !cleanup_ok {
                     bail!("failed to clean up transient scope {}", verified_unit.as_deref().unwrap_or(&unit));
                 }
-                Ok(rc)
+                match outcome {
+                    LoopOutcome::Exited(rc) => Ok(rc),
+                    LoopOutcome::StopBudgetExpired(stop_code) => {
+                        if let Some(st) = late_exit {
+                            let rc = child_rc(st);
+                            Ok(if rc != 0 { rc } else { stop_code })
+                        } else if forced_kill {
+                            bail!(
+                                "scoped inner host exceeded shutdown budget and required forced termination"
+                            );
+                        } else {
+                            Ok(stop_code)
+                        }
+                    }
+                }
             }
             Err(e) => {
                 if !cleanup_ok {

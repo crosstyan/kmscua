@@ -1,14 +1,14 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,22 +20,23 @@ use serde_json::{json, Value};
 use super::paths::{
     allocate_lazy_session_dir, allocate_runtime_and_home, allocate_runtime_and_home_with_xdg,
     bind_pinned_socket, build_controlled_path, check_unix_path, current_uid, open_pinned_socket,
-    open_session_dir, resolve_tablet_so, usable_xdg_runtime_base_from, validate_local_deps_usr,
+    open_session_dir, resolve_tablet_so, set_cloexec, usable_xdg_runtime_base_from, validate_local_deps_usr,
     validate_tablet_so, VerifiedExe, MAX_UNIX_PATH, MAX_XDG_RUNTIME_BASE,
 };
 use super::procs::{
-    classify_zombie_thread_group, match_session_orphan, parse_stat, stop_managed_groups,
-    stream_environ_has_markers, sweep_session_orphans, EofMonitor, GroupState, ManagedGroup, PidfdBackend,
-    RegisteredRuns, StopControl, SysEnv, ZombieClass,
+    classify_zombie_thread_group, mark_inherited_fds_cloexec, match_session_orphan, parse_stat,
+    stop_managed_groups, stream_environ_has_markers, sweep_session_orphans, EofMonitor, GroupState,
+    ManagedGroup, PidfdBackend, RegisteredRuns, StopControl, SysEnv, ZombieClass,
 };
 use super::scope::{
     build_ready_line, cleanup_borrowed_if_outer_dead, cleanup_verified_scope, connect_pinned_seqpacket_relay,
     join_verified_scope, receive_relay_handles, scope_is_empty, validate_inner_ready_line,
     verify_scope_limits, BorrowedDirs,
 };
+use super::server::FsCleanupTracker;
 use super::sway::{
     build_guest_env, count_sway_windows, has_file_capabilities_with, parse_chord, parse_memory_limit,
-    parse_size, read_elf64_pt_interp, sway_launch_argv_with, validate_app_env, EnvMap,
+    parse_size, read_elf64_pt_interp, sway_launch_argv_with, validate_app_env, which_in_path, EnvMap,
 };
 use super::tablet::parse_stroke;
 
@@ -630,19 +631,31 @@ fn procs_stat_managed_group_tegra_zombie_retained_pidfd_and_registered_runs() {
     let sent = sw_mock.signals.lock().unwrap().clone();
     assert!(sent.contains(&libc::SIGTERM) && sent.contains(&libc::SIGKILL));
 
-    // RegisteredRuns live handshake + stop_all on a real child process.
+    // RegisteredRuns live handshake + stop_all on a pure-Rust child process (zero Python).
     let sock_p = td.path().join("reg.sock");
     let listener = UnixListener::bind(&sock_p).unwrap();
-    let mut peer = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); b=b\"\"; \nwhile not b.endswith(b\"\\n\"): b+=s.recv(64)\ns.sendall(b[1:]); s.shutdown(socket.SHUT_WR); time.sleep(30)' \"$1\"",
-            "sh",
-            sock_p.to_str().unwrap(),
-        ])
+    listener.set_nonblocking(true).unwrap();
+    let mut peer = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "private_host::tests::registered_runs_peer_helper", "--ignored"])
+        .env("KMSCUA_TEST_REG_SOCK", &sock_p)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let (srv_s, _) = listener.accept().unwrap();
+    let accept_dl = Instant::now() + Duration::from_secs(5);
+    let srv_s = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if let Some(st) = peer.try_wait().unwrap() {
+                    panic!("registered_runs peer helper exited early: {st}");
+                }
+                assert!(Instant::now() < accept_dl, "timed out accepting registered_runs peer");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
     let stop = StopControl::new_uninstalled().unwrap();
     let sys = SysEnv::default();
     let mut regs = RegisteredRuns::new();
@@ -650,10 +663,14 @@ fn procs_stat_managed_group_tegra_zombie_retained_pidfd_and_registered_runs() {
     assert!(regs.stop_all(Duration::from_millis(300), Instant::now() + Duration::from_secs(2), &sys));
     let _ = peer.wait();
 
-    // EofMonitor triggers StopControl::eof_seen when pipe write end closes.
+    // EofMonitor triggers StopControl::eof_seen without mutating O_NONBLOCK on the pipe.
     let (r_fd, w_fd) = make_pipe();
+    let r_dup = rustix::io::fcntl_dupfd_cloexec(&r_fd, 0).unwrap();
+    let fl_before = rustix::fs::fcntl_getfl(&r_dup).unwrap();
     let stop_eof = StopControl::new_uninstalled().unwrap();
     let mut mon = EofMonitor::spawn(r_fd, stop_eof.clone()).unwrap();
+    let fl_after = rustix::fs::fcntl_getfl(&r_dup).unwrap();
+    assert_eq!(fl_before, fl_after, "EofMonitor must not mutate O_NONBLOCK on caller FD");
     assert!(!stop_eof.is_stopping());
     drop(w_fd);
     let until = Instant::now() + Duration::from_secs(2);
@@ -663,6 +680,28 @@ fn procs_stat_managed_group_tegra_zombie_retained_pidfd_and_registered_runs() {
     assert!(stop_eof.eof_seen());
     assert_eq!(stop_eof.stop_exit_code(), 0);
     mon.close();
+}
+
+#[test]
+#[ignore]
+fn registered_runs_peer_helper() {
+    let Some(sock) = std::env::var_os("KMSCUA_TEST_REG_SOCK") else {
+        return;
+    };
+    let mut s = UnixStream::connect(Path::new(&sock)).unwrap();
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while s.read_exact(&mut byte).is_ok() {
+        buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    if buf.len() > 1 {
+        let _ = s.write_all(&buf[1..]);
+        let _ = s.shutdown(std::net::Shutdown::Write);
+    }
+    thread::sleep(Duration::from_secs(30));
 }
 
 #[test]
@@ -769,7 +808,7 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
         let fds = [cs_fd, ps_fd];
         let fds_len = std::mem::size_of_val(&fds);
         let cspace = unsafe { libc::CMSG_SPACE(fds_len as u32) } as usize;
-        let mut cbuf = vec![0u8; cspace];
+        let mut cbuf = vec![0usize; cspace.div_ceil(std::mem::size_of::<usize>())];
         let mut iov =
             libc::iovec { iov_base: ack_json.as_ptr() as *mut libc::c_void, iov_len: ack_json.len() };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -783,7 +822,6 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(fds_len as u32) as usize;
             std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fds_len);
-            msg.msg_controllen = (*cmsg).cmsg_len;
             assert!(libc::sendmsg(conn.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) > 0);
         }
     });
@@ -810,7 +848,7 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
         let fds = [cs_fd];
         let fds_len = std::mem::size_of_val(&fds);
         let cspace = unsafe { libc::CMSG_SPACE(fds_len as u32) } as usize;
-        let mut cbuf = vec![0u8; cspace];
+        let mut cbuf = vec![0usize; cspace.div_ceil(std::mem::size_of::<usize>())];
         let mut iov = libc::iovec { iov_base: body.as_ptr() as *mut libc::c_void, iov_len: body.len() };
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
@@ -823,7 +861,6 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(fds_len as u32) as usize;
             std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), fds_len);
-            msg.msg_controllen = (*cmsg).cmsg_len;
             let _ = libc::sendmsg(o2.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
         }
     });
@@ -842,7 +879,9 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
         preview_pin: open_pinned_socket(&sdir, "preview.sock").unwrap(),
         session_created: true,
     };
-    cleanup_borrowed_if_outer_dead(&mut b1);
+    let mut tr1 = FsCleanupTracker::new();
+    cleanup_borrowed_if_outer_dead(&mut b1, &mut tr1);
+    assert!(tr1.finish(true, false).is_ok());
     assert!(sdir.path.join("control.sock").exists() && rt.path.exists() && home.path.exists());
 
     // Release outer locks -> inner cleans sockets, rt, home, preserving caller dir when session_created=false.
@@ -865,10 +904,197 @@ fn scope_limits_join_relay_fd_transfer_and_outer_death_cleanup() {
         home_dir: open_session_dir(&hp, false, false, false).unwrap(),
         session_created: false,
     };
-    cleanup_borrowed_if_outer_dead(&mut b2);
+    let mut tr2 = FsCleanupTracker::new();
+    cleanup_borrowed_if_outer_dead(&mut b2, &mut tr2);
+    assert!(tr2.finish(true, false).is_ok());
     assert!(sp.is_dir());
     assert!(!sp.join("control.sock").exists() && !sp.join("preview.sock").exists());
     assert!(!rtp.exists() && !hp.exists());
+}
+
+#[test]
+fn mode_000_subdir_cleanup_absent_checkout_non_utf8_path_and_cloexec_sweep() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let td = make_temp_0755("pd-hard-");
+    let uid = current_uid();
+
+    // SF4: Mode-000 guest subdir inside HOME is restored and removed cleanly.
+    let mut hdir = open_session_dir(&td.path().join("home000"), true, true, false).unwrap();
+    let locked_sub = hdir.path.join("locked");
+    fs::create_dir(&locked_sub).unwrap();
+    fs::write(locked_sub.join("secret.txt"), "top-secret").unwrap();
+    fs::write(hdir.path.join("sibling.txt"), "sib").unwrap();
+    fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(hdir.remove_tree_if_same().unwrap());
+    assert!(!hdir.path.exists());
+
+    // SF8: Absent `private-desktop/` beside a binary named `target/release/cua` returns Ok(None).
+    let fake_repo = td.path().join("standalone");
+    fs::create_dir_all(fake_repo.join("target/release")).unwrap();
+    let missing_deps = fake_repo.join("private-desktop/.deps/usr");
+    assert_eq!(validate_local_deps_usr(Some(&missing_deps), uid).unwrap(), None);
+
+    // SF7: Non-UTF-8 bare executable names resolve in PATH without losing raw Unix bytes.
+    let bin_dir = td.path().join("rawbin");
+    fs::create_dir(&bin_dir).unwrap();
+    let raw_name = OsStr::from_bytes(b"tool-\xff-ok");
+    let raw_exe = bin_dir.join(raw_name);
+    fs::write(&raw_exe, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&raw_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(which_in_path(raw_name, bin_dir.as_os_str()), Some(raw_exe));
+
+    // B3: mark_inherited_fds_cloexec marks inheritable FDs >= 3 with FD_CLOEXEC.
+    let (pr, pw) = make_pipe();
+    set_cloexec(pr.as_fd(), false).unwrap();
+    let fl0 = unsafe { libc::fcntl(pr.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(fl0 & libc::FD_CLOEXEC, 0);
+    mark_inherited_fds_cloexec(pr.as_raw_fd() as u32).unwrap();
+    let fl1 = unsafe { libc::fcntl(pr.as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(fl1 & libc::FD_CLOEXEC, 0);
+    drop(pr);
+    drop(pw);
+}
+
+#[test]
+fn pointer_sync_tokens_press_timeout_release_retire_and_scroll_overflow() {
+    use super::pointer::Pointer;
+
+    // Minimal Wayland wire helper: encode header (obj_id, (len<<16)|opcode) + u32 args.
+    fn send_wl(s: &mut UnixStream, obj: u32, opcode: u16, words: &[u32]) {
+        let len = (8 + words.len() * 4) as u32;
+        let mut msg = Vec::with_capacity(len as usize);
+        msg.extend_from_slice(&obj.to_ne_bytes());
+        msg.extend_from_slice(&((len << 16) | (opcode as u32)).to_ne_bytes());
+        for w in words {
+            msg.extend_from_slice(&w.to_ne_bytes());
+        }
+        let _ = s.write_all(&msg);
+    }
+
+    fn send_wl_global(s: &mut UnixStream, registry_id: u32, name: u32, iface: &str, version: u32) {
+        let mut bytes = iface.as_bytes().to_vec();
+        bytes.push(0);
+        let str_len = bytes.len() as u32;
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+        let mut words = Vec::with_capacity(3 + bytes.len() / 4);
+        words.push(name);
+        words.push(str_len);
+        for chunk in bytes.chunks_exact(4) {
+            words.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        words.push(version);
+        send_wl(s, registry_id, 0, &words);
+    }
+
+    // Mode 0: normal + delay ONLY first press sync past normal_timeout, then deliver both press + release.
+    // Mode 1: stall BOTH press and release sync past deadlines -> retire pointer connection.
+    for mode in [0u8, 1u8] {
+        let td = make_temp_0755("pd-ptr-");
+        let sock_p = td.path().join("wl-mock");
+        let listener = UnixListener::bind(&sock_p).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+        let ev_srv = events.clone();
+
+        let srv = thread::spawn(move || {
+            let (mut cli, _) = listener.accept().unwrap();
+            let mut reg_id = 0u32;
+            let mut mgr_id = 0u32;
+            let mut ptr_id = 0u32;
+            let mut pending_press_cb: Option<u32> = None;
+            let mut saw_press = false;
+            let mut hdr = [0u8; 8];
+            while cli.read_exact(&mut hdr).is_ok() {
+                let obj = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
+                let size_op = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
+                let size = (size_op >> 16) as usize;
+                let op = (size_op & 0xffff) as u16;
+                let mut payload = vec![0u8; size.saturating_sub(8)];
+                if !payload.is_empty() && cli.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let u32_at = |off: usize| u32::from_ne_bytes(payload[off..off + 4].try_into().unwrap());
+                if obj == 1 && op == 1 {
+                    // wl_display.get_registry(new_id)
+                    reg_id = u32_at(0);
+                    send_wl_global(&mut cli, reg_id, 1, "zwlr_virtual_pointer_manager_v1", 1);
+                } else if obj == 1 && op == 0 {
+                    // wl_display.sync(callback_id)
+                    let cb = u32_at(0);
+                    if saw_press && pending_press_cb.is_none() {
+                        // Delay ONLY this press sync past normal_timeout (120ms)!
+                        saw_press = false;
+                        pending_press_cb = Some(cb);
+                        if mode == 1 {
+                            thread::sleep(Duration::from_millis(450));
+                        }
+                    } else if let Some(old_cb) = pending_press_cb.take() {
+                        // Now we received the release sync! Deliver the STALE press callback first,
+                        // pause briefly, then deliver the release callback (mode 0) or stall (mode 1).
+                        send_wl(&mut cli, old_cb, 0, &[0]);
+                        send_wl(&mut cli, 1, 1, &[old_cb]); // wl_display.delete_id
+                        if mode == 0 {
+                            thread::sleep(Duration::from_millis(25));
+                            send_wl(&mut cli, cb, 0, &[0]);
+                            send_wl(&mut cli, 1, 1, &[cb]);
+                        }
+                    } else {
+                        send_wl(&mut cli, cb, 0, &[0]);
+                        send_wl(&mut cli, 1, 1, &[cb]);
+                    }
+                } else if obj == reg_id && op == 0 {
+                    // wl_registry.bind(name, iface_str, version, new_id)
+                    let slen = u32_at(4) as usize;
+                    let padded = (slen + 3) & !3;
+                    mgr_id = u32_at(8 + padded + 4);
+                } else if obj == mgr_id && op == 0 {
+                    // create_virtual_pointer(seat, new_id)
+                    ptr_id = u32_at(4);
+                } else if obj == ptr_id && op == 2 {
+                    // button(time, button, state): state 1=pressed, 0=released
+                    let btn = u32_at(4);
+                    let st = u32_at(8);
+                    ev_srv.lock().unwrap().push((btn, st));
+                    if st == 1 {
+                        saw_press = true;
+                    }
+                }
+            }
+        });
+
+        let stop = StopControl::new_uninstalled().unwrap();
+        let ptr = Pointer::connect_with_timeouts(
+            sock_p,
+            640,
+            480,
+            Duration::from_millis(120),
+            Duration::from_millis(180),
+            stop,
+        )
+        .unwrap();
+
+        // SF3: i32::MIN scroll must reject cleanly without panic/bypass, leaving pointer alive.
+        assert!(ptr.scroll(10, 10, i32::MIN, 0).is_err());
+        assert!(ptr.scroll(10, 10, 0, i32::MIN).is_err());
+        ptr.move_to(20, 20).unwrap();
+
+        // B4: press sync times out -> guaranteed release runs with fresh token.
+        assert!(ptr.click(30, 30, "left", 1).is_err());
+        if mode == 0 {
+            let log = events.lock().unwrap().clone();
+            assert_eq!(log, vec![(272, 1), (272, 0)], "timed-out press must still release button");
+            // Connection stayed healthy because release was confirmed!
+            ptr.move_to(40, 40).unwrap();
+        } else {
+            // Unconfirmed release retires pointer; subsequent move fails closed!
+            let err = ptr.move_to(40, 40).unwrap_err();
+            assert!(err.to_string().contains("unconfirmed button release"), "{err:#}");
+        }
+        drop(ptr);
+        let _ = srv.join();
+    }
 }
 
 #[test]

@@ -63,6 +63,23 @@ def _scan_session_orphans(app_id: str, runtime: Path) -> set[int]:
     return found
 
 
+def _wait_idle_threads(pid: int, timeout: float = 1.5) -> list[str]:
+    until = time.monotonic() + timeout
+    last: list[str] = []
+    while True:
+        comms = []
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            try:
+                comms.append(Path(f"/proc/{pid}/task/{tid}/comm").read_text().strip())
+            except OSError:
+                continue
+        last = sorted(comms)
+        if last in (["cua"], ["cua", "tokio-rt-worker"]):
+            return last
+        assert time.monotonic() < until, f"idle cua --private-lazy threads did not settle: {last}"
+        time.sleep(0.05)
+
+
 def _count_socket_fds(pid: int) -> int:
     count_s = 0
     for ent in os.listdir(f"/proc/{pid}/fd"):
@@ -628,9 +645,8 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
                     assert "result" in _rpc(p, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "lazy", "version": "1"}})
                     _rpc(p, None, "notifications/initialized")
                     assert "tools" in _rpc(p, 2, "tools/list")["result"]
-                    # Zero idle check: 1 thread, 0 sockets, 0 child processes before first tools/call!
-                    tasks = os.listdir(f"/proc/{p.pid}/task")
-                    assert len(tasks) == 1, f"idle cua --private-lazy spawned extra threads: {tasks}"
+                    # Zero idle check: settles to ["cua", "tokio-rt-worker"] with 0 sockets and 0 children!
+                    _wait_idle_threads(p.pid)
                     assert _count_socket_fds(p.pid) == 0, "idle cua --private-lazy opened sockets"
                     children = Path(f"/proc/{p.pid}/task/{p.pid}/children").read_text().strip()
                     assert children == "", f"idle cua --private-lazy spawned children: {children}"
@@ -674,7 +690,7 @@ def check_cua_private_lazy_live(cua: str, xwayland: bool, tablet: bool, can_cap:
                     _graceful_stop(p, close_stdin=True, term=True, timeout=8.0)
     finally:
         _graceful_stop(bystander, term=True, timeout=3.0)
-    print("Passed: cua --private-lazy zero-idle (1 thread/0 sockets/0 children), doctor, run and SIGKILL/EOF teardown")
+    print("Passed: cua --private-lazy zero-idle (settled tokio-rt-worker/0 sockets/0 children), doctor, run and SIGKILL/EOF teardown")
 
 
 def check_zero_python_zero_grim_path(cua: str, xwayland: bool, tablet: bool) -> None:
@@ -726,7 +742,7 @@ def check_zero_python_zero_grim_path(cua: str, xwayland: bool, tablet: bool) -> 
                 assert "result" in _rpc(p, 1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "nopy", "version": "1"}})
                 _rpc(p, None, "notifications/initialized")
                 assert "tools" in _rpc(p, 2, "tools/list")["result"]
-                assert len(os.listdir(f"/proc/{p.pid}/task")) == 1
+                _wait_idle_threads(p.pid)
                 assert _count_socket_fds(p.pid) == 0
                 doc = json.loads(_rpc(p, 3, "tools/call", {"name": "doctor", "arguments": {}})["result"]["content"][0]["text"])
                 sdir = Path(doc["private_dir"])
