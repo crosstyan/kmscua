@@ -5,6 +5,7 @@ pub mod handedness;
 #[cfg(feature = "dbus")]
 pub mod layout;
 pub mod private_desktop;
+pub mod private_host;
 pub mod screencopy;
 pub mod session;
 #[cfg(feature = "wayland-keymap")]

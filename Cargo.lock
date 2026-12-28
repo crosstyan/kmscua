@@ -1276,6 +1276,7 @@ dependencies = [
  "kmscua",
  "kmscua-buildinfo",
  "kmscua-pixels",
+ "libc",
  "log",
  "memmap2",
  "rustix",

@@ -631,15 +631,7 @@ impl PrivateDesktop {
 
     fn grab(&self, region: Option<Rect>, cursor: bool) -> Result<Shot<memmap2::MmapMut>> {
         let start = Instant::now();
-        let Frame { mut pixels, bgra, region: r } = self.capture(region, cursor)?;
-        for p in pixels.chunks_exact_mut(4) {
-            if bgra {
-                p.swap(0, 2);
-            }
-            p[3] = 255;
-        }
-        let rgba = image::ImageBuffer::from_raw(r.width, r.height, pixels).context("invalid SHM geometry")?;
-        Ok(Shot { rgba, origin: (r.x, r.y), cursor: None, grab_ms: start.elapsed().as_secs_f32() * 1000.0 })
+        self.capture(region, cursor)?.into_shot(start)
     }
 
     fn screenshot(
