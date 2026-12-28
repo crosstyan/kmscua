@@ -365,7 +365,19 @@ def check_memory_scope_live(base_env: dict[str, str], has_swap_zero: bool) -> No
         assert cg_dir is not None and not cg_dir.exists()
         assert scope_unit is not None
         _assert_no_cua_scope(scope_unit)
-    print("Passed: live --memory-max unified SEQPACKET scope, control run join and zero leftover scope")
+
+    # Also verify foreground `-- PROGRAM` under `--memory-max` (path-based SEQPACKET relay, no FDs >= 3 passed!)
+    with tempfile.TemporaryDirectory() as sdir2:
+        prog_out = subprocess.check_output(
+            [HERE / "start", sdir2, "--size", "640x480", "--memory-max", "512M", "--",
+             sys.executable, "-c", "import os, pathlib; print(os.environ['KMSCUA_APP_ID']); print(pathlib.Path('/proc/self/cgroup').read_text().strip()); print(len(list(pathlib.Path(os.environ['XDG_RUNTIME_DIR']).glob('.relay-*.sock'))))"],
+            env=base_env, text=True, timeout=20,
+        ).splitlines()
+        prog_unit = f"cua-{prog_out[0].strip()}.scope"
+        assert prog_out[1].strip().endswith(f"/{prog_unit}"), prog_out
+        assert prog_out[2].strip() == "0", f"relay socket lingered in runtime_dir: {prog_out}"
+        _assert_no_cua_scope(prog_unit)
+    print("Passed: live --memory-max unified SEQPACKET scope (idle + -- PROGRAM), control run join and zero leftover scope")
 
 
 def check_lazy_session_live(base_env: dict[str, str], xwayland: bool, tablet: bool, can_auto: bool, can_cap: bool, has_swap_zero: bool) -> None:

@@ -175,8 +175,9 @@ publish_install() {
 
     systemctl daemon-reload
     systemctl enable --now cuad.service
-    case " $(id -nG "$_usr") " in
-        *" kmscua "*) ;;
+    _kmscua_gid="$(getent group kmscua | cut -d: -f3)"
+    case " $(id -G "$_usr") " in
+        *" $_kmscua_gid "*) ;;
         *) usermod -aG kmscua "$_usr" ;;
     esac
 }

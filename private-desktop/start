@@ -85,6 +85,7 @@ from pdlib.scope import (
     SCOPE_BOOT_ENV,
     build_ready_line,
     can_use_auto_lazy_scope,
+    connect_pinned_seqpacket_relay,
     receive_relay_handles,
     send_seqpacket_interruptible,
     strip_memory_args,
@@ -208,8 +209,9 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
     inner_relay_sock: socket.socket | None = None
     if is_relay_inner:
         assert scope_boot is not None
-        rfd_num = int(scope_boot["relay_fd"])
-        if rfd_num == 0:
+        if "relay_path" in scope_boot:
+            inner_relay_sock = connect_pinned_seqpacket_relay(Path(scope_boot["relay_path"]), scope_boot["relay_id"])
+        else:
             dup0 = os.dup(0)
             os.set_inheritable(dup0, False)
             dn = os.open(os.devnull, os.O_RDONLY)
@@ -221,9 +223,6 @@ def _main_with_latch(latch: SignalLatch, *, register_eof_monitor=None) -> int:
             if args.lazy_session and not isinstance(sys.stderr, SafeStderr):
                 sys.stderr = SafeStderr(sys.stderr)
                 sys.stdout = sys.stderr
-        else:
-            os.set_inheritable(rfd_num, False)
-            inner_relay_sock = socket.socket(fileno=rfd_num)
     elif args.exit_on_stdin_eof:
         try:
             st0 = os.fstat(0)

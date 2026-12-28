@@ -435,7 +435,7 @@ class PinnedSocket:
             raise
 
 
-def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, PinnedSocket]:
+def bind_pinned_socket(owner_dir: OwnedDir, name: str, *, sock_type: int = socket.SOCK_STREAM) -> tuple[socket.socket, PinnedSocket]:
     uid, full_path = os.getuid(), owner_dir.path / name
     check_unix_path(full_path)
     try:
@@ -444,7 +444,7 @@ def bind_pinned_socket(owner_dir: OwnedDir, name: str) -> tuple[socket.socket, P
         pass
     else:
         raise RuntimeError(f"refusing existing entry at {full_path}; choose a fresh session directory")
-    listener = socket.socket(socket.AF_UNIX)
+    listener = socket.socket(socket.AF_UNIX, sock_type)
     keep = bound = False
     pin_fd = -1
     bound_id: tuple[int, int] | None = None

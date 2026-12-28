@@ -166,6 +166,7 @@ class InstallShTests(unittest.TestCase):
         self.assertIn("masked systemd", src)
         self.assertIn("systemctl daemon-reload", src)
         self.assertIn("systemctl enable --now cuad.service", src)
+        self.assertIn("id -G", src)
         self.assertIn("usermod -aG kmscua", src)
         # Validate regex directly against good & bad usernames.
         pat = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\$?$")

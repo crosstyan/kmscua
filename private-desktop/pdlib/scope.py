@@ -356,6 +356,32 @@ def receive_relay_handles(relay_sock: socket.socket, *, token: str, unit: str, l
         raise
 
 
+def connect_pinned_seqpacket_relay(relay_path: Path, expected_id: list[int] | tuple[int, int]) -> socket.socket:
+    """Connect to outer's mode-0600 `SOCK_SEQPACKET` relay socket inside `runtime_dir`."""
+    uid = os.getuid()
+    rt_dir = open_session_dir(relay_path.parent, create=False, lock=False, check_sockets=False)
+    rpin = None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        rpin = open_pinned_socket(rt_dir, relay_path.name)
+        if [rpin.dev, rpin.ino] != list(expected_id):
+            raise RuntimeError("scoped relay socket identity mismatch")
+        sock.settimeout(5.0)
+        sock.connect(str(rpin.path))
+        _, peer_uid, _ = PEERCRED_STRUCT.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEERCRED_STRUCT.size))
+        if peer_uid != uid:
+            raise RuntimeError("scoped relay peer UID mismatch")
+        rpin.require_match("scoped relay socket replaced")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+    finally:
+        if rpin is not None:
+            rpin.close()
+        rt_dir.close()
+
+
 def _terminate_child_bounded(child: subprocess.Popen, *, grace_s: float, kill_wait_s: float) -> bool:
     for fn, wait_s in ((child.terminate, max(0.05, grace_s)), (child.kill, max(0.1, kill_wait_s))):
         if child.poll() is None:
@@ -419,28 +445,54 @@ def supervise_scoped_launch(
 
             app_id, token = new_app_id(), secrets.token_hex(8)
             unit = f"cua-{app_id}.scope"
-            outer_relay, inner_relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            os.set_inheritable(outer_relay.fileno(), False)
-            outer_relay.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
-            outer_relay.setblocking(False)
-            outer_open = True
+            use_stdin = lazy_session or forward_eof
+            outer_relay: socket.socket | None = None
+            inner_relay: socket.socket | None = None
+            relay_listener: socket.socket | None = None
+            relay_pin: PinnedSocket | None = None
+            outer_open = False
 
             def _close_outer() -> None:
-                nonlocal outer_open
-                if outer_open:
-                    outer_open = False
+                nonlocal outer_open, outer_relay
+                outer_open = False
+                if outer_relay is not None:
+                    s, outer_relay = outer_relay, None
                     try:
-                        outer_relay.close()
+                        s.close()
+                    except OSError:
+                        pass
+
+            def _close_listener() -> None:
+                nonlocal relay_listener
+                if relay_listener is not None:
+                    s, relay_listener = relay_listener, None
+                    try:
+                        s.close()
                     except OSError:
                         pass
 
             resources.callback(_close_outer)
-            use_stdin = lazy_session or forward_eof
-            boot_payload = json.dumps(
-                {"mode": "relay", "id": app_id, "unit": unit, "max_bytes": max_bytes, "swap_bytes": swap_bytes,
-                 "token": token, "relay_fd": 0 if use_stdin else inner_relay.fileno(), "arm_eof": use_stdin, "send_ready": lazy_session},
-                separators=(",", ":"),
-            )
+            resources.callback(_close_listener)
+            boot_meta: dict[str, object] = {
+                "mode": "relay", "id": app_id, "unit": unit, "max_bytes": max_bytes, "swap_bytes": swap_bytes,
+                "token": token, "arm_eof": use_stdin, "send_ready": lazy_session,
+            }
+            if use_stdin:
+                outer_relay, inner_relay = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                os.set_inheritable(outer_relay.fileno(), False)
+                outer_relay.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
+                outer_relay.setblocking(False)
+                outer_open = True
+                boot_meta["relay_fd"] = 0
+            else:
+                relay_listener, relay_pin = bind_pinned_socket(runtime_dir, f".relay-{token}.sock", sock_type=socket.SOCK_SEQPACKET)
+                resources.callback(fs_tracker.track, "relay.sock", relay_pin.unlink_if_same)
+                relay_listener.listen(1)
+                relay_listener.setblocking(False)
+                boot_meta["relay_path"] = str(relay_pin.path)
+                boot_meta["relay_id"] = [relay_pin.dev, relay_pin.ino]
+
+            boot_payload = json.dumps(boot_meta, separators=(",", ":"))
             cmd = [
                 systemd_run, "--user", "--no-ask-password", "--quiet", "--scope", "--collect",
                 f"--unit={unit}", "--description=kmscua private desktop",
@@ -452,11 +504,13 @@ def supervise_scoped_launch(
             child_env = dict(os.environ, **{SCOPE_BOOT_ENV: boot_payload})
             try:
                 if use_stdin:
+                    assert inner_relay is not None
                     child = subprocess.Popen(cmd, env=child_env, stdin=inner_relay.fileno(), stdout=2 if lazy_session else None, stderr=2 if lazy_session else None, close_fds=True)
                 else:
-                    child = subprocess.Popen(cmd, env=child_env, pass_fds=(inner_relay.fileno(),), close_fds=True)
+                    child = subprocess.Popen(cmd, env=child_env, close_fds=True)
             finally:
-                inner_relay.close()
+                if inner_relay is not None:
+                    inner_relay.close()
 
             verified_unit: str | None = None
             verified_cg_dir: Path | None = None
@@ -502,16 +556,17 @@ def supervise_scoped_launch(
                     if phase_dl is not None and now >= phase_dl:
                         raise RuntimeError(timeout_msg or "scoped phase timed out")
                     wait_s = 0.05 if phase_dl is None else min(0.05, max(0.005, phase_dl - now))
-                    rlist = [latch.wake_fd] + ([outer_relay] if outer_open else [])
+                    watch_sock = relay_listener if relay_listener is not None else (outer_relay if outer_open else None)
+                    rlist = [latch.wake_fd] + ([watch_sock] if watch_sock is not None else [])
                     readable, _, _ = select.select(rlist, [], [], wait_s)
                     if latch.wake_fd in readable:
                         latch.drain_wake()
                     _sync_stop(stop_budget)
-                    if shutdown_dl is None and outer_open and outer_relay in readable:
-                        return "relay", 0
+                    if shutdown_dl is None and watch_sock is not None and watch_sock in readable:
+                        return ("accept" if watch_sock is relay_listener else "relay"), 0
 
             try:
-                # Phase 1: Receive & verify hello + SO_PASSCRED + cgroup limits, then transfer sockets.
+                # Phase 1: Accept (if path relay), verify hello + SO_PASSCRED + cgroup limits, transfer sockets.
                 ack_dl = time.monotonic() + 5.0
                 while True:
                     ev, val = _wait_event(ack_dl, min(1.5, shutdown_budget_s), "timed out waiting for scoped relay handshake")
@@ -521,6 +576,21 @@ def supervise_scoped_launch(
                         if latch.stopping() or not lazy_session:
                             return _child_rc(val)
                         raise RuntimeError(f"scoped inner launcher exited ({val}) before relay verification")
+                    if ev == "accept":
+                        assert relay_listener is not None
+                        try:
+                            conn, _ = relay_listener.accept()
+                        except BlockingIOError:
+                            continue
+                        os.set_inheritable(conn.fileno(), False)
+                        conn.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
+                        conn.setblocking(False)
+                        outer_relay, outer_open = conn, True
+                        _close_listener()
+                        if relay_pin is not None:
+                            relay_pin.unlink_if_same()
+                        continue
+                    assert outer_relay is not None
                     try:
                         msg, ancdata, flags, _ = outer_relay.recvmsg(4096, socket.CMSG_SPACE(PEERCRED_STRUCT.size))
                     except BlockingIOError:
@@ -627,6 +697,7 @@ def supervise_scoped_launch(
                         raise RuntimeError("unexpected post-ready message on scoped relay")
             finally:
                 _close_ready()
+                _close_listener()
                 _close_outer()
                 cleanup_dl = time.monotonic() + 4.5
                 stage_err: BaseException | None = None

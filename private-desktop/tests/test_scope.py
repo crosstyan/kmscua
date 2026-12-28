@@ -20,9 +20,12 @@ if str(PD_DIR) not in sys.path:
 from pdlib.paths import bind_pinned_socket, open_session_dir
 from pdlib.procs import SysEnv
 from pdlib.scope import (
+    SCM_CREDENTIALS,
     SCM_RIGHTS,
+    SO_PASSCRED,
     build_ready_line,
     cleanup_verified_scope,
+    connect_pinned_seqpacket_relay,
     join_verified_scope,
     receive_relay_handles,
     scope_is_empty,
@@ -145,6 +148,44 @@ class ScopeAndServerTests(unittest.TestCase):
             self.assertEqual(validate_inner_ready_line(ready, session_dir=sdir, control_pin=cp, width=640, height=480, tablet=False, xwayland=True), ready)
             for obj in got:
                 obj.close()
+
+            # Path-based listening SEQPACKET relay (required on systemd 249 / Ubuntu 22.04 where FDs >= 3 are closed).
+            rl, rpin = bind_pinned_socket(rt, ".relay-test.sock", sock_type=socket.SOCK_SEQPACKET)
+            rl.listen(1)
+            try:
+                def path_responder() -> None:
+                    conn, _ = rl.accept()
+                    with conn:
+                        conn.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
+                        msg, anc, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(12))
+                        self.assertEqual(json.loads(msg)["token"], "tok_path_1234567")
+                        self.assertTrue(any(cl == socket.SOL_SOCKET and ct == SCM_CREDENTIALS for cl, ct, _ in anc))
+                        ack = json.dumps(
+                            {
+                                "type": "ack", "dir": str(sdir.path), "dir_id": [sdir.dev, sdir.ino],
+                                "control_id": [cp.dev, cp.ino], "preview_id": [pp.dev, pp.ino],
+                                "runtime": str(rt.path), "runtime_id": [rt.dev, rt.ino],
+                                "home": str(home.path), "home_id": [home.dev, home.ino],
+                            }
+                        ).encode()
+                        conn.sendmsg([ack], [(socket.SOL_SOCKET, SCM_RIGHTS, array.array("i", [cs.fileno(), ps.fileno()]))])
+
+                tp = threading.Thread(target=path_responder, daemon=True)
+                tp.start()
+                inner_path_sock = connect_pinned_seqpacket_relay(rpin.path, [rpin.dev, rpin.ino])
+                try:
+                    got_p = receive_relay_handles(inner_path_sock, token="tok_path_1234567", unit="cua-p.scope", latch=latch)
+                finally:
+                    inner_path_sock.close()
+                tp.join(timeout=2.0)
+                self.assertEqual(got_p[0].path, sdir.path)
+                for obj in got_p:
+                    obj.close()
+                self.assertTrue(rpin.unlink_if_same())
+                self.assertFalse(rpin.path.exists())
+            finally:
+                rl.close()
+                rpin.close()
 
             # Invalid FD count closes received FD without leaking!
             o2, i2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
