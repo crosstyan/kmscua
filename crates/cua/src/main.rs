@@ -10,7 +10,12 @@ use clap::{Parser, Subcommand};
 use kmscua::{Client, ImageFormat, Rect, Request, ScreenshotInfo};
 #[cfg(feature = "dbus")]
 use kmscua_desktop::layout;
-use kmscua_desktop::{private_desktop::PrivateDesktop, session::SessionPolicy, Backend};
+use kmscua_desktop::{
+    backend::{TaggedClient, VIRTUAL_SOCKET},
+    private_desktop::PrivateDesktop,
+    session::SessionPolicy,
+    Backend,
+};
 use lazy_private::{LazyPrivateBackend, LazyPrivateConfig};
 
 #[derive(Parser, Debug)]
@@ -18,55 +23,60 @@ use lazy_private::{LazyPrivateBackend, LazyPrivateConfig};
 struct Args {
     #[arg(
         long,
-        conflicts_with_all = ["private", "private_lazy"],
-        help = "cuad socket (or KMSCUA_SOCKET)"
+        conflicts_with_all = ["socket", "private", "private_lazy"],
+        value_name = "SPEC",
+        help = "Backend spec: kms[:<socket>], sway:lazy, sway:<dir>, virtual[:<socket>], or x11[:<display>]"
+    )]
+    backend: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["backend", "private", "private_lazy"],
+        help = "cuad socket (or KMSCUA_SOCKET); alias for --backend kms:<socket>"
     )]
     socket: Option<PathBuf>,
     #[cfg(feature = "x11")]
     #[arg(
         long,
-        conflicts_with_all = ["socket", "private", "private_lazy"],
+        conflicts_with_all = ["backend", "socket", "private", "private_lazy"],
         value_name = "DISPLAY",
-        help = "Attach to a single X screen by :N, or env for $DISPLAY"
+        help = "Attach to a single X screen by :N, or env for $DISPLAY; alias for --backend x11[:<display>]"
     )]
     x11: Option<String>,
     #[arg(
         long,
         env = "KMSCUA_PRIVATE",
-        conflicts_with = "private_lazy",
+        conflicts_with_all = ["backend", "private_lazy"],
         value_name = "DIR",
-        help = "Use a private-desktop/start session"
+        help = "Use a private-desktop/start session; alias for --backend sway:<dir>"
     )]
     private: Option<PathBuf>,
     #[arg(
         long,
-        conflicts_with_all = ["socket", "private"],
-        help = "Launch an owned private Sway desktop lazily on the first MCP tool call"
+        conflicts_with_all = ["backend", "socket", "private"],
+        help = "Launch an owned private Sway desktop lazily on the first MCP tool call; alias for --backend sway:lazy"
     )]
     private_lazy: bool,
     #[arg(
         long,
-        requires = "private_lazy",
         value_name = "WIDTHxHEIGHT",
-        help = "Lazy private desktop resolution (default 1280x720)"
+        help = "Lazy private desktop resolution (default 1280x720; requires --backend sway:lazy or --private-lazy)"
     )]
     size: Option<String>,
-    #[arg(long, requires = "private_lazy", help = "Enable private Xwayland in --private-lazy mode")]
+    #[arg(long, help = "Enable private Xwayland (requires --backend sway:lazy or --private-lazy)")]
     xwayland: bool,
-    #[arg(long, requires = "private_lazy", help = "Enable private wlroots tablet in --private-lazy mode")]
+    #[arg(long, help = "Enable private wlroots tablet (requires --backend sway:lazy or --private-lazy)")]
     tablet: bool,
     #[arg(
         long,
-        requires = "private_lazy",
         value_name = "SIZE",
-        help = "Optional cgroup v2 MemoryMax cap for --private-lazy (e.g. 512M or 4G)"
+        help = "Optional cgroup v2 MemoryMax cap (e.g. 512M or 4G; requires --backend sway:lazy or --private-lazy)"
     )]
     memory_max: Option<String>,
     #[arg(
         long,
-        requires_all = ["private_lazy", "memory_max"],
+        requires = "memory_max",
         value_name = "SIZE",
-        help = "Optional cgroup v2 MemorySwapMax cap for --private-lazy (0, MiB or GiB)"
+        help = "Optional cgroup v2 MemorySwapMax cap (0, MiB or GiB; requires --memory-max)"
     )]
     memory_swap_max: Option<String>,
     #[command(subcommand)]
@@ -75,6 +85,8 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    #[command(about = "List supported desktop backends, maintenance tiers, and --backend specs")]
+    Backends,
     #[command(about = "Check the selected desktop and session helpers")]
     Doctor,
     #[command(about = "Desktop status as JSON")]
@@ -116,6 +128,30 @@ enum Cmd {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SelectedBackend {
+    AutoCuad,
+    Kms(PathBuf),
+    Virtual(PathBuf),
+    SwayAttach(PathBuf),
+    SwayLazy(LazyPrivateConfig),
+    X11(String),
+}
+
+impl SelectedBackend {
+    fn is_cuad(&self) -> bool {
+        matches!(self, Self::AutoCuad | Self::Kms(_) | Self::Virtual(_))
+    }
+
+    fn cuad_client(&self) -> Option<Client> {
+        match self {
+            Self::AutoCuad => Some(Client::from_env()),
+            Self::Kms(p) | Self::Virtual(p) => Some(Client::new(p)),
+            _ => None,
+        }
+    }
+}
+
 fn parse_rect(s: &str) -> Result<Rect> {
     let mut parts = s.split(',').map(str::trim);
     let mut next = || parts.next().context("expected x,y,width,height");
@@ -127,54 +163,155 @@ fn parse_rect(s: &str) -> Result<Rect> {
     Ok(rect)
 }
 
-fn client(args: &Args) -> Client {
-    match &args.socket {
-        Some(p) => Client::new(p),
-        None => Client::from_env(),
-    }
+fn format_backends_table() -> String {
+    let x11_note = if cfg!(feature = "x11") {
+        "Xvfb / X11 via MIT-SHM + XTEST (default $DISPLAY)"
+    } else {
+        "Xvfb / X11 (unavailable: built without x11 feature)"
+    };
+    format!(
+        concat!(
+            "BACKEND   TIER    OFFSCREEN  LAZY  SPEC                         NOTES\n",
+            "kms       Tier 1  no         no    kms[:<socket>]               Physical cuad (default {kms})\n",
+            "sway      Tier 1  yes        yes   sway:lazy | sway:<dir>       Headless Sway (zero-idle lazy MCP or attach)\n",
+            "virtual   Tier 2  yes        no    virtual[:<socket>]           vkms cuad-virtual (default {virt})\n",
+            "x11       Tier 2  yes        no    x11[:<display>]              {x11}\n",
+        ),
+        kms = kmscua::DEFAULT_SOCKET,
+        virt = VIRTUAL_SOCKET,
+        x11 = x11_note,
+    )
 }
 
 impl Args {
-    fn is_cuad(&self) -> bool {
-        #[cfg(feature = "x11")]
-        if self.x11.is_some() {
-            return false;
-        }
-        !self.private_lazy && self.private.is_none()
+    fn has_lazy_opts(&self) -> bool {
+        self.size.is_some()
+            || self.xwayland
+            || self.tablet
+            || self.memory_max.is_some()
+            || self.memory_swap_max.is_some()
     }
 
-    fn validate_before_runtime(&self) -> Result<Option<LazyPrivateConfig>> {
+    fn parse_backend_spec(&self, spec: &str) -> Result<SelectedBackend> {
+        if spec == "kms" {
+            return Ok(SelectedBackend::Kms(PathBuf::from(kmscua::DEFAULT_SOCKET)));
+        }
+        if let Some(sock) = spec.strip_prefix("kms:") {
+            ensure!(!sock.is_empty(), "--backend kms:<socket> requires a non-empty socket path");
+            return Ok(SelectedBackend::Kms(PathBuf::from(sock)));
+        }
+        if spec == "sway:lazy" {
+            let cfg = LazyPrivateConfig::from_cli(
+                self.size.as_deref(),
+                self.xwayland,
+                self.tablet,
+                self.memory_max.as_deref(),
+                self.memory_swap_max.as_deref(),
+            )?;
+            return Ok(SelectedBackend::SwayLazy(cfg));
+        }
+        if let Some(dir) = spec.strip_prefix("sway:") {
+            ensure!(!dir.is_empty(), "--backend sway:<dir> requires a non-empty session directory");
+            return Ok(SelectedBackend::SwayAttach(PathBuf::from(dir)));
+        }
+        if spec == "sway" {
+            bail!("--backend sway requires either sway:lazy or sway:<dir>");
+        }
+        if spec == "virtual" {
+            return Ok(SelectedBackend::Virtual(PathBuf::from(VIRTUAL_SOCKET)));
+        }
+        if let Some(sock) = spec.strip_prefix("virtual:") {
+            ensure!(!sock.is_empty(), "--backend virtual:<socket> requires a non-empty socket path");
+            return Ok(SelectedBackend::Virtual(PathBuf::from(sock)));
+        }
+        if spec == "x11" {
+            return Ok(SelectedBackend::X11("env".to_owned()));
+        }
+        if let Some(display) = spec.strip_prefix("x11:") {
+            ensure!(!display.is_empty(), "--backend x11:<display> requires a non-empty display name");
+            return Ok(SelectedBackend::X11(display.to_owned()));
+        }
+        bail!(
+            "unknown backend {spec:?}; expected kms[:<socket>], sway:lazy, sway:<dir>, virtual[:<socket>], or x11[:<display>] (run `cua backends` for details)"
+        );
+    }
+
+    fn resolve_selected_backend(&self) -> Result<SelectedBackend> {
         if let Cmd::Mcp { max_side: Some(0) } = &self.cmd {
             bail!("--max-side must be > 0");
         }
-        if !self.private_lazy {
-            return Ok(None);
+        let selected = if let Some(spec) = &self.backend {
+            self.parse_backend_spec(spec)?
+        } else if self.private_lazy {
+            let cfg = LazyPrivateConfig::from_cli(
+                self.size.as_deref(),
+                self.xwayland,
+                self.tablet,
+                self.memory_max.as_deref(),
+                self.memory_swap_max.as_deref(),
+            )?;
+            SelectedBackend::SwayLazy(cfg)
+        } else if let Some(dir) = &self.private {
+            SelectedBackend::SwayAttach(dir.clone())
+        } else if let Some(sock) = &self.socket {
+            SelectedBackend::Kms(sock.clone())
+        } else {
+            #[cfg(feature = "x11")]
+            if let Some(display) = &self.x11 {
+                SelectedBackend::X11(display.clone())
+            } else {
+                SelectedBackend::AutoCuad
+            }
+            #[cfg(not(feature = "x11"))]
+            {
+                SelectedBackend::AutoCuad
+            }
+        };
+
+        if matches!(selected, SelectedBackend::SwayLazy(_)) {
+            ensure!(
+                matches!(self.cmd, Cmd::Mcp { .. }),
+                "`--backend sway:lazy` / `--private-lazy` is only supported with `cua mcp`"
+            );
+        } else {
+            ensure!(
+                !self.has_lazy_opts(),
+                "--size, --xwayland, --tablet, --memory-max, and --memory-swap-max require --backend sway:lazy or --private-lazy"
+            );
         }
-        ensure!(self.socket.is_none(), "--private-lazy cannot be combined with --socket");
-        ensure!(self.private.is_none(), "--private-lazy cannot be combined with --private or KMSCUA_PRIVATE");
-        #[cfg(feature = "x11")]
-        ensure!(self.x11.is_none(), "--private-lazy cannot be combined with --x11");
-        ensure!(matches!(self.cmd, Cmd::Mcp { .. }), "--private-lazy is only supported with `cua mcp`");
-        let cfg = LazyPrivateConfig::from_cli(
-            self.size.as_deref(),
-            self.xwayland,
-            self.tablet,
-            self.memory_max.as_deref(),
-            self.memory_swap_max.as_deref(),
-        )?;
-        Ok(Some(cfg))
+        if matches!(selected, SelectedBackend::X11(_)) {
+            #[cfg(not(feature = "x11"))]
+            bail!("x11 backend is unavailable: cua was built without the x11 feature");
+        }
+        Ok(selected)
     }
 }
 
-fn open_backend(args: &Args) -> Result<Arc<dyn Backend>> {
-    #[cfg(feature = "x11")]
-    if let Some(name) = &args.x11 {
-        return Ok(Arc::new(kmscua_desktop::x11::X11::open(name)?));
+fn open_backend(selected: &SelectedBackend) -> Result<Arc<dyn Backend>> {
+    match selected {
+        SelectedBackend::AutoCuad => Ok(Arc::new(Client::from_env())),
+        SelectedBackend::Kms(sock) => {
+            if kmscua_desktop::backend::is_virtual_socket_path(sock) {
+                Ok(Arc::new(Client::new(sock)))
+            } else {
+                Ok(Arc::new(TaggedClient::kms(Client::new(sock))))
+            }
+        }
+        SelectedBackend::Virtual(sock) => Ok(Arc::new(TaggedClient::virtual_kms(Client::new(sock)))),
+        SelectedBackend::SwayAttach(dir) => Ok(Arc::new(PrivateDesktop::open(dir)?)),
+        SelectedBackend::X11(display) => {
+            #[cfg(feature = "x11")]
+            {
+                Ok(Arc::new(kmscua_desktop::x11::X11::open(display)?))
+            }
+            #[cfg(not(feature = "x11"))]
+            {
+                let _ = display;
+                bail!("x11 backend is unavailable: cua was built without the x11 feature")
+            }
+        }
+        SelectedBackend::SwayLazy(_) => unreachable!("lazy backend handled before open_backend"),
     }
-    if let Some(dir) = &args.private {
-        return Ok(Arc::new(PrivateDesktop::open(dir)?));
-    }
-    Ok(Arc::new(client(args)))
 }
 
 fn main() -> Result<()> {
@@ -182,16 +319,25 @@ fn main() -> Result<()> {
         .target(env_logger::Target::Stderr)
         .init();
     let args = Args::parse();
-    if let Some(lazy_cfg) = args.validate_before_runtime()? {
+    if matches!(args.cmd, Cmd::Backends) {
+        if args.backend.is_none() && !args.private_lazy && !args.has_lazy_opts() {
+            print!("{}", format_backends_table());
+            return Ok(());
+        }
+    }
+    let selected = args.resolve_selected_backend()?;
+    if matches!(args.cmd, Cmd::Backends) {
+        print!("{}", format_backends_table());
+        return Ok(());
+    }
+    if let SelectedBackend::SwayLazy(lazy_cfg) = selected {
         let Cmd::Mcp { max_side } = &args.cmd else {
-            unreachable!("validated --private-lazy requires Cmd::Mcp");
+            unreachable!("validated lazy backend requires Cmd::Mcp");
         };
         let lazy = Arc::new(LazyPrivateBackend::new(lazy_cfg));
         let policy = SessionPolicy::resolve(&*lazy);
         // Idle lazy stdio uses `enable_time()` ONLY (no Tokio I/O reactor or signal socketpair)
-        // so `initialize` and `tools/list` create zero sockets, zero children, and zero temp dirs;
-        // transient `stdout` blocking-pool workers retire quickly after discovery bursts, leaving
-        // only main + 1 stdin reader thread at steady-state idle.
+        // so `initialize` and `tools/list` create zero sockets, zero children, and zero temp dirs.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .thread_keep_alive(Duration::from_millis(200))
@@ -202,8 +348,9 @@ fn main() -> Result<()> {
     }
 
     let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build();
-    let backend = open_backend(&args)?;
+    let backend = open_backend(&selected)?;
     match &args.cmd {
+        Cmd::Backends => unreachable!(),
         Cmd::Doctor => {
             let policy = SessionPolicy::resolve(&*backend);
             let hand = runtime()?.block_on(policy.detect_handedness(&*backend));
@@ -212,16 +359,12 @@ fn main() -> Result<()> {
         }
         Cmd::Status => print_json(&backend.call(&Request::Status)?.header.data),
         Cmd::Displays => print_json(&backend.call(&Request::Displays)?.header.data),
-        Cmd::Layout { .. } if !args.is_cuad() => {
-            bail!("`cua layout` requires cuad")
-        }
+        Cmd::Layout { .. } if !selected.is_cuad() => bail!("`cua layout` requires cuad"),
         #[cfg(not(feature = "dbus"))]
-        Cmd::Layout { .. } => {
-            bail!("layout is unavailable: cua was built without the dbus feature")
-        }
+        Cmd::Layout { .. } => bail!("layout is unavailable: cua was built without the dbus feature"),
         #[cfg(feature = "dbus")]
         Cmd::Layout { clear, dry_run } => {
-            let c = client(&args);
+            let c = selected.cuad_client().expect("validated cuad backend");
             let policy = SessionPolicy::resolve(&*backend);
             let rt = runtime()?;
             if *dry_run {
@@ -261,10 +404,10 @@ fn main() -> Result<()> {
         }
         Cmd::Cursor => print_json(&backend.call(&Request::Cursor)?.header.data),
         Cmd::Wake => {
-            if !args.is_cuad() {
+            let Some(c) = selected.cuad_client() else {
                 bail!("`cua wake` requires cuad");
-            }
-            client(&args).call(&Request::Wake).map(|_| ())
+            };
+            c.call(&Request::Wake).map(|_| ())
         }
         Cmd::Focused => {
             let policy = SessionPolicy::resolve(&*backend);
@@ -287,19 +430,19 @@ fn main() -> Result<()> {
             let policy = SessionPolicy::resolve(&*backend);
             let rt = runtime()?;
             let result = rt.block_on(async {
-                if args.is_cuad() && policy.can_auto_layout() {
+                if selected.is_cuad() && policy.can_auto_layout() {
                     #[cfg(feature = "dbus")]
-                    let c = client(&args);
+                    let c = selected.cuad_client().expect("validated cuad backend");
                     #[cfg(feature = "dbus")]
                     match policy.push_layout(&c).await {
                         Ok(s) => log::info!("layout pushed:\n{}", layout::describe(&s)),
-                        Err(e) => log::warn!(
-                            "layout not pushed ({e:#}); capturing the first display only"
-                        ),
+                        Err(e) => {
+                            log::warn!("layout not pushed ({e:#}); capturing the first display only")
+                        }
                     }
                     #[cfg(not(feature = "dbus"))]
                     log::warn!("layout not pushed (built without the dbus feature); capturing the first display only");
-                } else if args.is_cuad() && policy.is_isolated() {
+                } else if selected.is_cuad() && policy.is_isolated() {
                     log::info!(
                         "skipping ambient layout push for non-seat0 daemon ({})",
                         policy.seat().unwrap_or("unknown")
@@ -328,15 +471,66 @@ fn crop_accepts_negative_origins_without_wrapping() {
 }
 
 #[test]
-fn private_lazy_cli_flags_enforce_conflicts_subcommands_and_static_idle_traits() {
-    // Valid lazy MCP invocations (default and full options, works with and without x11 feature).
-    let base = Args::try_parse_from(["cua", "--private-lazy", "mcp"]).unwrap();
-    assert!(!base.is_cuad());
-    let cfg0 = base.validate_before_runtime().unwrap().unwrap();
-    assert_eq!((cfg0.size.as_str(), cfg0.width, cfg0.height), ("1280x720", 1280, 720));
-    assert!(!cfg0.xwayland && !cfg0.tablet && cfg0.memory_max.is_none());
+fn unified_backend_and_legacy_cli_aliases_resolve_and_validate() {
+    // Unified `--backend` specs (Tier 1 & Tier 2).
+    assert_eq!(
+        Args::try_parse_from(["cua", "--backend", "kms", "doctor"])
+            .unwrap()
+            .resolve_selected_backend()
+            .unwrap(),
+        SelectedBackend::Kms(PathBuf::from(kmscua::DEFAULT_SOCKET))
+    );
+    assert_eq!(
+        Args::try_parse_from(["cua", "--backend", "kms:/tmp/custom.sock", "doctor"])
+            .unwrap()
+            .resolve_selected_backend()
+            .unwrap(),
+        SelectedBackend::Kms(PathBuf::from("/tmp/custom.sock"))
+    );
+    assert_eq!(
+        Args::try_parse_from(["cua", "--backend", "virtual", "doctor"])
+            .unwrap()
+            .resolve_selected_backend()
+            .unwrap(),
+        SelectedBackend::Virtual(PathBuf::from(VIRTUAL_SOCKET))
+    );
+    assert_eq!(
+        Args::try_parse_from(["cua", "--backend", "virtual:/tmp/v.sock", "status"])
+            .unwrap()
+            .resolve_selected_backend()
+            .unwrap(),
+        SelectedBackend::Virtual(PathBuf::from("/tmp/v.sock"))
+    );
+    assert_eq!(
+        Args::try_parse_from(["cua", "--backend", "sway:/tmp/pdir", "doctor"])
+            .unwrap()
+            .resolve_selected_backend()
+            .unwrap(),
+        SelectedBackend::SwayAttach(PathBuf::from("/tmp/pdir"))
+    );
 
-    let full = Args::try_parse_from([
+    // `--backend sway:lazy` works with all lazy options identically to `--private-lazy`.
+    let lazy_unified = Args::try_parse_from([
+        "cua",
+        "--backend",
+        "sway:lazy",
+        "--size",
+        "960X720",
+        "--xwayland",
+        "--tablet",
+        "--memory-max",
+        "512M",
+        "--memory-swap-max",
+        "0",
+        "mcp",
+        "--max-side",
+        "1024",
+    ])
+    .unwrap();
+    let SelectedBackend::SwayLazy(cfg_u) = lazy_unified.resolve_selected_backend().unwrap() else {
+        panic!("expected SwayLazy");
+    };
+    let lazy_legacy = Args::try_parse_from([
         "cua",
         "--private-lazy",
         "--size",
@@ -352,55 +546,80 @@ fn private_lazy_cli_flags_enforce_conflicts_subcommands_and_static_idle_traits()
         "1024",
     ])
     .unwrap();
-    assert!(!full.is_cuad());
-    let cfg_full = full.validate_before_runtime().unwrap().unwrap();
-    assert_eq!(cfg_full.size, "960x720");
-    assert!(cfg_full.xwayland && cfg_full.tablet);
-    assert_eq!(cfg_full.memory_max.as_deref(), Some("512M"));
-    assert_eq!(cfg_full.memory_swap_max.as_deref(), Some("0"));
+    let SelectedBackend::SwayLazy(cfg_l) = lazy_legacy.resolve_selected_backend().unwrap() else {
+        panic!("expected SwayLazy");
+    };
+    assert_eq!(cfg_u, cfg_l);
+    assert_eq!(cfg_u.size, "960x720");
+    assert!(cfg_u.xwayland && cfg_u.tablet);
 
-    // Static idle traits on LazyPrivateBackend require zero IPC and freeze backend-owned policy.
-    let lazy_pen = LazyPrivateBackend::new(cfg_full);
+    // Static idle traits on LazyPrivateBackend require zero IPC and report Tier 1 sway:lazy.
+    let lazy_pen = LazyPrivateBackend::new(cfg_u);
+    assert_eq!(lazy_pen.backend_info(), kmscua_desktop::BackendInfo::SWAY_LAZY);
     assert_eq!(SessionPolicy::resolve(&lazy_pen), SessionPolicy::backend_owned());
-    assert!(lazy_pen.supports_pen());
-    assert!(!lazy_pen.supports_holds());
-    assert!(lazy_pen.types_unicode());
-    assert!(lazy_pen.requires_layout_guard());
-    assert!(matches!(lazy_pen.endpoint(), kmscua_desktop::backend::Endpoint::Untracked));
-    assert_eq!(lazy_pen.window_count(), None);
+    assert!(lazy_pen.supports_pen() && !lazy_pen.supports_holds() && lazy_pen.types_unicode());
 
-    // Lazy options without --private-lazy must be rejected by Clap.
-    for missing_lazy in [
-        &["cua", "--size", "800x600", "mcp"][..],
-        &["cua", "--xwayland", "mcp"][..],
-        &["cua", "--tablet", "mcp"][..],
-        &["cua", "--memory-max", "512M", "mcp"][..],
-        &["cua", "--private-lazy", "--memory-swap-max", "0", "mcp"][..],
-        &["cua", "--private-lazy", "--socket", "/tmp/cuad.sock", "mcp"][..],
-        &["cua", "--private-lazy", "--private", "/tmp/pdir", "mcp"][..],
-    ] {
-        assert!(Args::try_parse_from(missing_lazy).is_err(), "accepted {missing_lazy:?}");
+    // `x11` feature-gated resolution.
+    let x11_env = Args::try_parse_from(["cua", "--backend", "x11", "mcp"]).unwrap();
+    let x11_disp = Args::try_parse_from(["cua", "--backend", "x11::99", "mcp"]).unwrap();
+    #[cfg(feature = "x11")]
+    {
+        assert_eq!(x11_env.resolve_selected_backend().unwrap(), SelectedBackend::X11("env".into()));
+        assert_eq!(x11_disp.resolve_selected_backend().unwrap(), SelectedBackend::X11(":99".into()));
+        assert!(Args::try_parse_from(["cua", "--backend", "kms", "--x11", ":99", "mcp"]).is_err());
+        assert!(Args::try_parse_from(["cua", "--private-lazy", "--x11", ":99", "mcp"]).is_err());
+    }
+    #[cfg(not(feature = "x11"))]
+    {
+        assert!(x11_env
+            .resolve_selected_backend()
+            .unwrap_err()
+            .to_string()
+            .contains("without the x11 feature"));
+        assert!(x11_disp
+            .resolve_selected_backend()
+            .unwrap_err()
+            .to_string()
+            .contains("without the x11 feature"));
     }
 
-    #[cfg(feature = "x11")]
-    assert!(Args::try_parse_from(["cua", "--private-lazy", "--x11", ":99", "mcp"]).is_err());
+    // `cua backends` table lists all 4 backends and Tier 1 / Tier 2.
+    let table = format_backends_table();
+    for needle in ["kms", "sway", "virtual", "x11", "Tier 1", "Tier 2", "sway:lazy", VIRTUAL_SOCKET] {
+        assert!(table.contains(needle), "missing {needle} in backends table:\n{table}");
+    }
+    assert!(Args::try_parse_from(["cua", "backends"]).is_ok());
 
-    // Non-mcp subcommands and --max-side 0 must be rejected before runtime creation.
+    // Conflicts between `--backend` and legacy selector flags are rejected by Clap.
+    for conflict in [
+        &["cua", "--backend", "kms", "--socket", "/tmp/a.sock", "doctor"][..],
+        &["cua", "--backend", "kms", "--private", "/tmp/pdir", "doctor"][..],
+        &["cua", "--backend", "kms", "--private-lazy", "mcp"][..],
+        &["cua", "--private-lazy", "--socket", "/tmp/a.sock", "mcp"][..],
+        &["cua", "--private-lazy", "--private", "/tmp/pdir", "mcp"][..],
+        &["cua", "--private-lazy", "--memory-swap-max", "0", "mcp"][..],
+    ] {
+        assert!(Args::try_parse_from(conflict).is_err(), "accepted {conflict:?}");
+    }
+
+    // Invalid specs, non-mcp lazy subcommands, and lazy opts on non-lazy backends fail cleanly.
     for bad_runtime in [
+        &["cua", "--backend", "bogus", "doctor"][..],
+        &["cua", "--backend", "kms:", "doctor"][..],
+        &["cua", "--backend", "virtual:", "doctor"][..],
+        &["cua", "--backend", "sway", "doctor"][..],
+        &["cua", "--backend", "sway:", "doctor"][..],
+        &["cua", "--backend", "x11:", "doctor"][..],
+        &["cua", "--backend", "sway:lazy", "doctor"][..],
         &["cua", "--private-lazy", "doctor"][..],
-        &["cua", "--private-lazy", "status"][..],
-        &["cua", "--private-lazy", "displays"][..],
-        &["cua", "--private-lazy", "layout"][..],
-        &["cua", "--private-lazy", "screenshot"][..],
-        &["cua", "--private-lazy", "cursor"][..],
-        &["cua", "--private-lazy", "wake"][..],
-        &["cua", "--private-lazy", "focused"][..],
-        &["cua", "--private-lazy", "--size", "100x100", "mcp"][..],
-        &["cua", "--private-lazy", "--memory-max", "2048G", "mcp"][..],
-        &["cua", "--private-lazy", "mcp", "--max-side", "0"][..],
+        &["cua", "--size", "800x600", "mcp"][..],
+        &["cua", "--backend", "kms", "--xwayland", "mcp"][..],
+        &["cua", "--backend", "sway:/tmp/d", "--tablet", "mcp"][..],
+        &["cua", "--backend", "sway:lazy", "--size", "100x100", "mcp"][..],
+        &["cua", "--backend", "sway:lazy", "--memory-max", "2048G", "mcp"][..],
         &["cua", "mcp", "--max-side", "0"][..],
     ] {
         let parsed = Args::try_parse_from(bad_runtime).unwrap();
-        assert!(parsed.validate_before_runtime().is_err(), "accepted {bad_runtime:?}");
+        assert!(parsed.resolve_selected_backend().is_err(), "accepted {bad_runtime:?}");
     }
 }

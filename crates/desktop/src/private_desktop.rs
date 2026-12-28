@@ -828,13 +828,20 @@ impl Backend for PrivateDesktop {
         self.query_window_count(Duration::from_millis(150)).ok()
     }
 
+    fn backend_info(&self) -> crate::backend::BackendInfo {
+        crate::backend::BackendInfo::SWAY
+    }
+
     fn focused(&self) -> Option<Result<String>> {
         Some(self.focus_json().map(|v| Self::format_focus(&v)))
     }
 
     fn doctor(&self, buttons: Option<Handedness>) -> String {
+        let info = self.backend_info();
         let report = match self.verify_socket().and_then(|()| self.focus_json()) {
             Ok(focus) => json!({
+                "backend": info.id,
+                "tier": info.tier.as_u8(),
                 "client_build": env!("KMSCUA_BUILD"),
                 "private_dir": self.dir.display().to_string(),
                 "daemon": self.status(),
@@ -849,6 +856,8 @@ impl Backend for PrivateDesktop {
             Err(error) => {
                 let detail = format!("{error:#}");
                 json!({
+                    "backend": info.id,
+                    "tier": info.tier.as_u8(),
                     "client_build": env!("KMSCUA_BUILD"),
                     "private_dir": self.dir.display().to_string(),
                     "daemon": null,

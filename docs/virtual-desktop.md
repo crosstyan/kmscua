@@ -1,5 +1,7 @@
 # Virtual KMS
 
+**Maintenance tier:** Tier 2 ([all backends](backends.md)) — supported secondary backend for DRM/uinput verification and LAN-streamable off-screen desktops via `kmscast-lan`.
+
 | Layer | Device or process |
 |---|---|
 | Kernel | `vkms`, virtual DRM card and scanout |
@@ -24,17 +26,17 @@ On Jetson L4T 5.15.148 with the DRM 5.18 backport, use `packaging/virtual/instal
 
 ## Session
 
-Keep the user's `XDG_RUNTIME_DIR`. Set both sockets explicitly for the client and harness.
+Keep the user's `XDG_RUNTIME_DIR`. Use `--backend virtual` (defaults to `/run/kmscua-virtual/cuad/cuad.sock`, reporting `"backend": "virtual", "tier": 2` in `doctor`), or pass `virtual:<socket>` / legacy `KMSCUA_SOCKET`:
 
 ```sh
 unset KMSCUA_PRIVATE DISPLAY XAUTHORITY WAYLAND_SOCKET SWAYSOCK
 export WAYLAND_DISPLAY=/run/kmscua-virtual/wayland/wayland-0
-export KMSCUA_SOCKET=/run/kmscua-virtual/cuad/cuad.sock
 weston-terminal &
-cua status
-cua displays
-cua screenshot -o virtual.png
-codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" --env KMSCUA_SOCKET="$KMSCUA_SOCKET" -- /usr/local/bin/cua mcp
+cua --backend virtual doctor
+cua --backend virtual status
+cua --backend virtual displays
+cua --backend virtual screenshot -o virtual.png
+codex mcp add virtual --env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -- /usr/local/bin/cua --backend virtual mcp
 ```
 
 **Verify `seat-kmscua` and `Virtual-1` before sending input.** `SessionPolicy` automatically isolates `cua` on non-`seat0` daemons from ambient `seat0` GNOME D-Bus, handedness and AT-SPI. The tested NVIDIA Weston build lacks Xwayland. The vkms cursor plane and pen delivery are unverified here.

@@ -2,18 +2,20 @@
 
 Linux computer use over stdio MCP. The host agent supplies the model.
 
-[Daemon client API and DMA-BUF example](docs/clients.md) · [Desktop lifetimes](docs/states.md)
+[Backends and tiers](docs/backends.md) · [Daemon client API and DMA-BUF example](docs/clients.md) · [Desktop lifetimes](docs/states.md)
 
 ## Choose a desktop
 
-| Use case | MCP server | Input and focus | Cost and limits |
-|---|---|---|---|
-| Isolated desktop on demand (zero idle cost) | [`cua --private-lazy mcp`](docs/private-desktop.md) | Headless Sway launched on first tool call, independent pointer, keyboard, optional tablet, read-only viewer | 0 additional processes/sockets while idle; CPU rendering, temporary home, optional Xwayland & cgroup memory cap |
-| Paint or persist across MCP reconnects | [`cua --private DIR mcp`](docs/private-desktop.md) | Attach to a running headless Sway session | Manual lifetime (`private-desktop/start DIR ...`) |
-| Run an X11 app in CI | `cua --x11 env mcp` | Xvfb and XTEST, independent focus | No root, GPU, Wayland or pen. Optional window manager |
-| Test the DRM and uinput path off seat0 | [`cuad` on vkms](docs/virtual-desktop.md) | Weston, virtual DRM card, udev seat | Root setup, kernel support, software rendering, host session bus |
-| Operate an existing desktop | `cua mcp` | Physical scanout and the user's seat | Root daemon. Pointer, keyboard and focus shared across monitors |
-| Share Sway windows with separate focus | [Sway seats](docs/multiseat.md) | Human and agent on different logical seats | Shared windows and pixels. Xwayland focus limitations |
+Run `cua backends` to list all backends, maintenance tiers, and `--backend` specs (legacy `--socket`, `--private`, `--private-lazy`, and `--x11` flags remain supported aliases).
+
+| Use case | Tier | MCP server | Input and focus | Cost and limits |
+|---|---|---|---|---|
+| Isolated desktop on demand (zero idle cost) | **Tier 1** | [`cua --backend sway:lazy mcp`](docs/private-desktop.md) | Headless Sway launched on first tool call, independent pointer, keyboard, optional tablet, read-only viewer | 0 additional processes/sockets while idle; CPU rendering, temporary home, optional Xwayland & cgroup memory cap |
+| Paint or persist across MCP reconnects | **Tier 1** | [`cua --backend sway:DIR mcp`](docs/private-desktop.md) | Attach to a running headless Sway session | Manual lifetime (`private-desktop/start DIR ...`) |
+| Operate an existing desktop | **Tier 1** | `cua --backend kms mcp` | Physical scanout and the user's seat | Root daemon. Pointer, keyboard and focus shared across monitors |
+| LAN-streamable virtual DRM (`kmscast-lan`) or DRM/uinput test off seat0 | **Tier 2** | [`cua --backend virtual mcp`](docs/virtual-desktop.md) | Weston, virtual DRM card (`vkms`), udev seat | Root setup, kernel support, software rendering, shared `$HOME` |
+| Run an X11 app in CI | **Tier 2** | `cua --backend x11 mcp` | Xvfb and XTEST, independent focus | No root, GPU, Wayland or pen. Optional window manager |
+| Share Sway windows with separate focus | **Tier 1** | [Sway seats](docs/multiseat.md) | Human and agent on different logical seats | Shared windows and pixels. Xwayland focus limitations |
 
 **Access** — `cuad` socket access permits capture and input at the lock screen and greeter. `switch_display` crops the image. Keyboard input still goes to the focused window. Private displays share the Unix user's file and network access. Use a separate account or VM for untrusted apps.
 
@@ -30,11 +32,11 @@ export PATH="$PWD/target/release:$PATH"
 
 Requires Python 3.10+, Sway, swaymsg, grim, wtype and dbus-daemon (plus Xwayland and xdotool for `--xwayland`). The demo and viewer use GTK 4 and PyGObject.
 
-Install `cua` and the `private-desktop` runtime helpers without touching `cuad` or systemd (or omit `--private-only` to install physical `cuad` too), then register `--private-lazy`:
+Install `cua` and the `private-desktop` runtime helpers without touching `cuad` or systemd (or omit `--private-only` to install physical `cuad` too), then register `--backend sway:lazy` (or legacy alias `--private-lazy`):
 
 ```sh
 packaging/install.sh --private-only
-codex mcp add studio -- /usr/local/bin/cua --private-lazy mcp
+codex mcp add studio -- /usr/local/bin/cua --backend sway:lazy mcp
 ```
 
 `initialize` and `tools/list` open zero sockets, spawn zero additional processes, and create zero directories. The first recognized `tools/call` (such as `doctor` or `screenshot`) starts an isolated headless Sway desktop and tears everything down automatically when MCP disconnects (including `SIGKILL` of `cua`). A successful MCP `doctor` call returns `run_argv_prefix` (`["<control>", "<dir>", "run", "--"]`) for launching apps into that session, and an explicit `screenshot` when no windows exist yet appends a POSIX-quoted `<control> <dir> run -- PROGRAM` shell hint. Optional flags before `mcp`: `--size WIDTHxHEIGHT`, `--xwayland`, `--tablet` (requires `install.sh --with-tablet` or `private-desktop/build-tablet`), and `--memory-max SIZE [--memory-swap-max SIZE]`.
@@ -68,11 +70,11 @@ session=$(umask 077 && mktemp -d)
 private-desktop/start "$session" --size 1280x720 -- private-desktop/demo &
 studio=$!
 private-desktop/control "$session" wait
-codex mcp add studio -- "$PWD/target/release/cua" --private "$session" mcp
+codex mcp add studio -- "$PWD/target/release/cua" --backend "sway:$session" mcp
 ```
 
 ```sh
-cua --private "$session" doctor
+cua --backend "sway:$session" doctor
 private-desktop/view "$session" --fps 5
 ```
 
@@ -94,7 +96,7 @@ Requires Xvfb with MIT-SHM 1.2 and XTEST, `xvfb-run` and `xauth`. The wrapper ow
 ```sh
 codex mcp add x11 -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u SWAYSOCK -u KMSCUA_PRIVATE -u KMSCUA_SOCKET \
     xvfb-run -a -s '-screen 0 1280x720x24 -noreset' \
-    sh -c 'xterm </dev/null >&2 & exec "$1" --x11 env mcp' sh "$PWD/target/release/cua"
+    sh -c 'xterm </dev/null >&2 & exec "$1" --backend x11 mcp' sh "$PWD/target/release/cua"
 ```
 
 When running Chrome or Chromium under Xvfb while sharing an account with a personal session, allocate a fresh `0700` `--user-data-dir` inside the same `xvfb-run` shell as `cua --x11 env mcp`, fail closed if directory creation fails, clear `CHROME_USER_DATA_DIR` and Wayland variables, wrap the browser in `dbus-run-session --`, and force `--ozone-platform=x11`:
@@ -134,9 +136,9 @@ codex mcp add x11-browser -- env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u WAYLA
 | Target | Lifetime |
 |---|---|
 | `xvfb-run` | One display for the command. Stop the client after saving |
-| `cua --x11 env mcp` | Use `DISPLAY` and `XAUTHORITY` from the launching shell |
-| `cua --x11 :N mcp` | Attach to an existing display. Relaunch after server loss or screen growth |
-| `cua mcp` | Always use `cuad` unless a private directory was selected |
+| `cua --backend x11 mcp` (`--x11 env`) | Use `DISPLAY` and `XAUTHORITY` from the launching shell |
+| `cua --backend x11::N mcp` (`--x11 :N`) | Attach to an existing display. Relaunch after server loss or screen growth |
+| `cua --backend kms mcp` (`cua mcp`) | Physical `cuad` on `/run/kmscua/cuad.sock` |
 
 One little-endian 32-bit BGRX screen. The X server fills shared memory directly. Set up a window manager separately when needed.
 
@@ -147,9 +149,10 @@ Requires DRM with active scanout, `/dev/uinput`, systemd and sudo. The installer
 ```sh
 packaging/install.sh
 sudo systemctl restart cuad
-/usr/local/bin/cua doctor
-/usr/local/bin/cua layout
-codex mcp add kmscua -- /usr/local/bin/cua mcp
+/usr/local/bin/cua backends
+/usr/local/bin/cua --backend kms doctor
+/usr/local/bin/cua --backend kms layout
+codex mcp add kmscua -- /usr/local/bin/cua --backend kms mcp
 ```
 
 Launch from the target session. Wayland, clipboard and accessibility use the caller’s display and bus variables. `cua layout` reads Mutter or Sway. MCP tries this on startup. Re-run after rearranging displays. For another harness, use the same executable and arguments after `--`.
@@ -197,10 +200,13 @@ Launch from the target session. Wayland, clipboard and accessibility use the cal
 
 ```sh
 git submodule update --init
-cargo test --workspace --locked
+cargo test --workspace --all-features --locked
+cargo test --locked -p cua --no-default-features
 cargo build --locked -p cua
-KMSCUA_TEST_CUA=target/debug/cua private-desktop/smoke
-KMSCUA_TEST_CUA=target/debug/cua private-desktop/smoke --chrome
+python3 -m unittest discover -s private-desktop/tests
+python3 packaging/test_install.py
+KMSCUA_TEST_CUA=target/debug/cua ./private-desktop/smoke
+KMSCUA_TEST_CUA=target/debug/cua ./private-desktop/smoke --chrome
 ```
 
 [State transitions](docs/states.md) · [Tool comparisons](docs/vendor-tool-shapes.md) · [Capture measurements](docs/prior-art.md) · [MIT](LICENSE) · [libdrmtap](LICENSE.libdrmtap)

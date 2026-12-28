@@ -536,6 +536,10 @@ impl Session {
 }
 
 impl Backend for X11 {
+    fn backend_info(&self) -> crate::backend::BackendInfo {
+        crate::backend::BackendInfo::X11
+    }
+
     fn sample(&self, region: Option<Rect>) -> Result<image::RgbaImage> {
         let mut s = self.acquire(None)?;
         kmscua_pixels::downscale_to(&s.grab(region, false)?.rgba, crate::backend::SAMPLE_SIZE)

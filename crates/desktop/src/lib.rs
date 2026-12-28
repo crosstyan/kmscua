@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 use kmscua::{Client, Request, Status};
 
-pub use backend::Backend;
+pub use backend::{Backend, BackendInfo, BackendTier};
 
 #[derive(Default)]
 struct TypingMap {
@@ -513,6 +513,8 @@ fn paste_with_lookup_cancellable<'a>(
 
 #[derive(serde::Serialize)]
 pub struct Doctor {
+    pub backend: &'static str,
+    pub tier: u8,
     pub client_build: String,
     pub socket: String,
     pub daemon: Option<Status>,
@@ -577,7 +579,10 @@ pub fn doctor(c: &Client) -> Doctor {
             ));
         }
     }
+    let info = c.backend_info();
     Doctor {
+        backend: info.id,
+        tier: info.tier.as_u8(),
         client_build: env!("KMSCUA_BUILD").to_string(),
         socket: c.socket_path().display().to_string(),
         daemon,
