@@ -6,7 +6,7 @@ Linux computer use over stdio MCP. The host agent supplies the model.
 
 ## Choose a desktop
 
-Run `cua backends` to list all backends, maintenance tiers, and `--backend` specs (legacy `--socket`, `--private`, `--private-lazy`, and `--x11` flags remain supported aliases).
+Run `cua backends` to list all backends and `--backend` specs (legacy `--socket`, `--private`, `--private-lazy`, and `--x11` flags remain supported aliases).
 
 | Use case | Tier | MCP server | Input and focus | Cost and limits |
 |---|---|---|---|---|

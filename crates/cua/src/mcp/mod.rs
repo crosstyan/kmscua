@@ -1014,7 +1014,6 @@ impl CuaServer {
                 let info = self.backend.backend_info();
                 let report = serde_json::json!({
                     "backend": info.id,
-                    "tier": info.tier.as_u8(),
                     "client_build": env!("KMSCUA_BUILD"),
                     "private_dir": dir.to_str(),
                     "daemon": null,

@@ -938,7 +938,6 @@ impl Backend for PrivateDesktop {
         let report = match self.verify_socket().and_then(|()| self.focus_json()) {
             Ok(focus) => json!({
                 "backend": info.id,
-                "tier": info.tier.as_u8(),
                 "client_build": env!("KMSCUA_BUILD"),
                 "private_dir": self.dir.display().to_string(),
                 "daemon": self.status(),
@@ -954,7 +953,6 @@ impl Backend for PrivateDesktop {
                 let detail = format!("{error:#}");
                 json!({
                     "backend": info.id,
-                    "tier": info.tier.as_u8(),
                     "client_build": env!("KMSCUA_BUILD"),
                     "private_dir": self.dir.display().to_string(),
                     "daemon": null,

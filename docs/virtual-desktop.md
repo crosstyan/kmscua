@@ -26,7 +26,7 @@ On Jetson L4T 5.15.148 with the DRM 5.18 backport, use `packaging/virtual/instal
 
 ## Session
 
-Keep the user's `XDG_RUNTIME_DIR`. Use `--backend virtual` (defaults to `/run/kmscua-virtual/cuad/cuad.sock`, reporting `"backend": "virtual", "tier": 2` in `doctor`), or pass `virtual:<socket>` / legacy `KMSCUA_SOCKET`:
+Keep the user's `XDG_RUNTIME_DIR`. Use `--backend virtual` (defaults to `/run/kmscua-virtual/cuad/cuad.sock`, reporting `"backend": "virtual"` in `doctor`), or pass `virtual:<socket>` / legacy `KMSCUA_SOCKET`:
 
 ```sh
 unset KMSCUA_PRIVATE KMSCUA_SOCKET DISPLAY XAUTHORITY WAYLAND_SOCKET SWAYSOCK

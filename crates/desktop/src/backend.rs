@@ -13,42 +13,18 @@ pub const VIRTUAL_SOCKET: &str = "/run/kmscua-virtual/cuad/cuad.sock";
 use crate::handedness::Handedness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendTier {
-    Tier1,
-    Tier2,
-}
-
-impl BackendTier {
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::Tier1 => 1,
-            Self::Tier2 => 2,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tier1 => "tier1",
-            Self::Tier2 => "tier2",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendInfo {
     pub id: &'static str,
-    pub tier: BackendTier,
     pub offscreen: bool,
     pub lazy: bool,
 }
 
 impl BackendInfo {
-    pub const KMS: Self = Self { id: "kms", tier: BackendTier::Tier1, offscreen: false, lazy: false };
-    pub const VIRTUAL: Self = Self { id: "virtual", tier: BackendTier::Tier2, offscreen: true, lazy: false };
-    pub const SWAY: Self = Self { id: "sway", tier: BackendTier::Tier1, offscreen: true, lazy: false };
-    pub const SWAY_LAZY: Self =
-        Self { id: "sway:lazy", tier: BackendTier::Tier1, offscreen: true, lazy: true };
-    pub const X11: Self = Self { id: "x11", tier: BackendTier::Tier2, offscreen: true, lazy: false };
+    pub const KMS: Self = Self { id: "kms", offscreen: false, lazy: false };
+    pub const VIRTUAL: Self = Self { id: "virtual", offscreen: true, lazy: false };
+    pub const SWAY: Self = Self { id: "sway", offscreen: true, lazy: false };
+    pub const SWAY_LAZY: Self = Self { id: "sway:lazy", offscreen: true, lazy: true };
+    pub const X11: Self = Self { id: "x11", offscreen: true, lazy: false };
 }
 
 pub fn is_virtual_socket_path(path: &Path) -> bool {
@@ -208,7 +184,7 @@ pub trait Backend: Send + Sync {
     }
 
     fn backend_info(&self) -> BackendInfo {
-        BackendInfo { id: "custom", tier: BackendTier::Tier2, offscreen: false, lazy: false }
+        BackendInfo { id: "custom", offscreen: false, lazy: false }
     }
 
     fn doctor(&self, buttons: Option<Handedness>) -> String {
@@ -216,14 +192,12 @@ pub trait Backend: Send + Sync {
         let v = match self.call(&Request::Status).and_then(|r| r.data::<Status>()) {
             Ok(s) => serde_json::json!({
                 "backend": info.id,
-                "tier": info.tier.as_u8(),
                 "daemon": s,
                 "buttons": buttons
             }),
             Err(e) => {
                 serde_json::json!({
                     "backend": info.id,
-                    "tier": info.tier.as_u8(),
                     "daemon": null,
                     "daemon_error": format!("{e:#}"),
                     "buttons": buttons
@@ -279,7 +253,7 @@ impl Backend for Client {
 }
 
 /// A `cuad` client with an explicit `BackendInfo` tag (for `--backend kms:<socket>` and
-/// `--backend virtual:<socket>` so explicit selection always reports its declared backend/tier).
+/// `--backend virtual:<socket>` so explicit selection always reports its declared backend).
 pub struct TaggedClient {
     client: Client,
     info: BackendInfo,
@@ -344,10 +318,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_info_and_tier_classify_kms_and_virtual_sockets() {
-        assert_eq!((BackendTier::Tier1.as_u8(), BackendTier::Tier1.as_str()), (1, "tier1"));
-        assert_eq!((BackendTier::Tier2.as_u8(), BackendTier::Tier2.as_str()), (2, "tier2"));
-
+    fn backend_info_classifies_kms_and_virtual_sockets() {
         let phys = Client::new(kmscua::DEFAULT_SOCKET);
         assert_eq!(phys.backend_info(), BackendInfo::KMS);
 
@@ -359,12 +330,12 @@ mod tests {
         assert_eq!(tagged_virt.backend_info(), BackendInfo::VIRTUAL);
         let v_doc: serde_json::Value = serde_json::from_str(&tagged_virt.doctor(None)).unwrap();
         assert_eq!(v_doc["backend"], "virtual");
-        assert_eq!(v_doc["tier"], 2);
+        assert!(v_doc.get("tier").is_none());
 
         let tagged_kms = TaggedClient::kms(Client::new("/run/kmscua-virtual/cuad/cuad.sock"));
         assert_eq!(tagged_kms.backend_info(), BackendInfo::KMS);
         let k_doc: serde_json::Value = serde_json::from_str(&tagged_kms.doctor(None)).unwrap();
         assert_eq!(k_doc["backend"], "kms");
-        assert_eq!(k_doc["tier"], 1);
+        assert!(k_doc.get("tier").is_none());
     }
 }

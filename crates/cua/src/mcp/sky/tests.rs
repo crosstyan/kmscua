@@ -1112,7 +1112,7 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         }
     }
 
-    // 1. Missing socket -> doctor reports daemon:null with backend/tier, other tools fail closed.
+    // 1. Missing socket -> doctor reports daemon:null with backend (no tier), other tools fail closed.
     let dir = TempDir0700::new("cuad");
     let sock = dir.path().join("cuad.sock");
     let server = CuaServer::new_with_policy(
@@ -1124,7 +1124,8 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         &call(&server, "doctor", json!({})).await.unwrap().content[0].as_text().unwrap().text,
     )
     .unwrap();
-    assert_eq!((doc_json["backend"].as_str(), doc_json["tier"].as_u64()), (Some("kms"), Some(1)));
+    assert_eq!(doc_json["backend"].as_str(), Some("kms"));
+    assert!(doc_json.get("tier").is_none());
     assert!(doc_json["daemon"].is_null());
     for (tool, args) in
         [("left_mouse_down", json!({})), ("get_focused", json!({})), ("cursor_position", json!({}))]
@@ -1304,10 +1305,8 @@ async fn cuad_and_private_socket_pins_emit_one_shot_notice_and_block_cross_gener
         &call(&pserver, "doctor", json!({})).await.unwrap().content[0].as_text().unwrap().text,
     )
     .unwrap();
-    assert_eq!(
-        (pdoc["backend"].as_str(), pdoc["tier"].as_u64(), pdoc["can_input"].as_bool()),
-        (Some("sway"), Some(1), Some(false))
-    );
+    assert_eq!((pdoc["backend"].as_str(), pdoc["can_input"].as_bool()), (Some("sway"), Some(false)));
+    assert!(pdoc.get("tier").is_none());
 }
 
 #[tokio::test]
@@ -1576,13 +1575,11 @@ finally:
     assert!(r_foc.unwrap().content[0].as_text().unwrap().text.contains("LazyWin"));
     assert_eq!(count_spawns(), 3);
 
-    // 3. Doctor JSON (backend/tier/run_argv_prefix/control_argv_prefix) & POSIX-quoted empty-screen hint.
+    // 3. Doctor JSON (backend/run_argv_prefix/control_argv_prefix, no tier) & POSIX-quoted empty-screen hint.
     let doc_v: Value = serde_json::from_str(&r_doc.unwrap().content[0].as_text().unwrap().text).unwrap();
     let sdir_str = std::fs::read_to_string(state_dir.join("last_sdir")).unwrap();
-    assert_eq!(
-        (doc_v["backend"].as_str(), doc_v["tier"].as_u64(), doc_v["private_lazy"].as_bool()),
-        (Some("sway:lazy"), Some(1), Some(true))
-    );
+    assert_eq!((doc_v["backend"].as_str(), doc_v["private_lazy"].as_bool()), (Some("sway:lazy"), Some(true)));
+    assert!(doc_v.get("tier").is_none());
     assert!(doc_v.get("control_path").is_none());
     assert_eq!(doc_v["run_argv_prefix"], json!([exe_display, "private", "run", sdir_str, "--"]));
     assert_eq!(doc_v["control_argv_prefix"], json!([exe_display, "private", "control", sdir_str]));

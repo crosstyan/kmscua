@@ -1,6 +1,6 @@
 # Backends and maintenance tiers
 
-Run `cua backends` to inspect the supported desktop backends, maintenance tiers, and unified `--backend` specs without contacting any daemon.
+Run `cua backends` to inspect the supported desktop backends and unified `--backend` specs without contacting any daemon.
 
 ```sh
 cua backends
@@ -8,7 +8,7 @@ cua backends
 
 ## Unified `--backend` interface
 
-Every desktop backend implements the same `kmscua_desktop::Backend` trait (carrying `BackendInfo { id, tier, offscreen, lazy }`) and reports additive `"backend"` and `"tier"` fields in `cua doctor` / MCP `doctor` JSON.
+Every desktop backend implements the same `kmscua_desktop::Backend` trait (carrying `BackendInfo { id, offscreen, lazy }`) and reports an additive `"backend"` field in `cua doctor` / MCP `doctor` JSON. Maintenance tiers below are a documentation/support policy and are not shown in CLI or `doctor` output.
 
 | Backend | Tier | Off-screen | Lazy | `--backend` spec | Legacy alias | Default target |
 | --- | --- | --- | --- | --- | --- | --- |

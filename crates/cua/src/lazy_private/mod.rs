@@ -94,7 +94,6 @@ pub(crate) fn format_failed_doctor(dir: Option<&Path>, detail: &str, buttons: Op
     };
     serde_json::to_string_pretty(&json!({
         "backend": info.id,
-        "tier": info.tier.as_u8(),
         "client_build": env!("KMSCUA_BUILD"),
         "private_dir": dir.and_then(|d| d.to_str()).map(Value::from).unwrap_or(Value::Null),
         "private_lazy": true,
@@ -178,7 +177,6 @@ impl Backend for LazyPrivateBackend {
         let info = self.backend_info();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("backend".into(), Value::String(info.id.into()));
-            obj.insert("tier".into(), Value::from(info.tier.as_u8()));
             obj.insert("private_lazy".into(), Value::Bool(true));
             obj.remove("control_path");
             if obj.get("daemon").is_none_or(Value::is_null) {

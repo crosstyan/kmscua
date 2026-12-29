@@ -102,7 +102,7 @@ async fn preflight_and_cleanup_overrun_errors_surface_cleanly() {
     assert!(err.is_err());
     let doc: Value = serde_json::from_str(&backend_fast.doctor(None)).unwrap();
     assert_eq!(doc["backend"], "sway:lazy");
-    assert_eq!(doc["tier"], 1);
+    assert!(doc.get("tier").is_none());
     assert_eq!(doc["private_lazy"], true);
     assert!(doc["daemon"].is_null());
     backend_fast.finish_shutdown().await.expect("clean preflight failure has no cleanup error");

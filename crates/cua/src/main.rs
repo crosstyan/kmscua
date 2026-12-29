@@ -131,7 +131,7 @@ enum PrivateCmd {
 enum Cmd {
     #[command(subcommand, about = "Start, control, or launch apps inside a private headless Sway desktop")]
     Private(PrivateCmd),
-    #[command(about = "List supported desktop backends, maintenance tiers, and --backend specs")]
+    #[command(about = "List supported desktop backends and --backend specs")]
     Backends,
     #[command(about = "Check the selected desktop and session helpers")]
     Doctor,
@@ -217,11 +217,11 @@ fn format_backends_table() -> String {
     };
     format!(
         concat!(
-            "BACKEND   TIER    OFFSCREEN  LAZY  SPEC                         NOTES\n",
-            "kms       Tier 1  no         no    kms[:<socket>]               Physical cuad (default {kms})\n",
-            "sway      Tier 1  yes        yes   sway:lazy | sway:<dir>       Headless Sway (zero-idle lazy MCP or attach)\n",
-            "virtual   Tier 2  yes        no    virtual[:<socket>]           vkms cuad-virtual (default {virt})\n",
-            "x11       Tier 2  yes        no    x11[:<display>]              {x11}\n",
+            "BACKEND  SPEC                    MODE             DESCRIPTION\n",
+            "kms      kms[:<socket>]          physical         Physical cuad (default {kms})\n",
+            "sway     sway:lazy | sway:<dir>  offscreen, lazy  Headless Sway (zero-idle lazy MCP or attach)\n",
+            "virtual  virtual[:<socket>]      offscreen        vkms cuad-virtual (default {virt})\n",
+            "x11      x11[:<display>]         offscreen        {x11}\n",
         ),
         kms = kmscua::DEFAULT_SOCKET,
         virt = VIRTUAL_SOCKET,
@@ -766,7 +766,7 @@ fn private_subcommands_parse_signed_args_program_and_exclusions() {
 
 #[test]
 fn unified_backend_and_legacy_cli_aliases_resolve_and_validate() {
-    // Unified `--backend` specs (Tier 1 & Tier 2).
+    // Unified `--backend` specs.
     assert_eq!(
         Args::try_parse_from(["cua", "--backend", "kms", "doctor"])
             .unwrap()
@@ -847,7 +847,7 @@ fn unified_backend_and_legacy_cli_aliases_resolve_and_validate() {
     assert_eq!(cfg_u.size, "960x720");
     assert!(cfg_u.xwayland && cfg_u.tablet);
 
-    // Static idle traits on LazyPrivateBackend require zero IPC and report Tier 1 sway:lazy.
+    // Static idle traits on LazyPrivateBackend require zero IPC and report sway:lazy.
     let lazy_pen = LazyPrivateBackend::new(cfg_u);
     assert_eq!(lazy_pen.backend_info(), kmscua_desktop::BackendInfo::SWAY_LAZY);
     assert_eq!(SessionPolicy::resolve(&lazy_pen), SessionPolicy::backend_owned());
@@ -877,11 +877,26 @@ fn unified_backend_and_legacy_cli_aliases_resolve_and_validate() {
             .contains("without the x11 feature"));
     }
 
-    // `cua backends` table lists all 4 backends and Tier 1 / Tier 2.
+    // `cua backends` table lists all 4 backends without exposing doc-only tiers.
     let table = format_backends_table();
-    for needle in ["kms", "sway", "virtual", "x11", "Tier 1", "Tier 2", "sway:lazy", VIRTUAL_SOCKET] {
+    for needle in [
+        "BACKEND",
+        "SPEC",
+        "MODE",
+        "DESCRIPTION",
+        "kms",
+        "sway",
+        "virtual",
+        "x11",
+        "sway:lazy",
+        VIRTUAL_SOCKET,
+    ] {
         assert!(table.contains(needle), "missing {needle} in backends table:\n{table}");
     }
+    assert!(
+        !table.contains("Tier") && !table.contains("TIER"),
+        "unexpected tier in backends table:\n{table}"
+    );
     assert!(Args::try_parse_from(["cua", "backends"]).is_ok());
 
     // Conflicts between `--backend` and legacy selector flags are rejected by Clap.
